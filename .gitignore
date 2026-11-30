@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+experiments/*
+!experiments/.gitkeep
+
+# colcon (ROS 2)
+build/
+install/
+log/
+
+# 비전 데이터·학습 산출물 (용량 큼 — 공유는 별도 드라이브)
+tools/model_comparison/data/
+tools/model_comparison/runs/
+*.pt
+*.onnx
+
+# 비밀값
+.env
