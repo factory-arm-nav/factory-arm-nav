@@ -53,6 +53,14 @@ bool accepted
 string message
 
 # (std_srvs/Trigger 사용) /sort_manager/pause, /sort_manager/resume, /sort_manager/stop
+
+# SpawnPallet.srv — 지게차 내부용: 반출 미션(FetchZone 서버) → 팔레트 스포너 (/forklift/spawn_pallet)
+# 반출하는 팔레트가 구역을 벗어난 뒤 같은 자리에 빈 팔레트(다음 세대)를 만든다. D-107 규칙 2~4
+string color                    # BLUE | YELLOW | RED | GREEN
+---
+bool success
+string pallet_name              # 새로 만든 팔레트 이름 (예: pallet_blue_1). 실패 시 빈 문자열
+string message                  # 실패 이유 (화면 표시용 한국어 문장)
 ```
 
 ## 3. 액션 (`factory_interfaces/action`)
@@ -99,6 +107,10 @@ float32 progress                # 0~1
 | `/forklift/camera/image_raw` | `sensor_msgs/Image` | Gazebo → 안전 모니터 |
 | `/safety/alert` | `SafetyAlert` | 안전 모니터 → GUI 2개 |
 | `/safety/pose_image` | `sensor_msgs/Image` | 안전 모니터 → 관제 GUI |
+| `/forklift/spawn_pallet` | `SpawnPallet` (서비스) | 반출 미션 → 팔레트 스포너 (지게차 내부) |
+| `/forklift/pallet/<이름>/attach`, `/detach` | `std_msgs/Empty` | 반출 미션·스포너 → Gazebo 포크–팔레트 붙이기 (`<이름>` = `pallet_<색>_<세대>`) |
+| `/forklift/pallet/<이름>/state` | `std_msgs/String` | Gazebo → 지게차 (`attached` / `detached`, 바뀔 때만 발행) |
+| `/world/factory/create` | `ros_gz_interfaces/SpawnEntity` (서비스) | 팔레트 스포너 → Gazebo (ros_gz_bridge) |
 | `/e_stop` | `std_msgs/Bool` | 관제 GUI → twist_mux lock |
 | `/gripper/command` | `control_msgs/GripperCommand` (액션) | 로봇팔 노드 → 그리퍼 컨트롤러 |
 | `/sorting/zone_poses` | 파라미터(YAML) | 색별 팔레트 위치·칸 12개 좌표 — 팔(플레이스)과 지게차(접근점)가 같은 파일 사용 |

@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>forklift_mission</name>
+  <version>0.1.0</version>
+  <description>지게차 반출 미션: 빈 팔레트 스포너, (2주차) FetchZone 액션 서버 (지게차 담당)</description>
+  <maintainer email="factory-arm-nav@users.noreply.github.com">factory-arm-nav</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>factory_interfaces</exec_depend>
+  <exec_depend>factory_gazebo</exec_depend>
+  <exec_depend>ros_gz_interfaces</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>gz_transport_vendor</exec_depend>
+  <exec_depend>gz_msgs_vendor</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

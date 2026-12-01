@@ -20,6 +20,7 @@ robot:=turtlebot        : nav2_bringup 의 tb3_simulation_launch.py 를 그대�
 import os
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -45,6 +46,30 @@ def load_standby():
     path = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
     with open(path) as f:
         return yaml.safe_load(f)['standby']
+
+
+def make_bridge_config(base_file, robot_description):
+    """기본 브리지 설정 + URDF의 팔레트 붙이기 플러그인 토픽을 합친 임시 설정 파일을 만든다.
+
+    URDF에서 읽으므로 플러그인을 늘리거나 이름을 바꿔도 브리지가 자동으로 따라간다.
+    attach·detach: ROS → Gazebo (std_msgs/Empty), state: Gazebo → ROS (std_msgs/String)
+    """
+    with open(base_file) as f:
+        entries = yaml.safe_load(f)
+    for plugin in ET.fromstring(robot_description).iter('plugin'):
+        if plugin.get('name') != 'gz::sim::systems::DetachableJoint':
+            continue
+        for tag, ros_type, gz_type, direction in (
+                ('attach_topic', 'std_msgs/msg/Empty', 'gz.msgs.Empty', 'ROS_TO_GZ'),
+                ('detach_topic', 'std_msgs/msg/Empty', 'gz.msgs.Empty', 'ROS_TO_GZ'),
+                ('output_topic', 'std_msgs/msg/String', 'gz.msgs.StringMsg', 'GZ_TO_ROS')):
+            topic = plugin.findtext(tag)
+            entries.append({'ros_topic_name': topic, 'gz_topic_name': topic,
+                            'ros_type_name': ros_type, 'gz_type_name': gz_type, 'direction': direction})
+    tmp = tempfile.NamedTemporaryFile('w', prefix='forklift_bridge_', suffix='.yaml', delete=False)
+    yaml.safe_dump(entries, tmp, sort_keys=False, allow_unicode=True)
+    tmp.close()
+    return tmp.name
 
 
 def make_params(context, *args, **kwargs):
@@ -119,7 +144,9 @@ def forklift_actions(context, params_file, standby):
         Node(package='robot_state_publisher', executable='robot_state_publisher', output='screen',
              parameters=[{'use_sim_time': True, 'robot_description': robot_description}]),
         Node(package='ros_gz_bridge', executable='parameter_bridge', output='screen',
-             parameters=[{'config_file': os.path.join(desc_dir, 'config', 'bridge.yaml'), 'use_sim_time': True}]),
+             parameters=[{'config_file': make_bridge_config(os.path.join(desc_dir, 'config', 'bridge.yaml'),
+                                                            robot_description),
+                          'use_sim_time': True}]),
         Node(package='ros_gz_sim', executable='create', output='screen',
              arguments=['-name', 'forklift', '-string', robot_description,
                         '-x', str(standby['x']), '-y', str(standby['y']), '-z', '0.01', '-Y', str(standby['yaw'])]),
@@ -128,6 +155,10 @@ def forklift_actions(context, params_file, standby):
             launch_arguments={'slam': lc('slam'), 'map': lc('map'), 'use_sim_time': 'True',
                               'params_file': params_file, 'autostart': 'True',
                               'use_composition': 'True', 'use_respawn': 'False'}.items()),
+        # 팔레트 스포너: 시작하면 지게차에 자동으로 붙은 세대 0 팔레트를 모두 떼고(D-107 규칙 2),
+        # /forklift/spawn_pallet 서비스로 빈 팔레트를 만든다. 지게차 모델에 붙이기 플러그인이 있어 항상 필요
+        Node(package='forklift_mission', executable='pallet_spawner', output='screen',
+             parameters=[{'use_sim_time': True}]),
     ]
     if lc('headless').lower() == 'false':      # Gazebo 3D 창
         actions.append(ExecuteProcess(cmd=['gz', 'sim', '-g'], output='screen'))

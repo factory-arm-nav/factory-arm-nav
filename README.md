@@ -178,7 +178,7 @@ ROS 인터페이스: [docs/INTERFACES.md](docs/INTERFACES.md) · 비전 모델 �
 ## 6. 폴더 구조 (colcon 워크스페이스)
 
 ```
-factory_amr_nav/                 ← 이 폴더가 colcon 워크스페이스 루트
+factory-arm-nav/                 ← 이 폴더가 colcon 워크스페이스 루트
 ├── README.md / DECISION.md / ROLES.md
 ├── docs/
 │   ├── INTERFACES.md            # 토픽·서비스·액션 정의 (공동 소유, 변경 시 합의)
@@ -193,7 +193,8 @@ factory_amr_nav/                 ← 이 폴더가 colcon 워크스페이스 루
 │   ├── worker_ui/               # 성민 업무 화면(PySide6) + 에이전트
 │   ├── sorting_arm/             # 지게차 UR10e + 집게 그리퍼 + MoveIt2 픽앤플레이스 (기존 UR 패키지 기반)
 │   ├── forklift_description/    # 지게차 지게차 URDF/xacro
-│   ├── forklift_navigation/     # 지게차 Nav2 설정, 지도, FetchZone 액션 서버
+│   ├── forklift_navigation/     # 지게차 Nav2 설정, 지도, 시뮬레이션 실행 파일
+│   ├── forklift_mission/        # 지게차 빈 팔레트 스포너, (2주차) FetchZone 액션 서버
 │   ├── safety_monitor/          # 지게차 자세추정 위험 감지, collision_monitor·twist_mux 설정
 │   └── control_gui/             # 지게차 관제 GUI(PySide6)
 ├── tools/model_comparison/      # 성민 데이터 수집·라벨링·학습·평가 스크립트 (colcon 빌드 대상 아님)
@@ -238,12 +239,13 @@ GUI는 PySide6가 가상환경에만 있어서 `ros2 run --prefix python3 ...`�
 
 ```bash
 # 1) 추가 패키지 (1일차에 한 번)
-sudo apt install ros-jazzy-nav2-bringup ros-jazzy-slam-toolbox ros-jazzy-nav2-collision-monitor \
+sudo apt install ros-jazzy-navigation2 ros-jazzy-nav2-bringup ros-jazzy-nav2-minimal-tb3-sim ros-jazzy-turtlebot3-teleop \
+  ros-jazzy-slam-toolbox ros-jazzy-nav2-collision-monitor \
   ros-jazzy-twist-mux ros-jazzy-turtlebot3-gazebo ros-jazzy-ur-simulation-gz ros-jazzy-ur-moveit-config \
   ros-jazzy-ros2-controllers
 
 # 2) Python 가상환경 (처음 한 번): 시스템 ROS 패키지를 보면서 YOLO·PySide6만 추가
-cd ~/study/factory_amr_nav
+cd ~/study/factory-arm-nav        # git clone https://github.com/factory-arm-nav/factory-arm-nav.git 한 폴더
 python3 -m venv --system-site-packages .venv
 touch .venv/COLCON_IGNORE          # colcon이 .venv 안을 패키지로 착각하지 않게
 source .venv/bin/activate && pip install -r requirements.txt
@@ -259,6 +261,7 @@ ros2 launch forklift_navigation sim_nav.launch.py with_person:=true   # 사람 3
 source .venv/bin/activate
 ros2 run --prefix python3 control_gui control_gui                  # 전체 관제 GUI: 시뮬레이션 켜기·끄기, 목적지 보내기까지 이 창에서
 python3 src/forklift_navigation/scripts/drive_check.py             # 7개 지점 주행 확인
+ros2 service call /forklift/spawn_pallet factory_interfaces/srv/SpawnPallet "{color: RED}"   # 빈 팔레트 스폰 (sim_nav가 스포너도 띄움)
 
 # 5) 전체 실행 (factory_bringup 만든 뒤 갱신 예정)
 ros2 launch factory_bringup sim.launch.py gui:=false     # 전체

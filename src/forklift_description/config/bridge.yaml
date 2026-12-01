@@ -41,3 +41,10 @@
   ros_type_name: "std_msgs/msg/Float64"
   gz_type_name: "gz.msgs.Double"
   direction: ROS_TO_GZ
+# 실행 중 모델 생성 (팔레트 스포너가 씀). world 이름 factory
+- service_name: "/world/factory/create"
+  ros_type_name: "ros_gz_interfaces/srv/SpawnEntity"
+  gz_req_type_name: "gz.msgs.EntityFactory"
+  gz_rep_type_name: "gz.msgs.Boolean"
+# 팔레트 붙이기·떼기 토픽(/forklift/pallet/<이름>/attach·detach·state)은
+# sim_nav.launch.py가 URDF의 DetachableJoint 플러그인에서 자동으로 추가한다

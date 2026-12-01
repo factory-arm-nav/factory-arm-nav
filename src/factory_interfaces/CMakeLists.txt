@@ -13,6 +13,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Inventory.msg"
   "msg/SafetyAlert.msg"
   "srv/StartSorting.srv"
+  "srv/SpawnPallet.srv"
   "action/PickPlace.action"
   "action/FetchZone.action"
   DEPENDENCIES std_msgs geometry_msgs builtin_interfaces

@@ -274,7 +274,11 @@
           <samples>270</samples><resolution>1</resolution>
           <min_angle>-2.356</min_angle><max_angle>2.356</max_angle>
         </horizontal></scan>
-        <range><min>0.12</min><max>12.0</max><resolution>0.01</resolution></range>
+        <!-- 최소 거리 0.25 m: 0.12로 두면 자기 포크 섕크·마스트·캐리지가 0.12 ~ 0.21 m에 잡혀
+             collision_monitor가 "외곽 안에 장애물"로 보고 모든 속도를 0으로 만듦 (Nav2 주행 불가).
+             라이다(x +0.37)에서 0.25 m 안은 모두 지게차 외곽 안이라 버려도 됨.
+             ⚠️ 포크 위에 실은 팔레트는 받침이 0.25 ~ 0.6 m에 보임 → 싣고 Nav2로 달리면 같은 문제 (2주차 과제) -->
+        <range><min>0.25</min><max>12.0</max><resolution>0.01</resolution></range>
         <noise><type>gaussian</type><mean>0.0</mean><stddev>0.01</stddev></noise>
       </lidar>
     </sensor>
@@ -336,4 +340,33 @@
       <initial_position>0.0</initial_position>
     </plugin>
   </gazebo>
+
+  <!-- ===== 포크–팔레트 붙이기 (DECISION D-107) =====
+    팔레트마다 DetachableJoint 플러그인 하나. 대상 이름이 플러그인에 고정되므로 이름 규칙 pallet_<색>_<세대>로
+    색 4 × 세대 2 = 8개 (zone_poses.yaml의 pallet_name_format·max_generations와 맞출 것).
+    주의(규칙 2): 대상 팔레트가 world에 나타나는 순간 자동으로 붙는다 → pallet_spawner 노드가 바로 detach.
+    토픽: /forklift/pallet/<이름>/attach, /detach (gz.msgs.Empty), /state ("attached"/"detached")
+    브리지 항목은 sim_nav.launch.py가 이 URDF에서 자동으로 만든다. -->
+  <xacro:macro name="pallet_joint" params="name">
+    <gazebo>
+      <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
+        <parent_link>fork_carriage_link</parent_link>
+        <child_model>${name}</child_model>
+        <child_link>body</child_link>
+        <attach_topic>/forklift/pallet/${name}/attach</attach_topic>
+        <detach_topic>/forklift/pallet/${name}/detach</detach_topic>
+        <output_topic>/forklift/pallet/${name}/state</output_topic>
+        <!-- 세대 1 팔레트는 처음엔 없으므로 "대상 없음" 경고를 끈다 -->
+        <suppress_child_warning>true</suppress_child_warning>
+      </plugin>
+    </gazebo>
+  </xacro:macro>
+  <xacro:pallet_joint name="pallet_blue_0"/>
+  <xacro:pallet_joint name="pallet_blue_1"/>
+  <xacro:pallet_joint name="pallet_yellow_0"/>
+  <xacro:pallet_joint name="pallet_yellow_1"/>
+  <xacro:pallet_joint name="pallet_red_0"/>
+  <xacro:pallet_joint name="pallet_red_1"/>
+  <xacro:pallet_joint name="pallet_green_0"/>
+  <xacro:pallet_joint name="pallet_green_1"/>
 </robot>

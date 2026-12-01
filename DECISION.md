@@ -249,6 +249,8 @@
 **모델 구현** (`src/forklift_description`): URDF 하나로 Gazebo·ROS 모두 사용. 토픽·프레임을 TurtleBot3와 같게 맞춰
 Nav2 설정·지도·관제 GUI를 그대로 씀. 포크는 `lift_joint`(0 ~ 0.15 m)를 `/forklift/lift_cmd`로 움직임 (명령 0.12 → 실제 0.115 m 확인).
 실행: `ros2 launch forklift_navigation sim_nav.launch.py` (기본 `robot:=forklift`), 지도 만들 때는 `robot:=turtlebot`
+라이다 최소 거리는 0.25 m (2026-12-01): 0.12 m면 자기 포크·마스트를 잡아 collision_monitor가 주행을 막음. 라이다에서 0.25 m 안은 모두 차체 외곽 안.
+포크–팔레트 붙이기는 팔레트마다 `DetachableJoint` 하나(`pallet_<색>_<세대>` 8개), 빈 팔레트 생성·시작 정리는 `forklift_mission/pallet_spawner`.
 
 ---
 

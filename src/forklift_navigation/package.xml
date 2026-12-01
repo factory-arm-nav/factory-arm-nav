@@ -11,6 +11,7 @@
 
   <exec_depend>factory_gazebo</exec_depend>
   <exec_depend>forklift_description</exec_depend>
+  <exec_depend>forklift_mission</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
   <exec_depend>nav2_minimal_tb3_sim</exec_depend>
   <exec_depend>slam_toolbox</exec_depend>
