@@ -79,6 +79,35 @@
 시험 중 겪은 함정: `gz topic -p`를 명령마다 새로 실행하면 첫 메시지가 빠져 차량이 안 움직이는 것처럼 보임.
 → Python `gz.transport13` 퍼블리셔 하나를 계속 쓰는 스크립트로 바꾼 뒤 결과가 안정됨.
 
+## 창고 world와 지도 (지게차 담당, 2026-12-01)
+
+**만든 것**
+- `factory_gazebo`(공동): `worlds/factory.sdf.xacro`, `models/quarter_pallet`(포크 포켓 2개), `config/zone_poses.yaml`
+- `forklift_navigation`: `launch/sim_nav.launch.py`, `params/nav2_params.yaml`(바꾼 줄에 `# [지게차]`), `maps/warehouse.{yaml,pgm}`,
+  `scripts/mapping_tour.py`(자동 순회), `scripts/save_map.sh`(저장 + 원점 보정)
+
+**world 배치**: 방 16 × 14 m (x −10 ~ +6, y −7 ~ +7), 분류 셀은 D-114 좌표 그대로(임시 모형)
+- 보행자 통로 폭 1.2 m: 북쪽·남쪽 벽 앞 + 횡단보도(x = −4.5, 지게차 경로를 가로지름)
+- 사람 3명(`with_person:=true`): 횡단보도·북쪽 통로·남쪽 통로 왕복
+- 출고장 4칸 x = −8.3, 대기점 (−8, −4), 랙 4개, 기둥 4개
+- 대기점 좌표는 `zone_poses.yaml` 한 곳에서만 관리 (실행 파일·AMCL·매핑·저장 스크립트가 읽음)
+
+**지도**: TurtleBot3(`robot_size:=turtlebot`)로 15개 지점 자동 순회 15/15 도착 → 324 × 283칸(0.05 m), 미탐색 11 %(랙·컨베이어 내부)
+- 지도 원점 (−10.08, −7.13): 저장 시 매핑 시작점만큼 옮겨 **지도 좌표 = world 좌표** 확인 (zone_poses 위치를 겹쳐 그려 팔레트·기둥이 정확히 겹침)
+
+**겪은 문제와 해결**
+1. 처음 순회 10곳 중 0곳 도착: Nav2에 지게차 외곽(1.6 m)을 넣은 채 작은 TurtleBot3를 몰아서 벽·기둥 근처에서 회전·후진 공간이 없다고 판단("Failed to make progress" 36회)
+   → 실행 옵션 `robot_size:=turtlebot|forklift` 추가. 지도는 turtlebot, 주행 시험은 forklift
+   → **2주차 과제로 기록**: 1.6 m 지게차는 좁은 곳에서 갇히기 쉬움 → Regulated Pure Pursuit 전환·진입 경로 다듬기에서 함께 해결
+2. 지게차 외곽 외접 반경 1.15 m > 팽창 반경 0.7 m → Nav2 오류 → 팽창 반경 1.2 m
+3. slam_toolbox `map_start_pose`는 저장된 지도를 불러올 때만 적용됨 → 새 매핑은 시작점이 원점이므로 저장 후 YAML origin 보정
+4. xacro 변수 이름 `dist`가 Python `math.dist`와 충돌해 경고 → `walk_dist`로 변경
+
+**남은 과제**
+- 팔레트가 지도에 장애물로 들어가 있음 → 반출 후 지도와 실제가 달라짐. 2주차 반출 미션에서 팔레트 구역을 keepout 등으로 처리
+- ① 성능 2단계(카메라 + 사람 3명 + Nav2 동시) 측정
+- 성민님이 분류 셀 임시 모형을 실제 모델로 바꾸면 `mapping_tour.py` + `save_map.sh`로 지도 다시 만들기
+
 ## 한 것 (분류 로봇 / 자율주행 지게차)
 ## 통합 결과 (데모 시나리오 / 성공 여부 / KPI 중간값)
 ## 막혔던 점 & 해결

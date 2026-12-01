@@ -1,0 +1,70 @@
+<?xml version="1.0"?>
+<!--
+  쿼터 팔레트 600 × 400 × 150 mm (ISO 3394 모듈, DECISION D-113)
+
+  모델 좌표: 긴 변(600)이 x축, 짧은 변(400)이 y축, 바닥이 z = 0.
+  포크는 짧은 면(x = ±0.3 쪽, 폭 400)으로 들어온다.
+
+  단면 (x 방향에서 본 모습, 폭 400 mm)
+      ┌─────────────────────────────────────┐  ← 상판 22 mm (z 0.128 ~ 0.150)
+      ├─┐        ┌───────┐        ┌─┤
+      │ │ 포켓  │ 가운데 │ 포켓  │ │  ← 받침 128 mm
+      └─┘        └───────┘        └─┘
+     y=-0.2  -0.17  -0.04   +0.04  +0.17  +0.2
+  포켓: y = ±0.04 ~ ±0.17 (폭 130 mm, 높이 128 mm)
+  지게차 포크: 간격 250 mm (y = ±0.125), 폭 80 mm, 두께 40 mm → 포켓 안에 들어감
+-->
+<sdf version="1.9">
+  <model name="quarter_pallet">
+    <link name="body">
+      <inertial>
+        <pose>0 0 0.09 0 0 0</pose>
+        <mass>15.0</mass>
+        <inertia>
+          <ixx>0.23</ixx><iyy>0.48</iyy><izz>0.65</izz>
+          <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+        </inertia>
+      </inertial>
+
+      <!-- 상판 -->
+      <collision name="deck">
+        <pose>0 0 0.139 0 0 0</pose>
+        <geometry><box><size>0.6 0.4 0.022</size></box></geometry>
+      </collision>
+      <visual name="deck_vis">
+        <pose>0 0 0.139 0 0 0</pose>
+        <geometry><box><size>0.6 0.4 0.022</size></box></geometry>
+        <material><diffuse>0.72 0.55 0.33 1</diffuse><ambient>0.72 0.55 0.33 1</ambient></material>
+      </visual>
+
+      <!-- 받침 3개: 왼쪽 끝, 가운데, 오른쪽 끝 -->
+      <collision name="runner_left">
+        <pose>0 0.185 0.064 0 0 0</pose>
+        <geometry><box><size>0.6 0.03 0.128</size></box></geometry>
+      </collision>
+      <visual name="runner_left_vis">
+        <pose>0 0.185 0.064 0 0 0</pose>
+        <geometry><box><size>0.6 0.03 0.128</size></box></geometry>
+        <material><diffuse>0.62 0.46 0.27 1</diffuse><ambient>0.62 0.46 0.27 1</ambient></material>
+      </visual>
+      <collision name="runner_center">
+        <pose>0 0 0.064 0 0 0</pose>
+        <geometry><box><size>0.6 0.08 0.128</size></box></geometry>
+      </collision>
+      <visual name="runner_center_vis">
+        <pose>0 0 0.064 0 0 0</pose>
+        <geometry><box><size>0.6 0.08 0.128</size></box></geometry>
+        <material><diffuse>0.62 0.46 0.27 1</diffuse><ambient>0.62 0.46 0.27 1</ambient></material>
+      </visual>
+      <collision name="runner_right">
+        <pose>0 -0.185 0.064 0 0 0</pose>
+        <geometry><box><size>0.6 0.03 0.128</size></box></geometry>
+      </collision>
+      <visual name="runner_right_vis">
+        <pose>0 -0.185 0.064 0 0 0</pose>
+        <geometry><box><size>0.6 0.03 0.128</size></box></geometry>
+        <material><diffuse>0.62 0.46 0.27 1</diffuse><ambient>0.62 0.46 0.27 1</ambient></material>
+      </visual>
+    </link>
+  </model>
+</sdf>
