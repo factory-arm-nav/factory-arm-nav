@@ -250,6 +250,11 @@ python3 -m venv --system-site-packages .venv
 touch .venv/COLCON_IGNORE          # colcon이 .venv 안을 패키지로 착각하지 않게
 source .venv/bin/activate && pip install -r requirements.txt
 
+# 2-1) WSL에서 GUI 한글이 네모(□)로 나오면: Ubuntu에 한글 폰트가 없는 것 → Windows 폰트를 내 계정에 연결 (sudo 불필요)
+mkdir -p ~/.local/share/fonts/windows
+for f in malgun.ttf malgunbd.ttf NanumSquareR.ttf gulim.ttc; do ln -sf /mnt/c/Windows/Fonts/$f ~/.local/share/fonts/windows/; done
+fc-cache -f ~/.local/share/fonts      # 확인: fc-list :lang=ko
+
 # 3) 빌드
 source /opt/ros/jazzy/setup.bash
 rosdep install --from-paths src --ignore-src -y
