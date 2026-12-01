@@ -20,7 +20,7 @@ fi
 NAME="${1:-warehouse}"
 DIR="$(cd "$(dirname "$0")/.." && pwd)/maps"
 
-ros2 run nav2_map_server map_saver_cli -f "$DIR/$NAME" --ros-args -p use_sim_time:=true
+ros2 run nav2_map_server map_saver_cli -f "$DIR/$NAME" --ros-args -p use_sim_time:=true -p save_map_timeout:=10.0  # 기본 2초는 짧아 가끔 실패
 
 python3 - "$DIR/$NAME.yaml" "$START_X" "$START_Y" <<'EOF'
 import sys, yaml
@@ -35,3 +35,9 @@ with open(path, 'w') as f:
 print(f"원점 보정: ({ox:.3f}, {oy:.3f}) → ({d['origin'][0]:.3f}, {d['origin'][1]:.3f})")
 EOF
 echo "저장: $DIR/$NAME.yaml, $DIR/$NAME.pgm"
+
+# 새 지도 파일을 install 폴더에 연결 (symlink-install은 빌드할 때 있던 파일만 연결하므로 다시 빌드해야 함)
+WS="$(cd "$(dirname "$0")/../../.." && pwd)"
+(cd "$WS" && colcon build --symlink-install --packages-select forklift_navigation >/dev/null) \
+  && echo "다시 빌드 완료: install 폴더에 새 지도 연결됨" \
+  || echo "⚠️ 다시 빌드 실패: 직접 'colcon build --symlink-install --packages-select forklift_navigation' 실행" >&2

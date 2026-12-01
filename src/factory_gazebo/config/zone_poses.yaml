@@ -49,3 +49,8 @@ walkways:
   north:     {x_min: -9.5, x_max: 5.5,  y_min: 4.6,  y_max: 5.8}
   south:     {x_min: -9.5, x_max: 5.5,  y_min: -5.8, y_max: -4.6}
   crosswalk: {x_min: -5.1, x_max: -3.9, y_min: -4.6, y_max: 4.6}   # 지게차 경로를 가로지름
+
+# 대칭 깨기용 구조물 (world 파일과 같은 값, 지게차 경로 계획 시 참고)
+landmarks:
+  site_office:      {x_min: 4.6,  x_max: 6.0,  y_min: -2.0, y_max: 1.0}
+  charging_station: {x_min: -9.9, x_max: -9.6, y_min: -4.4, y_max: -3.6}
