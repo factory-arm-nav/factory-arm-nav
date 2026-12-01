@@ -17,7 +17,10 @@ ROS 인터페이스
           /forklift/pallet/<이름>/state  (std_msgs/String)         ← "attached" / "detached" (바뀔 때만)
           /world/<world>/dynamic_pose/info (gz.msgs.Pose_V)        ← 지게차·팔레트 실제 위치. ROS 브리지를 거치면
                                                                      모델 이름이 빠져서 gz.transport로 직접 구독
-          /odom (nav_msgs/Odometry)                                ← 지게차가 멈췄는지
+  지게차가 멈췄는지는 Gazebo 실제 위치 변화로 계산 (/odom을 구독하지 않음: 30 Hz마다 Python 실행기가 깨어나 CPU를 씀)
+
+  성능 메모 (2026-12-02 측정): use_sim_time:=true면 /clock(1000 Hz)마다 실행기가 깨어나 CPU 116 %.
+  이 노드는 컴퓨터 시계(time.monotonic)만 쓰므로 sim time을 켜지 않는다.
 
 직접 불러 보기
   ros2 service call /forklift/spawn_pallet factory_interfaces/srv/SpawnPallet "{color: BLUE}"
@@ -31,7 +34,6 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from factory_interfaces.srv import SpawnPallet
-from nav_msgs.msg import Odometry
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
@@ -102,7 +104,7 @@ class PalletSpawner(Node):
         self.state = {n: None for names in self.names.values() for n in names}   # "attached"/"detached"/None
         self.poses = {}           # 모델 이름 → (x, y, yaw), Gazebo 실제 위치
         self.poses_time = None
-        self.odom = None          # (받은 시각, Odometry)
+        self.robot_track = []     # 지게차 위치 기록 [(시각, x, y, yaw)], 속도 계산용 (최근 1초)
 
         # 콜백 그룹: 서비스 처리 중(기다리는 동안)에도 상태·위치·Gazebo 응답을 받을 수 있게 나눔
         listen = ReentrantCallbackGroup()
@@ -117,7 +119,6 @@ class PalletSpawner(Node):
         opts.msgs_per_sec = 10
         if not self.gz_node.subscribe(Pose_V, f"/world/{p('world_name')}/dynamic_pose/info", self.on_poses, opts):
             self.get_logger().error('Gazebo 위치 토픽 구독 실패')
-        self.create_subscription(Odometry, '/odom', self.on_odom, 10, callback_group=listen)
         self.spawn_client = self.create_client(SpawnEntity, f"/world/{p('world_name')}/create",
                                                callback_group=listen)
         # 스폰은 한 번에 하나씩
@@ -157,12 +158,13 @@ class PalletSpawner(Node):
                 yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
                 poses[name] = (pose.position.x, pose.position.y, yaw)
         if poses:
+            now = time.monotonic()
             with self.cond:
                 self.poses.update(poses)
-                self.poses_time = time.monotonic()
-
-    def on_odom(self, msg):
-        self.odom = (time.monotonic(), msg)
+                self.poses_time = now
+                if self.robot in poses:
+                    self.robot_track.append((now, *poses[self.robot]))
+                    self.robot_track = [t for t in self.robot_track if now - t[0] <= 1.0]
 
     # ------------------------------------------------------------------ 시작 정리
     def startup_tick(self):
@@ -171,6 +173,8 @@ class PalletSpawner(Node):
         Gazebo는 이미 떨어져 있는 팔레트에 온 detach를 조용히 무시한다("Already detached").
         그래서 startup_timeout 동안 "detached"가 안 오면 원래 떨어져 있던 것으로 본다 (노드만 다시 켠 경우).
         """
+        if self.startup_timer is None:     # 시작 정리가 끝난 뒤 남은 호출
+            return
         if self.startup_pending is None:
             if not self.startup_plan():
                 return
@@ -214,7 +218,11 @@ class PalletSpawner(Node):
         return True
 
     def startup_done(self):
-        self.startup_timer.cancel()
+        # cancel()이 아니라 destroy: MultiThreadedExecutor는 취소된 타이머가 남아 있으면 대기 없이 계속 돌아
+        # CPU 1코어를 100 % 씀 (2026-12-02 성능 측정에서 발견)
+        if self.startup_timer is not None:
+            self.destroy_timer(self.startup_timer)
+            self.startup_timer = None
         self.get_logger().info('시작 정리 끝 → 스폰 요청 받을 수 있음')
 
     # ------------------------------------------------------------------ 스폰 서비스
@@ -236,11 +244,18 @@ class PalletSpawner(Node):
         return res
 
     def moving_reason(self):
-        """지게차가 멈춰 있으면 None, 아니면 거절 이유 (규칙 3)."""
-        if self.odom is None or time.monotonic() - self.odom[0] > 1.0:
-            return '지게차 속도(/odom)를 1초 넘게 못 받음 → 멈췄는지 알 수 없음'
-        twist = self.odom[1].twist.twist
-        v, w = abs(twist.linear.x), abs(twist.angular.z)
+        """지게차가 멈춰 있으면 None, 아니면 거절 이유 (규칙 3). 최근 0.3초 이상 위치 변화로 속도를 잰다."""
+        with self.cond:
+            track = list(self.robot_track)
+        if not track or time.monotonic() - track[-1][0] > 1.0:
+            return '지게차 위치(Gazebo)를 1초 넘게 못 받음 → 멈췄는지 알 수 없음'
+        old = next((t for t in track if track[-1][0] - t[0] >= 0.3), None)
+        if old is None:
+            return '지게차 위치 기록이 아직 짧음 → 잠시 뒤 다시 요청'
+        t1, x1, y1, a1 = track[-1]
+        dt = t1 - old[0]
+        v = math.hypot(x1 - old[1], y1 - old[2]) / dt
+        w = abs(math.atan2(math.sin(a1 - old[3]), math.cos(a1 - old[3]))) / dt
         if v > self.get_parameter('stop_linear').value or w > self.get_parameter('stop_angular').value:
             return f'지게차가 움직이는 중 (직진 {v:.2f} m/s, 회전 {w:.2f} rad/s) → 멈춘 뒤 다시 요청'
         return None

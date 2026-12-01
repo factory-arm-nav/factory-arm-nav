@@ -157,8 +157,8 @@ def forklift_actions(context, params_file, standby):
                               'use_composition': 'True', 'use_respawn': 'False'}.items()),
         # 팔레트 스포너: 시작하면 지게차에 자동으로 붙은 세대 0 팔레트를 모두 떼고(D-107 규칙 2),
         # /forklift/spawn_pallet 서비스로 빈 팔레트를 만든다. 지게차 모델에 붙이기 플러그인이 있어 항상 필요
-        Node(package='forklift_mission', executable='pallet_spawner', output='screen',
-             parameters=[{'use_sim_time': True}]),
+        # use_sim_time은 켜지 않음: /clock(1000 Hz)마다 Python 실행기가 깨어나 CPU 1코어를 씀 (2026-12-02 측정)
+        Node(package='forklift_mission', executable='pallet_spawner', output='screen'),
     ]
     if lc('headless').lower() == 'false':      # Gazebo 3D 창
         actions.append(ExecuteProcess(cmd=['gz', 'sim', '-g'], output='screen'))
