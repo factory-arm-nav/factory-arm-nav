@@ -1,0 +1,142 @@
+# 성민 1주차 분류 검증
+
+분류 전용 Gazebo 월드에 4 m 컨베이어, 상단 카메라, 초기 자세가 정해진 1 kg 상자 네 개를 올린다. ROS에서 벨트를 제어하고 상자의 색·좌표·yaw·추적 ID를 관찰한다.
+
+## 실행
+
+저장소 루트에서 실행한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-select sorting_vision
+source install/setup.bash
+export ROS_DOMAIN_ID=81 GZ_PARTITION=sorting_bench
+ros2 launch sorting_vision bench.launch.py
+```
+
+Gazebo 3D 창과 함께 실행하려면 위 launch 명령 끝에 `gui:=true`를 붙인다. 이미 서버 모드로 실행 중이면 해당 launch를 종료하고 다시 실행한다. GUI 모드는 WSL에서 Qt X11과 소프트웨어 렌더링을 사용한다.
+
+다른 터미널에서도 ROS 환경을 불러오고 동일한 두 환경변수를 설정한다.
+
+```bash
+ros2 topic echo /sorting_bench/detections --once --full-length
+ros2 topic pub --once /conveyor/cmd_vel std_msgs/msg/Float64 '{data: 0.1}'
+ros2 topic echo /sorting_bench/detections --once --full-length
+ros2 topic pub --once /conveyor/cmd_vel std_msgs/msg/Float64 '{data: 0.0}'
+```
+
+양수 명령을 보내면 상자가 world의 −y 방향으로 이동한다. 카메라를 벗어날 때까지 y와 추적 ID를 확인한다. `/vision/debug_image`에는 검출 사각형과 색·ID가 표시된다. 처음 상자 위치로 돌아갈 때는 벤치를 재실행한다.
+
+## 핵심 구현
+
+- 월드의 벨트는 Gazebo TrackController로 동작한다. 초기 4색 상자와 카메라 위치는 SDF에 정의한다.
+- 비전 노드는 CameraInfo에서 초점 거리와 주점을 가져온다. HSV 마스크와 최소 면적 사각형으로 색과 긴 변을 검출한다.
+- 카메라 중심에서 상자 윗면 높이 0.67 m로 투영한다. 긴 변의 두 끝을 world 좌표로 바꾸고 180° 주기로 yaw를 정규화한다.
+- 같은 색의 가까운 검출을 프레임 사이에서 일대일로 연결한다. 촬영 시각 차와 위치 차로 속도를 계산한다.
+- 벤치 검출 결과는 JSON으로 발행한다. 공동 `factory_interfaces`가 준비되면 `BoxDetection`으로 연결한다.
+
+## 1주차 완료까지 남은 작업
+
+1. UR10e·MoveIt의 추적 구간 양 끝과 뒤 팔레트 최원거리 칸 도달을 확인한다. 빈 손으로 −y 방향 0.1 m/s 동기 궤적도 측정한다.
+2. 4컵 진공 그리퍼로 1 kg 상자를 윗면에서 집어 0.5 m 운반하고 놓는 동작을 20회 반복한다. 성공 횟수와 운반 중 낙하·위치 변화를 기록한다.
+3. 수동 좌표로 정지 픽 한 번을 완주한 뒤 비전 좌표를 사용해 회전된 4색 상자를 각 팔레트에 배치한다.
+4. Gazebo 촬영 자료와 실제 위치·yaw를 저장한다. HSV, 4색 YOLO-OBB, 상자 검출 YOLO+HSV를 같은 테스트셋에서 평가하고 D-106 결과를 기록한다.
+
+## UR10e 4컵 진공 그리퍼 미리보기
+
+```bash
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-select sorting_vision
+source install/setup.bash
+QT_QPA_PLATFORM=xcb LIBGL_ALWAYS_SOFTWARE=1 ros2 launch sorting_vision vacuum_arm.launch.py
+```
+
+별도 Gazebo 월드에서 UR10e에 장착한 진공 그리퍼 형상과 충돌 형상을 확인한다.
+컵 네 개는 2×2 직사각형의 모서리에 놓인다. 컵 중심 간격은 120 × 70 mm이고 바깥 지름까지 포함한 크기는 150 × 100 mm이다. 배열의 긴 방향을 상자 윗면의 긴 변과 맞춘다. 공통 접촉면의 중심이
+`gripper_tcp`이며, `tool0`에서 도구의 +Z 방향으로 70 mm 떨어져 있다.
+진공 부착·해제와 MoveIt 경로 실행은 아래의 통합 실행에서 사용한다.
+
+## UR10e와 분류 벤치 통합 실행
+
+기존 벤치나 그리퍼 미리보기를 종료한 다음 실행한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-select sorting_vision
+source install/setup.bash
+export ROS_DOMAIN_ID=81 GZ_PARTITION=sorting_bench
+ros2 launch sorting_vision sorting_arm_bench.launch.py gui:=true
+```
+
+RViz에서 목표 자세를 드래그해 계획을 보려면 위 명령에 `rviz:=true`를 붙인다.
+RViz는 Gazebo와 MoveIt에 사용한 동일한 URDF 및 SRDF를 실행 설정에서 받는다. `Gazebo sorting bench` 표시에서 월드 SDF의 컨베이어, 지지대, 팔레트와 Gazebo 실시간 위치를 반영한 4색 상자를 볼 수 있다. RViz 마커는 시각화용이며 기존 MoveIt 충돌 장면 적용 방식은 별도로 유지된다.
+
+Gazebo에서 바닥에 고정한 UR10e, 2×2 진공 그리퍼, 컨베이어, 카메라, 분류용 팔레트 네 장을 같은 월드에 띄운다. 이 벤치에서 컨베이어 중심은 월드 x=0.75 m이고 벨트 상면은 z=0.55 m이다. 분류 벤치에서 팔레트는 상판의 크기와 적재 높이를 맞춘 단순 충돌체다.
+
+다른 터미널에서 ROS 환경과 같은 `ROS_DOMAIN_ID`를 설정한 후 도달 계획을 요청한다.
+
+```bash
+ros2 service call /sorting_reach_check/check_center std_srvs/srv/Trigger '{}'
+ros2 service call /sorting_reach_check/check_inlet std_srvs/srv/Trigger '{}'
+ros2 service call /sorting_reach_check/check_outlet std_srvs/srv/Trigger '{}'
+ros2 service call /sorting_reach_check/check_rear_red std_srvs/srv/Trigger '{}'
+ros2 service call /sorting_reach_check/check_rear_green std_srvs/srv/Trigger '{}'
+```
+
+이 서비스는 벨트와 팔레트를 MoveIt 충돌 장면에 추가하고 현재 관절 자세에서 목표 자세까지 계획한다. `MoveIt result: 1`은 계획 성공이다. 실제 궤적 실행, 상자와 적재물의 동적 충돌 검사, 흡착·해제, 정지 픽은 이 서비스의 검증 범위 밖이다.
+
+### 픽 위치에서 컨베이어 자동 정지
+
+`sorting_arm_bench.launch.py`는 기본적으로 벨트를 0.10 m/s로 움직인다.
+상자 중심이 팔 앞의 픽 위치(월드 x=0.75 m, y=0 m 부근)에 들어오면 정지한다.
+Gazebo의 Entity Tree에서 앞 상자를 선택해 벨트 밖으로 옮기거나 삭제하면
+픽 구역이 0.3초간 비어 있는 것을 확인한 뒤 벨트가 재출발한다.
+다음 상자가 들어오면 같은 동작을 반복한다.
+
+자동 제어는 Gazebo의 논리 카메라에서 픽 구역 점유 여부를 읽는다.
+RGB 카메라 영상과 상자 흡착 로직은 별도로 동작한다.
+수동 ROS 속도 명령을 시험할 때는 launch에 `auto_conveyor:=false`를 붙인다.
+
+### 정지 상자 픽 실행
+
+통합 실행에서 첫 상자가 팔 앞에 도착해 벨트가 멈출 때까지 기다린다.
+다른 터미널에서 같은 ROS 도메인을 설정한 뒤 한 번 호출한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+export ROS_DOMAIN_ID=81
+ros2 service call /sorting_vacuum_pick/pick std_srvs/srv/Trigger '{}'
+```
+
+논리 카메라로 현재 상자의 색·위치·회전각을 읽고 MoveIt으로 접근, 하강, 들어 올리기, 색별 팔레트로 이동, 내려놓기, 후퇴를 실행한다.
+흡착 전에는 컵 중앙과 상자 윗면의 위치 및 컵의 하향 자세를 검사한다.
+Gazebo의 고정 관절로 진공 부착과 해제를 모사한다. 흡착 waypoint는 컵 충돌 형상이 상자에 파고들지 않도록 상자 윗면에서 12 mm 위로 둔다. 운반 전에 그리퍼 TCP를 바닥 기준 0.96 m까지 수직으로 올리고 운반 경로에도 높이 하한을 적용한다.
+별도 논리 카메라가 읽은 주변 상자와 그리퍼에 부착한 상자는 MoveIt 충돌 검사에 포함한다.
+뒤 팔레트로 내려가는 직선 경로를 끝까지 계산할 수 없으면 상자를 든 채 팔레트 위 접근 자세로 재계획한다. 팔이 후퇴할 때까지 컨베이어를 정지시킨 뒤 다음 상자를 보낸다.
+상자 위 접근 자세만 Gazebo에서 확인하려면 같은 조건에서
+`ros2 service call /sorting_vacuum_pick/preview_approach std_srvs/srv/Trigger '{}'`를 호출한다.
+팔은 접근 자세를 유지하며, 픽 구역에 상자가 있으므로 벨트도 멈춰 있다.
+
+한 호출은 상자 하나를 처리한다. 실패하면 벨트가 정지 상태를 유지하므로 로그의 실패 단계를 확인하고 벤치를 재시작한다.
+기존 컨베이어 단독 동작은 `vacuum_pick:=false`로 확인할 수 있다.
+
+### 1주차 동작 검증
+
+새 벤치를 실행하고 같은 ROS 도메인의 두 번째 터미널에서 다음 명령을 사용한다.
+첫 상자가 멈추면 픽을 요청하고, 후퇴 후 Gazebo가 보고한 상자 중심이 해당 팔레트 위에 있는지 확인한다.
+파랑·빨강·초록·노랑을 순서대로 검사하므로 이미 픽을 수행한 월드는 재시작한다. 4색 모두 Gazebo의 실제 위치로 해당 팔레트 배치를 확인했다.
+
+```bash
+ros2 run sorting_vision verify_week1.py
+```
+
+빈 그리퍼의 벨트 동기 궤적은 별도로 시험한다. 시험 중 벨트를 정지하고,
+상자 위에서 월드 −y 방향으로 0.30 m 직선을 계획한다. 계획의 중간 구간 목표 속도는
+0.10 m/s이며, 실제 TCP의 중간 구간 평균 속도와 목표 차이를 출력한다.
+
+```bash
+ros2 service call /sorting_vacuum_pick/check_belt_sync std_srvs/srv/Trigger '{}'
+```
+
+현재 정지 픽은 Gazebo 논리 카메라의 상자 자세를 사용한다. RGB 비전 좌표를 바로 사용하는 정지 픽과
+HSV·YOLO-OBB·YOLO+HSV 동일 데이터 비교는 별도 검증이 필요하다.

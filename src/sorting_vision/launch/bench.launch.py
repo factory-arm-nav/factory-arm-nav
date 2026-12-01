@@ -1,0 +1,63 @@
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
+
+
+def generate_launch_description():
+    world = PathJoinSubstitution([
+        FindPackageShare("sorting_vision"), "worlds", "sorting_bench.sdf",
+    ])
+    gui = LaunchConfiguration("gui")
+    auto = LaunchConfiguration("auto_conveyor")
+    return LaunchDescription([
+        DeclareLaunchArgument("wait_for_arm", default_value="false"),
+        DeclareLaunchArgument("auto_conveyor", default_value="false"),
+        DeclareLaunchArgument("gui", default_value="false", description="Open the Gazebo 3D window"),
+        ExecuteProcess(
+            cmd=["gz", "sim", "-r", world],
+            condition=IfCondition(gui),
+            additional_env={"QT_QPA_PLATFORM": "xcb", "LIBGL_ALWAYS_SOFTWARE": "1"},
+            output="screen",
+        ),
+        DeclareLaunchArgument("render_flag", default_value="--headless-rendering"),
+        ExecuteProcess(
+            cmd=["gz", "sim", "-s", "-r", LaunchConfiguration("render_flag"), world],
+            condition=UnlessCondition(gui),
+            output="screen",
+        ),
+        Node(
+            package="ros_gz_bridge",
+            executable="parameter_bridge",
+            arguments=[
+                "/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock",
+                "/conveyor_cam/image_raw@sensor_msgs/msg/Image[gz.msgs.Image",
+                "/conveyor_cam/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+                "/model/conveyor/link/belt/track_cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
+            ],
+            remappings=[
+                ("/model/conveyor/link/belt/track_cmd_vel", "/conveyor/cmd_vel"),
+            ],
+        ),
+        Node(
+            package="ros_gz_bridge",
+            executable="parameter_bridge",
+            condition=IfCondition(auto),
+            arguments=["/sorting_bench/pick_presence@ros_gz_interfaces/msg/LogicalCameraImage[gz.msgs.LogicalCameraImage"],
+        ),
+        Node(
+            package="sorting_vision",
+            executable="conveyor_auto.py",
+            condition=IfCondition(auto),
+            parameters=[{"wait_for_arm": LaunchConfiguration("wait_for_arm")}],
+            output="screen",
+        ),
+        Node(
+            package="sorting_vision",
+            executable="overhead_vision.py",
+            parameters=[{"use_sim_time": True}],
+            output="screen",
+        ),
+    ])
