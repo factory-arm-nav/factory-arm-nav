@@ -257,7 +257,7 @@ colcon build --symlink-install && source install/setup.bash
 ros2 launch forklift_navigation sim_nav.launch.py                 # 공장 world + 지게차(TurtleBot3 대역) + Nav2
 ros2 launch forklift_navigation sim_nav.launch.py with_person:=true   # 사람 3명 포함
 source .venv/bin/activate
-ros2 run --prefix python3 control_gui control_gui                  # 전체 관제 GUI (가상환경 Python으로 실행)
+ros2 run --prefix python3 control_gui control_gui                  # 전체 관제 GUI: 시뮬레이션 켜기·끄기, 목적지 보내기까지 이 창에서
 python3 src/forklift_navigation/scripts/drive_check.py             # 7개 지점 주행 확인
 
 # 5) 전체 실행 (factory_bringup 만든 뒤 갱신 예정)

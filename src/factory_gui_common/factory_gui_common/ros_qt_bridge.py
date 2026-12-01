@@ -24,6 +24,8 @@ from factory_interfaces.msg import Inventory, SafetyAlert
 from nav_msgs.msg import OccupancyGrid, Path
 from PySide6.QtCore import QObject, Signal
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.clock import JumpThreshold
+from rclpy.duration import Duration
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from tf2_ros import Buffer, TransformListener
 
@@ -44,8 +46,9 @@ class RosQtBridge(QObject):
     path_received = Signal(object)           # [(x, y), ...] Nav2 전역 경로
     inventory_received = Signal(object)      # factory_interfaces/Inventory
     safety_alert = Signal(object)            # factory_interfaces/SafetyAlert
-    sim_time = Signal(float)                 # 시뮬레이션 시간 [s]
+    sim_time = Signal(float)                 # 시뮬레이션 시간 [s], 10 Hz
     pose_lost = Signal(str)                  # 로봇 위치를 못 구할 때 이유
+    time_reset = Signal()                    # 시뮬레이션 시간이 뒤로 감 (다시 시작) → 화면의 자취·경로 지우기
 
     def __init__(self, node_name: str, robot_frame: str = 'base_link', map_frame: str = 'map',
                  pose_rate_hz: float = 10.0):
@@ -99,6 +102,15 @@ class RosQtBridge(QObject):
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, n)
         n.create_timer(self._pose_period, self._poll_pose)
+        # 시뮬레이션을 다시 시작하면 시간이 0으로 돌아간다. 그대로 두면 TF 버퍼가 새 데이터를
+        # '과거 데이터(TF_OLD_DATA)'로 보고 버려서 로봇 위치가 멈춘다 → 시간이 1초 이상 뒤로 가면 버퍼를 비운다.
+        self._jump_handle = n.get_clock().create_jump_callback(
+            JumpThreshold(min_forward=None, min_backward=Duration(seconds=-1.0), on_clock_change=True),
+            post_callback=self._on_time_jump)
+
+    def _on_time_jump(self, _jump):
+        self._tf_buffer.clear()
+        self.time_reset.emit()
 
     def _on_map(self, msg: OccupancyGrid):
         info = msg.info
@@ -109,7 +121,7 @@ class RosQtBridge(QObject):
         self.path_received.emit([(p.pose.position.x, p.pose.position.y) for p in msg.poses])
 
     def _poll_pose(self):
-        self.sim_time.emit(self.node.get_clock().now().nanoseconds * 1e-9)
+        self.sim_time.emit(self.node.get_clock().now().nanoseconds * 1e-9)   # 10 Hz (사람 위치 계산에도 씀)
         try:
             t = self._tf_buffer.lookup_transform(self._map_frame, self._robot_frame, rclpy.time.Time())
         except Exception as e:  # 아직 위치 추정 전이거나 TF 끊김

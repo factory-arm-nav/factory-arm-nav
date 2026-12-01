@@ -9,8 +9,8 @@
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 PALLET_COLORS = {'BLUE': '#1f5fd1', 'YELLOW': '#e0b400', 'RED': '#d62b2b', 'GREEN': '#2e9b3c'}
@@ -37,6 +37,8 @@ PLAN_ORDER = ['walkway', 'outbound', 'standby', 'zone', 'conveyor', 'camera', 'b
 
 
 class MapView(QWidget):
+    goal_clicked = Signal(float, float)   # 지도를 두 번 누른 곳의 world 좌표
+
     def __init__(self, zone: dict, shapes, walkers, bounds, photo=None, parent=None):
         super().__init__(parent)
         self.setMinimumSize(640, 560)
@@ -52,10 +54,16 @@ class MapView(QWidget):
         self._pose_ok = False
         self._path = []
         self._trail = []
+        self.show_people = False   # 사람(시뮬레이션 정답 위치) 표시
+        self._sim_t = None
+        self._static = None        # 배경·팔레트·이름표를 미리 그려 둔 그림 (크기·배경이 바뀔 때만 다시 그림)
+        self._static_key = None
+        self._map_version = 0
 
     # ---- 데이터 받기 (bridge 시그널에 연결) ----
     def set_mode(self, mode: str):
         self.mode = mode
+        self._static = None
         self.update()
 
     def set_map(self, m):
@@ -66,6 +74,8 @@ class MapView(QWidget):
         img = np.ascontiguousarray(np.flipud(img))        # 화면 위쪽 = +y
         h, w = img.shape
         self._map_qimage = QImage(img.data, w, h, w, QImage.Format_Grayscale8).copy()
+        self._map_version += 1
+        self._static = None
         self.update()
 
     def set_pose(self, x, y, yaw):
@@ -76,6 +86,20 @@ class MapView(QWidget):
 
     def set_pose_lost(self, _reason):
         self._pose_ok = False
+        self.update()
+
+    def set_sim_time(self, t: float):
+        self._sim_t = t
+        if self.show_people:
+            self.update()
+
+    def set_show_people(self, on: bool):
+        self.show_people = bool(on)
+        self.update()
+
+    def reset_run(self):
+        """시뮬레이션 다시 시작 때: 이전 실행의 자취·경로·위치 지우기."""
+        self._trail, self._path, self._pose = [], [], None
         self.update()
 
     def set_path(self, pts):
@@ -93,6 +117,17 @@ class MapView(QWidget):
     def _px(self, x, y):
         x0, y1, s, ox, oy = self._transform()
         return QPointF(ox + (x - x0) * s, oy + (y1 - y) * s)
+
+    def _world(self, px, py):
+        """화면 좌표 → world 좌표 (_px의 반대)"""
+        x0, y1, s, ox, oy = self._transform()
+        return x0 + (px - ox) / s, y1 - (py - oy) / s
+
+    def mouseDoubleClickEvent(self, e):
+        x, y = self._world(e.position().x(), e.position().y())
+        x0, y0, x1, y1 = self._bounds
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            self.goal_clicked.emit(x, y)
 
     def _scale(self):
         return self._transform()[2]
@@ -196,9 +231,8 @@ class MapView(QWidget):
                     '출고장', '#7b3fa0', 10, True)
 
     # ---- 그리기 ----
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
+    def _draw_static(self, p):
+        """움직이지 않는 것: 배경(도면·지도·사진), 출고장 번호, 팔레트·진입 화살표."""
         p.fillRect(self.rect(), QColor('#e8e8e8'))
 
         if self.mode == 'plan':
@@ -241,6 +275,19 @@ class MapView(QWidget):
             for da in (2.6, -2.6):
                 p.drawLine(b, QPointF(b.x() + 8 * math.cos(ang + da), b.y() + 8 * math.sin(ang + da)))
 
+    def paintEvent(self, _e):
+        key = (self.mode, self.width(), self.height(), self._map_version)
+        if self._static is None or self._static_key != key:
+            self._static = QPixmap(self.size())
+            sp = QPainter(self._static)
+            sp.setRenderHint(QPainter.Antialiasing)
+            self._draw_static(sp)
+            sp.end()
+            self._static_key = key
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._static)
+        p.setRenderHint(QPainter.Antialiasing)
+
         # Nav2 경로
         if len(self._path) > 1:
             path = QPainterPath(self._px(*self._path[0]))
@@ -254,6 +301,24 @@ class MapView(QWidget):
             p.setPen(QPen(QColor(255, 120, 0, 150), 1.6))
             for a, b in zip(self._trail, self._trail[1:]):
                 p.drawLine(self._px(*a), self._px(*b))
+
+        # 사람: world 파일의 걷는 경로 + 시뮬레이션 시각으로 계산한 '정답 위치' (시뮬레이션에서만 가능)
+        if self.show_people and self._sim_t is not None and self._sim_t > 0:
+            sc = self._scale()
+            for w in self._walkers:
+                x, y, yaw = w.pose_at(self._sim_t)
+                c = self._px(x, y)
+                p.setPen(QPen(QColor('#6a1b9a'), 1.5))
+                p.setBrush(QColor(156, 39, 176, 90))                     # 사람 주변 0.5 m
+                p.drawEllipse(c, 0.5 * sc, 0.5 * sc)
+                p.setBrush(QColor('#8e24aa'))                            # 몸
+                p.drawEllipse(c, 0.22 * sc, 0.22 * sc)
+                head = self._px(x + 0.12 * math.cos(yaw), y + 0.12 * math.sin(yaw))
+                p.setBrush(QColor('#f3d1b5'))                            # 머리 (보는 방향 쪽)
+                p.drawEllipse(head, 0.1 * sc, 0.1 * sc)
+            if self._walkers:
+                x, y, _ = self._walkers[0].pose_at(self._sim_t)
+                self._label(p, x + 0.9, y + 0.55, '사람 (시뮬레이션 정답)', '#6a1b9a', 8, True, bg=True)
 
         # 지게차
         if self._pose is not None:
