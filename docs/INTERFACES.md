@@ -107,7 +107,7 @@ float32 progress                # 0~1
 | `PickPlace` 성공 | 해당 색 +1 | 분류 관리자 |
 | `FetchZone` 수락 | 해당 색 `reserved = true` (그 색은 팔이 놓지 않음) | 분류 관리자가 액션 상태 구독 |
 | 피드백 `LIFT` 완료 | 해당 색 0, `pallet_present = false` | 분류 관리자 |
-| 피드백 `LEAVE_ZONE` 완료 (지게차가 구역을 벗어남) | 스포너로 같은 자리에 빈 팔레트 생성 → `pallet_present = true`, `reserved = false` → 그 색 분류 재개 | 분류 관리자 |
+| 피드백 `LEAVE_ZONE` 완료 (지게차가 구역을 벗어남) | **지게차 쪽이** 같은 자리에 빈 팔레트를 스폰한 뒤 이 피드백을 보냄 → 분류 관리자가 `pallet_present = true`, `reserved = false` → 그 색 분류 재개 | 지게차(스폰) / 분류 관리자(재고) |
 | 피드백 `DROP` 완료 | `outbound_free − 1` | 분류 관리자 |
 | `FetchZone` 성공 | 위 단계가 모두 끝난 상태 | — |
 | `FetchZone` 실패·취소 | `reserved = false`, 수량 유지 | 분류 관리자 |

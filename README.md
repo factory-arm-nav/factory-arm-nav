@@ -17,15 +17,15 @@
                                                      자세추정 위험 감지 → 감속/정지/경보 → 관제 GUI
 ```
 
-| 하위 시스템 | 하는 일 | 담당 |
+| 하위 시스템 | 하는 일 | 담당 (분류 로봇 = 성민 / 자율주행 지게차 = 지게차 담당) |
 |---|---|---|
-| 비전 | 컨베이어 위 상자 색 4종 인식 + 월드 좌표·회전각 산출 + **객체 추적**(ID·속도·도착 시점 예측) | A |
-| 분류 관리자 | 지정 수량 분류 시퀀스, 색별 재고 집계 | A |
-| 업무 화면 + 에이전트 | 작업자가 주문·현황 확인, 자연어로 반출 지시 | A |
-| 로봇팔 | 움직이는 상자를 **추적 픽**(벨트 속도에 맞춰 따라가며 집게 파지) → 색별 팔레트의 빈 칸에 플레이스 | B |
-| 지게차 | Nav2 자율주행, 팔레트 들기·내리기, 출고장 이동 | B |
-| 안전 | 사람 자세추정 → 위험도 판단 → 감속·정지·경보 | B |
-| 관제 GUI | 지게차 위치·작업 상태·카메라·경보 이력 표시 | B |
+| 비전 | 컨베이어 위 상자 색 4종 인식 + 월드 좌표·회전각 산출 + **객체 추적**(ID·속도·도착 시점 예측) | 성민 |
+| 분류 관리자 | 지정 수량 분류 시퀀스, 색별 재고 집계 | 성민 |
+| 업무 화면 + 에이전트 | 작업자가 주문·현황 확인, 자연어로 반출 지시 | 성민 |
+| 로봇팔 | 움직이는 상자를 **추적 픽**(벨트 속도에 맞춰 따라가며 집게 파지) → 색별 팔레트의 빈 칸에 플레이스 | 성민 |
+| 지게차 | Nav2 자율주행, 팔레트 들기·내리기, 출고장 이동, 빈 팔레트 스폰 | 지게차 담당 |
+| 안전 | 사람 자세추정 → 위험도 판단 → 감속·정지·경보 | 지게차 담당 |
+| 전체 관제 GUI | 공장 전체(분류 셀 상태·재고, 지게차 위치·미션, 카메라, 경보 이력, 비상정지) 표시 | 지게차 담당 |
 
 역할·주차별 계획: [ROLES.md](ROLES.md) · 기술 결정과 근거: [DECISION.md](DECISION.md) ·
 ROS 인터페이스: [docs/INTERFACES.md](docs/INTERFACES.md) · 비전 모델 비교 계획: [docs/MODEL_COMPARISON.md](docs/MODEL_COMPARISON.md)
@@ -188,15 +188,15 @@ factory_amr_nav/                 ← 이 폴더가 colcon 워크스페이스 루
 │   ├── factory_interfaces/      # 공동  msg / srv / action (ament_cmake)
 │   ├── factory_gazebo/          # 공동  world, 모델(컨베이어·상자·팔레트·사람), 스포너
 │   ├── factory_bringup/         # 공동  전체 실행 launch, 성능 프로파일
-│   ├── sorting_vision/          # A    비전 노드, 좌표 변환
-│   ├── sort_manager/            # A    지정 수량 시퀀스, 재고
-│   ├── worker_ui/               # A    업무 화면(PySide6) + 에이전트
-│   ├── sorting_arm/             # B    UR10e + 집게 그리퍼 + MoveIt2 픽앤플레이스 (기존 UR 패키지 기반)
-│   ├── forklift_description/    # B    지게차 URDF/xacro
-│   ├── forklift_navigation/     # B    Nav2 설정, 지도, FetchZone 액션 서버
-│   ├── safety_monitor/          # B    자세추정 위험 감지, collision_monitor·twist_mux 설정
-│   └── control_gui/             # B    관제 GUI(PySide6)
-├── tools/model_comparison/      # A    데이터 수집·라벨링·학습·평가 스크립트 (colcon 빌드 대상 아님)
+│   ├── sorting_vision/          # 성민 비전 노드, 좌표 변환
+│   ├── sort_manager/            # 성민 지정 수량 시퀀스, 재고
+│   ├── worker_ui/               # 성민 업무 화면(PySide6) + 에이전트
+│   ├── sorting_arm/             # 지게차 UR10e + 집게 그리퍼 + MoveIt2 픽앤플레이스 (기존 UR 패키지 기반)
+│   ├── forklift_description/    # 지게차 지게차 URDF/xacro
+│   ├── forklift_navigation/     # 지게차 Nav2 설정, 지도, FetchZone 액션 서버
+│   ├── safety_monitor/          # 지게차 자세추정 위험 감지, collision_monitor·twist_mux 설정
+│   └── control_gui/             # 지게차 관제 GUI(PySide6)
+├── tools/model_comparison/      # 성민 데이터 수집·라벨링·학습·평가 스크립트 (colcon 빌드 대상 아님)
 ├── maps/                        # slam_toolbox로 만든 지도
 └── experiments/                 # KPI 측정 결과, 로그, 그래프
 ```
@@ -247,8 +247,8 @@ colcon build --symlink-install && source install/setup.bash
 
 # 3) 실행 (패키지가 생기면 갱신)
 ros2 launch factory_bringup sim.launch.py gui:=false     # 전체
-ros2 launch factory_bringup sorting_only.launch.py       # A 개발용: 분류 셀만
-ros2 launch factory_bringup forklift_only.launch.py      # B 개발용: 창고 + 지게차만
+ros2 launch factory_bringup sorting_only.launch.py       # 성민 개발용: 분류 셀만
+ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개발용: 창고 + 지게차만
 ```
 
 ## 9. 협업 규칙
