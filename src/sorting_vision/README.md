@@ -33,7 +33,7 @@ ros2 topic pub --once /conveyor/cmd_vel std_msgs/msg/Float64 '{data: 0.0}'
 - 비전 노드는 CameraInfo에서 초점 거리와 주점을 가져온다. HSV 마스크와 최소 면적 사각형으로 색과 긴 변을 검출한다.
 - 카메라 중심에서 상자 윗면 높이 0.67 m로 투영한다. 긴 변의 두 끝을 world 좌표로 바꾸고 180° 주기로 yaw를 정규화한다.
 - 같은 색의 가까운 검출을 프레임 사이에서 일대일로 연결한다. 촬영 시각 차와 위치 차로 속도를 계산한다.
-- 벤치 검출 결과는 JSON으로 발행한다. 공동 `factory_interfaces`가 준비되면 `BoxDetection`으로 연결한다.
+- 벤치 검출 결과는 JSON으로 발행한다. 공동 `factory_interfaces`가 ROS 환경에 있으면 `/vision/detections`에도 `BoxDetection`으로 발행한다.
 
 ## 1주차 완료까지 남은 작업
 
@@ -128,6 +128,8 @@ Gazebo의 고정 관절로 진공 부착과 해제를 모사한다. 흡착 waypo
 
 ```bash
 ros2 run sorting_vision verify_week1.py
+# 파랑·빨강 두 상자만 확인
+ros2 run sorting_vision verify_week1.py --count 2
 ```
 
 빈 그리퍼의 벨트 동기 궤적은 별도로 시험한다. 시험 중 벨트를 정지하고,
@@ -140,3 +142,15 @@ ros2 service call /sorting_vacuum_pick/check_belt_sync std_srvs/srv/Trigger '{}'
 
 현재 정지 픽은 Gazebo 논리 카메라의 상자 자세를 사용한다. RGB 비전 좌표를 바로 사용하는 정지 픽과
 HSV·YOLO-OBB·YOLO+HSV 동일 데이터 비교는 별도 검증이 필요하다.
+
+### 팀 ROS 인터페이스 연동
+
+공동 `factory_interfaces`가 빌드된 작업공간의 `install/setup.bash`를 불러온 뒤 분류 벤치를 실행한다. 동일 ROS 도메인의 관제나 분류 클라이언트가 아래 인터페이스를 사용할 수 있다. 공통 패키지가 없어도 기존 벤치 명령은 동작한다.
+
+| 인터페이스 | 분류 벤치 제공 동작 |
+|---|---|
+| `/vision/detections` | RGB 카메라의 색, 월드 좌표, yaw, 촬영 시각, 추적 ID, 속도, 추적 구간 도착 예상 시각을 `BoxDetection`으로 발행한다. 위치 예측이 불가능하면 ETA는 0이다. |
+| `/arm/pick_place` | `PickPlace` 액션으로 멈춘 상자를 집는다. 대문자 색상, `stop_and_pick=true`, `slot_index=0`을 사용한다. 요청 위치와 각도가 픽 위치의 상자와 일치할 때만 움직인다. 최종 흡착 정렬에는 벤치의 Gazebo 자세를 사용한다. |
+| `/inventory` | `Inventory`를 1 Hz와 상태 변경 시 발행한다. 색 순서는 파랑·빨강·초록·노랑이며 배치 완료 후 해당 색 수량이 증가한다. 분류 벤치의 초기 팔레트 4장과 출고장 4칸을 기준으로 표시한다. |
+
+지게차 반출 예약·재고 차감과 전체 월드 통합은 지게차의 `FetchZone` 서버 및 팔레트 상태와 연결해야 한다. `StartSorting`, 이동 중 추적 픽, 팔레트 여러 칸 적재는 현재 벤치 액션 범위에 포함되지 않는다.

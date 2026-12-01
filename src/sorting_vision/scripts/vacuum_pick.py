@@ -2,7 +2,7 @@
 """Execute one stationary carton pick-and-place in the Gazebo sorting bench."""
 
 import math
-from threading import Event
+from threading import Event, Lock
 from time import monotonic, sleep
 
 import rclpy
@@ -10,11 +10,11 @@ from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, MotionPlanRequest, PositionConstraint
 from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPositionIK
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, ActionServer, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from ros_gz_interfaces.msg import LogicalCameraImage
 from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import Bool, Empty, Float64, String
@@ -22,6 +22,17 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from reach_check import PALLETS, bench_collision_scene, collision_box, goal_constraints
+
+
+try:
+    from factory_interfaces.action import PickPlace
+    from factory_interfaces.msg import Inventory
+except ModuleNotFoundError as exc:
+    if exc.name != "factory_interfaces":
+        raise
+    PickPlace = Inventory = None
+
+INVENTORY_COLORS = ("blue", "red", "green", "yellow")
 
 
 CARTON_SIZE = (0.20, 0.13, 0.12)
@@ -68,6 +79,7 @@ class CartesianPlanningError(RuntimeError):
 class VacuumPick(Node):
     def __init__(self):
         super().__init__("sorting_vacuum_pick")
+        self.operation_lock = Lock()
         self.busy = False
         self.fault = False
         self.states = {}
@@ -112,6 +124,61 @@ class VacuumPick(Node):
         self.create_service(Trigger, "~/check_belt_sync", self.check_belt_sync,
                             callback_group=self.pick_group)
         self.create_timer(0.1, self.publish_clear)
+        self.inventory_output = None
+        if PickPlace is not None:
+            self.inventory_output = self.create_publisher(
+                Inventory, "/inventory", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            )
+            self.shared_pick = ActionServer(
+                self, PickPlace, "/arm/pick_place", execute_callback=self.execute_shared_pick,
+                goal_callback=self.accept_shared_pick, callback_group=self.pick_group,
+            )
+            self.create_timer(1.0, self.publish_inventory)
+            self.publish_inventory()
+        else:
+            self.get_logger().info("factory_interfaces unavailable; using standalone bench services.")
+
+    def publish_inventory(self):
+        if self.inventory_output is None:
+            return
+        completed = self.completed.copy()
+        message = Inventory()
+        message.header.frame_id = "world"
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.counts = [int(color in completed) for color in INVENTORY_COLORS]
+        message.pallet_present = [True] * 4
+        message.outbound_free = 4
+        message.processed = len(completed)
+        message.target = len(INVENTORY_COLORS)
+        message.sort_state = (
+            "PAUSED" if self.fault else "DONE" if message.processed == message.target
+            else "RUNNING" if self.busy else "IDLE"
+        )
+        self.inventory_output.publish(message)
+
+    def accept_shared_pick(self, request):
+        # The standalone bench has one fixed carton and one center slot per
+        # color. Intercept picks and other slots need their own executors.
+        if (not request.stop_and_pick or request.slot_index != 0
+                or request.color not in {color.upper() for color in INVENTORY_COLORS}
+                or self.fault or self.operation_lock.locked()):
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+
+    def execute_shared_pick(self, goal):
+        response = self.pick(None, Trigger.Response(), goal=goal)
+        result = PickPlace.Result(success=response.success)
+        if response.success:
+            goal.succeed()
+        else:
+            result.error = response.message
+            goal.abort()
+        return result
+
+    @staticmethod
+    def feedback(goal, stage):
+        if goal is not None:
+            goal.publish_feedback(PickPlace.Feedback(stage=stage))
 
     def receive_station(self, message):
         self.station = (monotonic(), message)
@@ -290,7 +357,16 @@ class VacuumPick(Node):
         if not samples or sample[0] > samples[-1][0]:
             samples.append(sample)
 
-    def check_belt_sync(self, _, response):
+    def check_belt_sync(self, request, response):
+        if not self.operation_lock.acquire(blocking=False):
+            response.message = "The arm is already working."
+            return response
+        try:
+            return self.run_belt_sync(request, response)
+        finally:
+            self.operation_lock.release()
+
+    def run_belt_sync(self, _, response):
         if self.fault or not all(self.states.get(color) == "detached" for color in PALLETS):
             response.message = "The arm must be ready and all cups detached."
             return response
@@ -421,7 +497,16 @@ class VacuumPick(Node):
     def preview_approach(self, request, response):
         return self.pick(request, response, preview=True)
 
-    def pick(self, _, response, preview=False):
+    def pick(self, _, response, preview=False, goal=None):
+        if not self.operation_lock.acquire(blocking=False):
+            response.message = "The arm is already working."
+            return response
+        try:
+            return self.run_pick(response, preview, goal)
+        finally:
+            self.operation_lock.release()
+
+    def run_pick(self, response, preview, goal):
         if self.fault:
             response.message = "Pick paused after a fault. Restart the bench to reset."
             return response
@@ -438,13 +523,27 @@ class VacuumPick(Node):
         except RuntimeError as error:
             response.message = str(error)
             return response
+        if goal is not None:
+            request = goal.request
+            point = request.pick_position
+            # Check the caller's pose against the settled carton before moving.
+            # The scene sensor supplies the final contact correction in this bench.
+            delta = math.dist((point.x, point.y, point.z), (x, y, z))
+            yaw_error = (abs(math.remainder(request.pick_yaw - yaw, math.pi))
+                         if math.isfinite(request.pick_yaw) else math.inf)
+            if (request.color != color.upper() or not math.isfinite(delta)
+                    or not math.isfinite(yaw_error) or delta > 0.04 or yaw_error > 0.18):
+                response.message = "MISSED_WINDOW: goal does not match the stopped carton."
+                return response
         self.busy = True
+        self.publish_inventory()
         self.arm_clear.publish(Bool(data=False))
         px, py, place_yaw = PALLETS[color]
         # Keep the belt stopped for the entire transfer. The first-tier
         # placement is centered on its pallet with release clearance.
         try:
             self.update_collision_scene(color)
+            self.feedback(goal, "WAIT_INTERCEPT")
             self.move("approach", x, y, z + 0.12, yaw, front_pick=True)
             if preview:
                 # Leave the arm above the selected carton for visual inspection.
@@ -454,6 +553,7 @@ class VacuumPick(Node):
             observed_color, (x, y, z, _) = self.target()
             if observed_color != color:
                 raise RuntimeError("The carton at the pick station changed during approach.")
+            self.feedback(goal, "SYNC_DESCEND")
             try:
                 self.vertical("descend", z + SUCTION_GAP, (x, y))
             except CartesianPlanningError:
@@ -462,10 +562,20 @@ class VacuumPick(Node):
                 self.move("align above carton", x, y, z + 0.06, yaw, front_pick=True)
                 self.vertical("descend", z + SUCTION_GAP, (x, y))
             self.verify_contact(x, y, z)
+            self.feedback(goal, "CLOSE")
             self.set_vacuum(color, True)
             self.update_collision_scene(color, attached=True)
+            self.feedback(goal, "LIFT")
             self.vertical("lift", z + 0.15)
             self.vertical("raise above queue", TRANSFER_TCP_Z)
+            self.feedback(goal, "MOVE")
+            if px < 0.0:
+                # Reach the rear pallets around the arm's left/right side.
+                # Splitting the sweep lets each plan choose a valid wrist
+                # configuration without dropping below the transfer height.
+                side_y = math.copysign(0.58, py)
+                self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
+                          place_yaw, keep_above=True)
             self.move("transfer", px, py, TRANSFER_TCP_Z, place_yaw, keep_above=True)
             try:
                 self.vertical("lower above pallet", PALLET_APPROACH_Z)
@@ -476,13 +586,16 @@ class VacuumPick(Node):
                 # and the collision scene still active.
                 self.get_logger().warning(f"{error} Replanning above the {color} pallet.")
                 self.move("realign above pallet", px, py, PALLET_APPROACH_Z, place_yaw)
+            self.feedback(goal, "PLACE")
             self.vertical("place", PLACE_TCP_Z)
+            self.feedback(goal, "OPEN")
             self.set_vacuum(color, False)
             self.update_collision_scene(color)
             # Reverse the short placement stroke to clear the released box.
             # Driving straight up to transfer height from a rear pallet can
             # exceed the wrist's available range. The next approach is
             # planned independently against the now-placed carton.
+            self.feedback(goal, "RETURN")
             try:
                 self.vertical("retreat", PALLET_APPROACH_Z)
             except CartesianPlanningError as error:
@@ -499,6 +612,7 @@ class VacuumPick(Node):
             self.get_logger().error(response.message)
         finally:
             self.busy = False
+            self.publish_inventory()
         return response
 
 

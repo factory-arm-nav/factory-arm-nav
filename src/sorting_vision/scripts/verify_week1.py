@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Run four bench picks and verify each released carton on its matching pallet."""
 
+import argparse
 import math
+import sys
 from time import monotonic
 
 import rclpy
 from rclpy.node import Node
+from rclpy.utilities import remove_ros_args
 from rclpy.qos import qos_profile_sensor_data
 from ros_gz_interfaces.msg import LogicalCameraImage
 from std_msgs.msg import Float64
@@ -63,10 +66,10 @@ class WeekOneCheck(Node):
         across = -dx * math.sin(yaw) + dy * math.cos(yaw)
         return abs(along) <= 0.18 and abs(across) <= 0.11 and abs(pos[2] - 0.21) <= 0.02
 
-    def run(self):
+    def run(self, count):
         if not self.pick.wait_for_service(timeout_sec=20):
             raise RuntimeError("Pick service unavailable.")
-        for color in ("blue", "red", "green", "yellow"):
+        for color in ("blue", "red", "green", "yellow")[:count]:
             name = f"box_{color}"
             if not self.wait_until(lambda: self.stationary_at_pick(name), 30):
                 raise RuntimeError(f"{color}: carton did not stop at the pick station.")
@@ -84,10 +87,13 @@ class WeekOneCheck(Node):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--count", type=int, choices=(1, 2, 3, 4), default=4)
+    options = parser.parse_args(remove_ros_args(sys.argv)[1:])
     rclpy.init()
     node = WeekOneCheck()
     try:
-        node.run()
+        node.run(options.count)
     except RuntimeError as error:
         node.get_logger().error(str(error))
         return 1

@@ -13,6 +13,13 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
+try:
+    from factory_interfaces.msg import BoxDetection
+except ModuleNotFoundError as exc:
+    if exc.name != "factory_interfaces":
+        raise
+    BoxDetection = None
+
 
 COLOR_RANGES = {
     "BLUE": ((95, 135),),
@@ -70,6 +77,10 @@ class OverheadVision(Node):
         self.create_subscription(Image, "/conveyor_cam/image_raw",
                                  self.process_image, qos_profile_sensor_data)
         self.output = self.create_publisher(String, "/sorting_bench/detections", 10)
+        self.shared_output = (
+            self.create_publisher(BoxDetection, "/vision/detections", 10)
+            if BoxDetection is not None else None
+        )
         self.debug = self.create_publisher(Image, "/vision/debug_image", qos_profile_sensor_data)
 
     def read_intrinsics(self, info):
@@ -116,6 +127,24 @@ class OverheadVision(Node):
             detection["track_id"] = track_id
             detection["velocity"] = velocity
 
+    def publish_shared_detections(self, detections, timestamp, stamp):
+        for detection in detections:
+            message = BoxDetection()
+            message.header.stamp = timestamp
+            message.header.frame_id = "world"
+            message.color = detection["color"]
+            message.track_id = detection["track_id"]
+            message.yaw = detection["yaw"]
+            # HSV classification is a rule, with no calibrated probability.
+            message.confidence = 1.0
+            for axis in ("x", "y", "z"):
+                setattr(message.position, axis, detection["position"][axis])
+                setattr(message.velocity, axis, detection["velocity"][axis])
+            if message.velocity.y < -0.01 and message.position.y >= 0.35:
+                eta_ns = round((stamp + (0.35 - message.position.y) / message.velocity.y) * 1e9)
+                message.eta.sec, message.eta.nanosec = divmod(eta_ns, 1_000_000_000)
+            self.shared_output.publish(message)
+
     def process_image(self, message):
         if self.intrinsics is None:
             return
@@ -130,7 +159,9 @@ class OverheadVision(Node):
             center = tuple(round(value) for value in detection["center_px"])
             label = f"{detection['color']} #{detection['track_id']}"
             cv2.putText(image, label, center, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-        # Bench-only transport until the shared factory_interfaces package exists.
+        if self.shared_output is not None:
+            self.publish_shared_detections(detections, timestamp, stamp)
+        # Preserve the original bench topic for local inspection and scripts.
         self.output.publish(String(data=json.dumps({
             "frame_id": "world",
             "stamp": {"sec": timestamp.sec, "nanosec": timestamp.nanosec},
