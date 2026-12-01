@@ -348,8 +348,70 @@ MPPI처럼 경로 후보 2,000개를 매번 시뮬레이션하지 않아 CPU가 
 **겪은 문제**: 측정 중 `pkill -f`·`pgrep -f`가 내 명령 줄 글자(스크립트 내용)에도 걸려 셸이 죽거나 엉뚱한 프로세스를 잼(세 번째) →
 프로세스를 찾고 끄는 명령은 **반드시 별도 스크립트 파일로** 실행. 이전 측정에 남은 노드가 겹쳐 "sim time 꺼도 116 %"로 잘못 잰 적도 있음 → 측정 전 남은 프로세스 확인
 
+## 실행 틀 factory_bringup (공동, 지게차 담당 초안, 2026-12-02)
+
+**구조**: world는 한 번만 띄우고 그 위에 각자 로봇을 올린다
+- `factory_gazebo/launch/world.launch.py` (공동): Gazebo 서버 + 공용 브리지(`/clock`, `/world/factory/create`)
+  → 지게차·로봇팔이 각각 `/clock`을 연결하면 발행자가 2개가 되므로 공용 브리지는 여기 한 곳에서만
+- `forklift_navigation/sim_nav.launch.py`: `start_world:=false`면 이미 떠 있는 world에 지게차 + Nav2 + 스포너만 (기본값 true라 관제 GUI·기존 명령은 그대로)
+- `factory_bringup`: `sim.launch.py`(전체) / `forklift_only.launch.py` / `sorting_only.launch.py`, 공통 인자 `gui`·`with_person`·`headless`
+
+**분류 쪽 자동 포함 규칙 (성민님 확인 필요)**: `sorting_arm`·`sorting_vision`·`sort_manager`·`worker_ui` 패키지에
+`launch/<패키지 이름>.launch.py`를 만들면 전체·분류 실행에 자동으로 들어감. 없으면 "건너뜀"만 표시하고 나머지는 실행.
+world·`/clock`·생성 서비스 브리지는 띄우지 말 것, 인자 `use_sim_time`은 'true'로 넘어감 (`launch/parts.py` 맨 위)
+
+**시험**
+
+| 실행 | 결과 |
+|---|---|
+| `sorting_only gui:=true` | ✅ world + `/clock` 발행자 1 + 생성 서비스, 분류 패키지 4개 "아직 없음 → 건너뜀" |
+| `forklift_only gui:=true` | ✅ 9초 만에 Nav2 활성·스포너 준비, 관제 GUI 실행 |
+| `sim gui:=true with_person:=true` | ✅ 10초 만에 준비, `/clock` 발행자 1, **7곳 주행 7/7** |
+| `sim_nav.launch.py` (기존, 관제 GUI가 쓰는 것) | ✅ 그대로 동작 |
+
+겪은 문제: launch의 `Node`는 만든 뒤 `condition`을 바꿀 수 없음 → `GroupAction(condition=...)`으로 감쌈
+
 ## 한 것 (분류 로봇 / 자율주행 지게차)
+
+**자율주행 지게차 (1주차 할 일 모두 끝 + 2주차 일부)**
+- 환경 검증 ①(1·2단계) ③-3 ③-4 ④ 통과 → 지게차 쪽 D-101 Go
+- 창고 world(대칭 깨기 포함)·지도·AMCL, 지게차 모델(D-115), Nav2 RPP 전환(7/7, 135초)
+- `factory_interfaces`, `ros_qt_bridge.py`, 관제 GUI(배경 3종·조종·시뮬레이션 탭·자동 점검)
+- 빈 팔레트 스포너(`forklift_mission`), 성능 측정 스크립트, `factory_bringup` 실행 틀
+
+**분류 로봇 (성민)**: (성민님 작성)
+
 ## 통합 결과 (데모 시나리오 / 성공 여부 / KPI 중간값)
+
+(금요일 통합 후 작성) 지게차 쪽 중간값: 7곳 주행 7/7, 도착 오차 평균 22.5 cm / 7.3° (Nav2 단계, 정밀 정렬 전),
+팔레트 스폰 0.12 ~ 0.16초, RTF 0.94 (사람 3명 + 주행)
+
 ## 막혔던 점 & 해결
+
+| 문제 | 해결 |
+|---|---|
+| AMCL이 180° 돌린 위치로 수렴 (창고가 회전 대칭, 주행 0/7) | 현장 사무실·충전소로 대칭 깨기 → 7/7 |
+| 라이다가 자기 포크·마스트를 잡아 Nav2가 전혀 못 움직임 | 라이다 최소 거리 0.25 m |
+| 파랑·노랑 진입 위치에서 제자리 회전 시 포크 끝이 컨베이어에 닿음 | 진입 위치 y = ±3.8 |
+| DetachableJoint 자동 부착 (스폰·시작 때) | 스포너가 시작·생성 직후 detach, 포크 위 팔레트는 유지 |
+| Python 노드가 CPU 1코어 (`use_sim_time` → `/clock` 1000 Hz) | sim time 끄고 `/odom` 대신 Gazebo 위치로 → 2 % |
+| 관제 GUI 버튼 안 먹음·화면 지연 | Nav2 활성 상태로 준비 판단, 정적 배경 미리 그리기 |
+| `pkill -f`가 내 명령 줄에 걸려 셸이 죽음 (여러 번) | 프로세스 찾기·끄기는 별도 스크립트 파일로 |
+
 ## 새로 생긴 결정 → DECISION.md 반영했나?
+
+- ✅ D-107: RPP 적용 결과, 진입 위치 규칙(회전 반경 1.14 m 안에 구조물 없게), 환경 검증 규칙 1 ~ 7
+- ✅ D-115: 지게차 모델, 라이다 최소 거리 0.25 m, 팔레트 붙이기 8개
+- ⏳ D-101(플랫폼)·D-112(좌표계): 지게차 쪽은 통과, 분류 쪽 검증(②③) 결과 보고 금요일에 `채택`
+- ⏳ 공동 파일 변경 리뷰 필요: `factory_interfaces/SpawnPallet.srv`, `zone_poses.yaml` 파랑·노랑 `pre_dock`, 공용 브리지 위치(world.launch.py), 분류 쪽 launch 규칙
+
 ## 다음 주 할 일 / 버릴 것
+
+**지게차 2주차**
+1. `FetchZone` 액션 서버: 구역 이동 → 저속 직진 정렬(옆 30 cm 어긋남에서 시작한다고 보고) → 부착·들기 → 구역 벗어남 → **스포너 호출** → 출고장 → 내리기 → 복귀
+2. ⚠️ 팔레트를 싣고 Nav2로 달릴 때 라이다가 팔레트 받침을 잡음 → 싣는 동안 포크 위 영역 점 지우기(laser_filters) 등 먼저 해결
+3. `collision_monitor` + `twist_mux`(비상정지 lock), `safety_monitor`(YOLO pose, `use_sim_time` 주의)
+4. 관제 GUI v1: 재고·미션 단계·경보·비상정지 연결
+5. 통합 후 성능 재측정 (컨베이어 카메라 + UR10e + YOLO)
+
+**버릴 것**: 아직 없음 (일정 여유. "일정이 밀릴 때 먼저 버릴 것" 2번(자체 지게차 모델)은 이미 해결돼 해당 없음)

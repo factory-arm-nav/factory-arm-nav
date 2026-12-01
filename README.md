@@ -187,7 +187,7 @@ factory-arm-nav/                 ← 이 폴더가 colcon 워크스페이스 루
 ├── src/
 │   ├── factory_interfaces/      # 공동  msg / srv / action (ament_cmake)
 │   ├── factory_gazebo/          # 공동  world, 모델(컨베이어·상자·팔레트·사람), 스포너
-│   ├── factory_bringup/         # 공동  전체 실행 launch, 성능 프로파일
+│   ├── factory_bringup/         # 공동  전체·부분 실행 launch (분류 쪽 패키지 자동 포함)
 │   ├── sorting_vision/          # 성민 비전 노드, 좌표 변환
 │   ├── sort_manager/            # 성민 지정 수량 시퀀스, 재고
 │   ├── worker_ui/               # 성민 업무 화면(PySide6) + 에이전트
@@ -268,10 +268,14 @@ ros2 run --prefix python3 control_gui control_gui                  # 전체 관�
 python3 src/forklift_navigation/scripts/drive_check.py             # 7개 지점 주행 확인
 ros2 service call /forklift/spawn_pallet factory_interfaces/srv/SpawnPallet "{color: RED}"   # 빈 팔레트 스폰 (sim_nav가 스포너도 띄움)
 
-# 5) 전체 실행 (factory_bringup 만든 뒤 갱신 예정)
-ros2 launch factory_bringup sim.launch.py gui:=false     # 전체
-ros2 launch factory_bringup sorting_only.launch.py       # 성민 개발용: 분류 셀만
-ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개발용: 창고 + 지게차만
+# 5) 전체 실행 (factory_bringup). GUI를 띄우려면 가상환경을 켠 셸에서
+source .venv/bin/activate
+ros2 launch factory_bringup sim.launch.py                # 전체: world + 분류 셀 + 지게차 + 관제 GUI·업무 화면
+ros2 launch factory_bringup sim.launch.py gui:=false with_person:=true   # GUI 없이, 사람 3명 포함
+ros2 launch factory_bringup sorting_only.launch.py       # 성민 개발용: world + 분류 셀 노드만
+ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개발용: world + 지게차 + Nav2만
+# 분류 쪽 패키지는 launch/<패키지 이름>.launch.py가 있으면 자동 포함 (없으면 "건너뜀" 표시)
+# 규칙: src/factory_bringup/launch/parts.py 맨 위. world·/clock·/world/factory/create 브리지는 factory_gazebo/world.launch.py가 띄움
 ```
 
 ## 9. 협업 규칙

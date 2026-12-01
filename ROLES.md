@@ -66,7 +66,7 @@
 
 | 분류 로봇 — 성민 | 자율주행 지게차 — 지게차 담당 |
 |---|---|
-| 분류 셀 world (D-113 규격): 컨베이어(높이 800 mm, 가이드 레일) + 상자 스포너(무작위 색·회전) + 상단 카메라 + 쿼터 팔레트 4장(좌·우 1, 뒤 2) + 컨베이어 끝 불량함, 측면 통과 배치 (D-114) | ✅ `factory_interfaces` 패키지 빌드 / ⏳ `factory_bringup` 실행 틀(`sorting_only` / `forklift_only` / 전체) |
+| 분류 셀 world (D-113 규격): 컨베이어(높이 800 mm, 가이드 레일) + 상자 스포너(무작위 색·회전) + 상단 카메라 + 쿼터 팔레트 4장(좌·우 1, 뒤 2) + 컨베이어 끝 불량함, 측면 통과 배치 (D-114) | ✅ `factory_interfaces` 패키지 빌드 / ✅ `factory_bringup` 실행 틀(`sorting_only` / `forklift_only` / 전체, 분류 쪽 패키지 자동 포함) |
 | 카메라 캡처 + 자동 라벨(위치·색·yaw → OBB), 데이터 수집 → 모델 비교 ①②③ 학습·평가 ([MODEL_COMPARISON.md](docs/MODEL_COMPARISON.md)) | ✅ 창고 world: 벽·통로(좌·우·뒤)·4구역 진입점·출고장 4칸·대기점 + 보행자 통로·사람 3명 (분류 셀과 같은 world 파일, D-114 좌표) |
 | 평행 집게 그리퍼 URDF(손가락 2개 prismatic + 고무 패드 링크) + 힘 제한 `ros2_control` 컨트롤러, UR10e에 장착 | ✅ `slam_toolbox`로 매핑 → `maps/warehouse.yaml` / ✅ 저장한 지도로 AMCL + Nav2 이동 확인 (지게차 크기, 7/7) |
 | 마찰 파지 튜닝 → `experiments/grasp_tuning.md` | ✅ Nav2 설정: Regulated Pure Pursuit (7/7, 135초), 파랑·노랑 진입 위치 y = ±3.8로 이동 |

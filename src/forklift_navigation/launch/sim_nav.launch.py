@@ -14,6 +14,8 @@ robot:=turtlebot        : nav2_bringup 의 tb3_simulation_launch.py 를 그대�
   ros2 launch forklift_navigation sim_nav.launch.py
   # 3) 사람 3명까지 넣고 안전 시험
   ros2 launch forklift_navigation sim_nav.launch.py with_person:=true
+  # 이미 떠 있는 world에 지게차만 (factory_bringup 전체 실행이 이렇게 부름)
+  ros2 launch forklift_navigation sim_nav.launch.py start_world:=false
   # Gazebo 창·RViz 보기 (CPU 렌더링이라 느림)
   ros2 launch forklift_navigation sim_nav.launch.py headless:=False use_rviz:=True
 """
@@ -27,7 +29,6 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction,
                             SetEnvironmentVariable)
-from launch.actions import ExecuteProcess
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -129,18 +130,19 @@ def forklift_actions(context, params_file, standby):
     desc_dir = get_package_share_directory('forklift_description')
     nav2_dir = get_package_share_directory('nav2_bringup')
 
-    # world xacro → 임시 SDF (사람 포함 여부는 환경변수로)
-    env = dict(os.environ, FACTORY_WITH_PERSON=lc('with_person'))
-    world_sdf = tempfile.NamedTemporaryFile('w', prefix='factory_world_', suffix='.sdf', delete=False).name
-    subprocess.run(['xacro', '-o', world_sdf, os.path.join(gazebo_dir, 'worlds', 'factory.sdf.xacro')],
-                   env=env, check=True)
     # 지게차 모델 (URDF): robot_state_publisher와 Gazebo 스폰에 같이 씀
     robot_description = subprocess.run(
         ['xacro', os.path.join(desc_dir, 'urdf', 'forklift.urdf.xacro')],
         capture_output=True, text=True, check=True).stdout
 
-    actions = [
-        ExecuteProcess(cmd=['gz', 'sim', '-r', '-s', world_sdf], output='screen'),
+    actions = []
+    # world (+ /clock·모델 생성 브리지)는 factory_gazebo/world.launch.py 한 곳에서. 전체 실행(factory_bringup)은
+    # world를 먼저 띄우고 start_world:=false로 이 파일을 불러 지게차만 올린다
+    if lc('start_world').lower() == 'true':
+        actions.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(gazebo_dir, 'launch', 'world.launch.py')),
+            launch_arguments={'with_person': lc('with_person'), 'headless': lc('headless')}.items()))
+    actions += [
         Node(package='robot_state_publisher', executable='robot_state_publisher', output='screen',
              parameters=[{'use_sim_time': True, 'robot_description': robot_description}]),
         Node(package='ros_gz_bridge', executable='parameter_bridge', output='screen',
@@ -160,8 +162,6 @@ def forklift_actions(context, params_file, standby):
         # use_sim_time은 켜지 않음: /clock(1000 Hz)마다 Python 실행기가 깨어나 CPU 1코어를 씀 (2026-12-02 측정)
         Node(package='forklift_mission', executable='pallet_spawner', output='screen'),
     ]
-    if lc('headless').lower() == 'false':      # Gazebo 3D 창
-        actions.append(ExecuteProcess(cmd=['gz', 'sim', '-g'], output='screen'))
     if lc('use_rviz').lower() == 'true':
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'rviz_launch.py')),
@@ -182,6 +182,8 @@ def generate_launch_description():
                               description='주행에 쓸 지도 (slam:=False일 때)'),
         DeclareLaunchArgument('with_person', default_value='false',
                               description='걷는 사람 3명(actor) 포함 여부. 지도 만들 때는 false'),
+        DeclareLaunchArgument('start_world', default_value='true',
+                              description='false면 world를 띄우지 않고 이미 떠 있는 world에 지게차만 올림 (factory_bringup 전체 실행용)'),
         DeclareLaunchArgument('headless', default_value='True',
                               description='True면 Gazebo 창 없이 실행'),
         DeclareLaunchArgument('use_rviz', default_value='False',
