@@ -1,14 +1,15 @@
-"""공장 world + TurtleBot3(지게차 대역) + Nav2 를 한 번에 띄운다.
+"""공장 world + 지게차(또는 TurtleBot3) + Nav2 를 한 번에 띄운다.
 
-nav2_bringup 의 tb3_simulation_launch.py 를 그대로 쓰고, world·지도·설정·시작 위치만 우리 것으로 바꾼다.
-1주차에는 TurtleBot3로 지도와 주행을 확인하고, 2주차에 지게차 모델로 교체한다(robot_sdf 인자).
+robot:=forklift (기본) : 우리 지게차 모델(forklift_description). world·스폰·브리지·robot_state_publisher·Nav2를 직접 조립
+robot:=turtlebot        : nav2_bringup 의 tb3_simulation_launch.py 를 그대로 사용 (지도 만들 때)
+토픽·프레임 이름은 두 로봇이 같아서 Nav2 설정·지도·관제 GUI를 그대로 쓴다.
 
 시작 위치(대기점)는 factory_gazebo/config/zone_poses.yaml 의 standby 하나만 고치면 된다.
 → 로봇 스폰 위치와 AMCL 초기 위치에 같이 들어간다.
 
 사용 예
-  # 1) 지도 만들기: 사람 없이, 로봇 크기는 TurtleBot3 실제 크기로
-  ros2 launch forklift_navigation sim_nav.launch.py slam:=True robot_size:=turtlebot
+  # 1) 지도 만들기: 사람 없이, 작은 TurtleBot3로
+  ros2 launch forklift_navigation sim_nav.launch.py slam:=True robot:=turtlebot robot_size:=turtlebot
   # 2) 만든 지도로 주행 (지게차 크기 외곽)
   ros2 launch forklift_navigation sim_nav.launch.py
   # 3) 사람 3명까지 넣고 안전 시험
@@ -17,6 +18,7 @@ nav2_bringup 의 tb3_simulation_launch.py 를 그대로 쓰고, world·지도·�
   ros2 launch forklift_navigation sim_nav.launch.py headless:=False use_rviz:=True
 """
 import os
+import subprocess
 import tempfile
 
 import yaml
@@ -24,8 +26,10 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction,
                             SetEnvironmentVariable)
+from launch.actions import ExecuteProcess
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
 
 # 로봇 크기별 코스트맵 설정
 #   forklift : 차체 1.0 × 0.6 m + 포크 0.6 m (뒤 0.5, 앞 1.1). 외접 반경 1.15 m → 팽창 반경 1.2 m
@@ -75,6 +79,8 @@ def make_params(context, *args, **kwargs):
 
     nav2_dir = get_package_share_directory('nav2_bringup')
     gazebo_dir = get_package_share_directory('factory_gazebo')
+    if LaunchConfiguration('robot').perform(context) == 'forklift':
+        return forklift_actions(context, tmp.name, standby)
     return [IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'tb3_simulation_launch.py')),
         launch_arguments={
@@ -91,11 +97,54 @@ def make_params(context, *args, **kwargs):
     )]
 
 
+def forklift_actions(context, params_file, standby):
+    """지게차 모델로 시뮬레이션 + Nav2 조립 (tb3_simulation_launch.py와 같은 순서)."""
+    lc = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
+    gazebo_dir = get_package_share_directory('factory_gazebo')
+    desc_dir = get_package_share_directory('forklift_description')
+    nav2_dir = get_package_share_directory('nav2_bringup')
+
+    # world xacro → 임시 SDF (사람 포함 여부는 환경변수로)
+    env = dict(os.environ, FACTORY_WITH_PERSON=lc('with_person'))
+    world_sdf = tempfile.NamedTemporaryFile('w', prefix='factory_world_', suffix='.sdf', delete=False).name
+    subprocess.run(['xacro', '-o', world_sdf, os.path.join(gazebo_dir, 'worlds', 'factory.sdf.xacro')],
+                   env=env, check=True)
+    # 지게차 모델 (URDF): robot_state_publisher와 Gazebo 스폰에 같이 씀
+    robot_description = subprocess.run(
+        ['xacro', os.path.join(desc_dir, 'urdf', 'forklift.urdf.xacro')],
+        capture_output=True, text=True, check=True).stdout
+
+    actions = [
+        ExecuteProcess(cmd=['gz', 'sim', '-r', '-s', world_sdf], output='screen'),
+        Node(package='robot_state_publisher', executable='robot_state_publisher', output='screen',
+             parameters=[{'use_sim_time': True, 'robot_description': robot_description}]),
+        Node(package='ros_gz_bridge', executable='parameter_bridge', output='screen',
+             parameters=[{'config_file': os.path.join(desc_dir, 'config', 'bridge.yaml'), 'use_sim_time': True}]),
+        Node(package='ros_gz_sim', executable='create', output='screen',
+             arguments=['-name', 'forklift', '-string', robot_description,
+                        '-x', str(standby['x']), '-y', str(standby['y']), '-z', '0.01', '-Y', str(standby['yaw'])]),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'bringup_launch.py')),
+            launch_arguments={'slam': lc('slam'), 'map': lc('map'), 'use_sim_time': 'True',
+                              'params_file': params_file, 'autostart': 'True',
+                              'use_composition': 'True', 'use_respawn': 'False'}.items()),
+    ]
+    if lc('headless').lower() == 'false':      # Gazebo 3D 창
+        actions.append(ExecuteProcess(cmd=['gz', 'sim', '-g'], output='screen'))
+    if lc('use_rviz').lower() == 'true':
+        actions.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'rviz_launch.py')),
+            launch_arguments={'use_sim_time': 'True'}.items()))
+    return actions
+
+
 def generate_launch_description():
     nav_dir = get_package_share_directory('forklift_navigation')
     args = [
         DeclareLaunchArgument('slam', default_value='False',
                               description='True면 slam_toolbox로 지도를 만들고, False면 저장된 지도로 AMCL 위치 추정'),
+        DeclareLaunchArgument('robot', default_value='forklift',
+                              description='시뮬레이션 로봇: forklift(지게차 모델) / turtlebot(TurtleBot3, 지도 만들 때)'),
         DeclareLaunchArgument('robot_size', default_value='forklift',
                               description='코스트맵 로봇 크기: forklift(주행 시험) / turtlebot(지도 만들기)'),
         DeclareLaunchArgument('map', default_value=os.path.join(nav_dir, 'maps', 'warehouse.yaml'),

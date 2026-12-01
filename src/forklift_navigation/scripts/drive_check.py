@@ -24,7 +24,10 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 from tf2_ros import Buffer, TransformListener
 
-ROBOT_MODEL = 'turtlebot3_waffle'   # 2주차에 지게차 모델로 바꾸면 이름도 바꿀 것
+def _robot_model():
+    """Gazebo에 있는 로봇 이름: 지게차 모델이 있으면 forklift, 없으면 TurtleBot3."""
+    out = subprocess.run(['gz', 'model', '--list'], capture_output=True, text=True).stdout
+    return 'forklift' if '- forklift' in out else 'turtlebot3_waffle'
 GOAL_TIMEOUT_S = 150.0
 
 with open(os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')) as f:
@@ -97,6 +100,8 @@ def main():
         print('❌ 40초 안에 위치가 대기점으로 잡히지 않음 — 중단')
         return 1
 
+    robot = _robot_model()
+    print(f'로봇 모델: {robot}', flush=True)
     rows, ok = [], 0
     for name, x, y, yaw in goals():
         nav.goToPose(pose_msg(nav, x, y, yaw))
@@ -110,7 +115,7 @@ def main():
         dt = time.time() - t0
         for _ in range(5):
             rclpy.spin_once(nav, timeout_sec=0.1)   # 최신 amcl_pose 받기
-        gx, gy, gyaw = gz_pose(ROBOT_MODEL)
+        gx, gy, gyaw = gz_pose(robot)
         dist = math.hypot(gx - x, gy - y) * 100
         dang = angle_diff(gyaw, yaw)
         loc = float('nan')
