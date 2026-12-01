@@ -1,0 +1,16 @@
+# PickPlace: 분류 관리자 → 로봇팔
+# 원본: docs/INTERFACES.md (바꿀 때 둘 다 고칠 것)
+
+string color                    # UNKNOWN은 보내지 않음 (컨베이어 끝 불량함으로 흘려보냄)
+int32 track_id
+geometry_msgs/Point pick_position   # stamp 시점 위치
+builtin_interfaces/Time stamp       # pick_position을 잰 시각
+geometry_msgs/Vector3 belt_velocity # 이 속도로 위치를 앞으로 계산하고 같은 속도로 따라가며 집음
+bool stop_and_pick                  # true = 폴백 (컨베이어 정지 상태에서 집기)
+float32 pick_yaw                # 비전이 준 회전각 → 손목 회전
+uint8 slot_index                # 팔레트 칸 번호 0~11 (1단 0~5, 2단 6~11, 분류 관리자가 지정)
+---
+bool success
+string error                    # PLAN_FAILED | MISSED_WINDOW | GRASP_FAILED | SLIPPED | SLOT_FULL | TIMEOUT ...
+---
+string stage                    # WAIT_INTERCEPT | SYNC_DESCEND | CLOSE | LIFT | MOVE | PLACE | OPEN | RETURN

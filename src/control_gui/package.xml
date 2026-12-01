@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>control_gui</name>
+  <version>0.1.0</version>
+  <description>전체 관제 GUI: 공장 지도·지게차 위치·미션·재고·경보·비상정지 (지게차 담당)</description>
+  <maintainer email="factory-arm-nav@users.noreply.github.com">factory-arm-nav</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>factory_gui_common</exec_depend>
+  <exec_depend>factory_gazebo</exec_depend>
+  <exec_depend>factory_interfaces</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

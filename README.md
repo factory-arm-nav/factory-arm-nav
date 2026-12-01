@@ -233,19 +233,34 @@ factory_amr_nav/                 ← 이 폴더가 colcon 워크스페이스 루
 
 CPU 렌더링이라 Gazebo 창·카메라·라이다를 다 켜면 느립니다. 성능 규칙은 [DECISION.md](DECISION.md) D-111.
 
+GUI는 PySide6가 가상환경에만 있어서 `ros2 run --prefix python3 ...`로 실행합니다
+(colcon이 시스템 Python으로 실행 파일을 만들기 때문에 `--prefix` 없이 실행하면 PySide6를 못 찾음).
+
 ```bash
 # 1) 추가 패키지 (1일차에 한 번)
 sudo apt install ros-jazzy-nav2-bringup ros-jazzy-slam-toolbox ros-jazzy-nav2-collision-monitor \
   ros-jazzy-twist-mux ros-jazzy-turtlebot3-gazebo ros-jazzy-ur-simulation-gz ros-jazzy-ur-moveit-config \
   ros-jazzy-ros2-controllers
 
-# 2) 빌드
-source /opt/ros/jazzy/setup.bash
+# 2) Python 가상환경 (처음 한 번): 시스템 ROS 패키지를 보면서 YOLO·PySide6만 추가
 cd ~/study/factory_amr_nav
+python3 -m venv --system-site-packages .venv
+touch .venv/COLCON_IGNORE          # colcon이 .venv 안을 패키지로 착각하지 않게
+source .venv/bin/activate && pip install -r requirements.txt
+
+# 3) 빌드
+source /opt/ros/jazzy/setup.bash
 rosdep install --from-paths src --ignore-src -y
 colcon build --symlink-install && source install/setup.bash
 
-# 3) 실행 (패키지가 생기면 갱신)
+# 4) 지게차 쪽 실행 (지금 동작하는 것)
+ros2 launch forklift_navigation sim_nav.launch.py                 # 공장 world + 지게차(TurtleBot3 대역) + Nav2
+ros2 launch forklift_navigation sim_nav.launch.py with_person:=true   # 사람 3명 포함
+source .venv/bin/activate
+ros2 run --prefix python3 control_gui control_gui                  # 전체 관제 GUI (가상환경 Python으로 실행)
+python3 src/forklift_navigation/scripts/drive_check.py             # 7개 지점 주행 확인
+
+# 5) 전체 실행 (factory_bringup 만든 뒤 갱신 예정)
 ros2 launch factory_bringup sim.launch.py gui:=false     # 전체
 ros2 launch factory_bringup sorting_only.launch.py       # 성민 개발용: 분류 셀만
 ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개발용: 창고 + 지게차만

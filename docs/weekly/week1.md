@@ -143,6 +143,24 @@
 - 위치 추정 오차 평균 11 cm. 출고장 1번 칸에서만 33 cm → 서쪽은 벽·충전소 외에 특징물이 적음. 출고장 정밀 정렬 때 다시 확인.
 - 파랑(76초)·초록(46초)이 오래 걸림: 대기점에서 첫 목표까지 거리가 멀고, 외곽이 1.6 m라 셀 주변에서 경로를 여러 번 다시 계획함. 2주차 Regulated Pure Pursuit 전환 때 함께 개선.
 
+## 인터페이스 패키지와 관제 GUI 뼈대 (지게차 담당, 2026-12-01)
+
+**`factory_interfaces`** (공동): `docs/INTERFACES.md`의 코드 블록에서 그대로 생성 — 메시지 3(BoxDetection·Inventory·SafetyAlert),
+서비스 1(StartSorting), 액션 2(PickPlace·FetchZone). Python 불러오기·C++ 헤더 생성 확인.
+
+**`factory_gui_common/ros_qt_bridge.py`** (공동): rclpy를 백그라운드 스레드에서 돌리고 받은 데이터를 Qt 시그널로 전달.
+지도(`/map`), 로봇 위치(`map → base_link` 10 Hz), Nav2 경로(`/plan`), 재고(`/inventory`), 경보(`/safety/alert`).
+
+**`control_gui`** (지게차): 지도 + 지게차 실제 크기 외곽 + 지나온 자취 + Nav2 경로 + 구역 표시(zone_poses), 오른쪽에 상태·재고·경보·비상정지 칸.
+시뮬레이션 주행 중 화면 저장으로 확인(`--screenshot`). 재고·경보·비상정지는 자리만, 2주차에 연결.
+
+**겪은 문제와 해결**
+1. PySide6가 가상환경에만 있는데 colcon이 실행 파일 첫 줄을 시스템 Python으로 만듦(`--symlink-install`이라 setup.cfg 설정도 무시)
+   → `ros2 run --prefix python3 control_gui control_gui`로 가상환경 Python에서 실행
+2. Qt 시그널의 `emit`을 rclpy 구독 콜백으로 바로 넘기면 서명을 못 읽어 오류 → 일반 함수(lambda)로 감쌈
+3. 글꼴에 이모지가 없어 ✅가 네모로 보임 → 색 글자로 표시
+4. `.venv/COLCON_IGNORE` 추가 (colcon이 가상환경 안을 패키지로 착각하지 않게)
+
 ## 한 것 (분류 로봇 / 자율주행 지게차)
 ## 통합 결과 (데모 시나리오 / 성공 여부 / KPI 중간값)
 ## 막혔던 점 & 해결

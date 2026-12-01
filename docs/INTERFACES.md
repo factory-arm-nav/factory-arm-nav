@@ -2,6 +2,9 @@
 
 > 공동 소유. `src/factory_interfaces`에 그대로 옮긴다. 바꿀 때는 둘이 합의하고 DECISION.md에 기록.
 > 1일차에 이 초안을 확정하고 빈 노드끼리 메시지가 오가는지부터 확인한다(목업 우선).
+>
+> ✅ 2026-12-01 `src/factory_interfaces` 패키지로 만들었다(아래 코드 블록에서 그대로 생성, Python·C++ 빌드 확인).
+> 사용: `from factory_interfaces.msg import Inventory` / `#include "factory_interfaces/msg/inventory.hpp"`
 
 ## 1. 메시지 (`factory_interfaces/msg`)
 
