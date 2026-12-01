@@ -29,7 +29,7 @@
 - 공동 소유: `factory_interfaces`, `factory_gazebo`(world 파일 하나에 분류 셀 = 성민, 창고·사람 = 지게차 담당), `factory_bringup`, `docs/INTERFACES.md`, `DECISION.md`
 - `ros_qt_bridge.py` (두 GUI가 함께 쓰는 ROS ↔ Qt 연결): 지게차 담당이 1주차에 초안, 성민 리뷰
 - 매주 금요일 오후 = 통합의 날: `main`에 합쳐 시나리오를 돌려 보고 회고 작성
-- 상대방 PR 리뷰 필수
+- 각자 `main`에 바로 푸시 (PR 없음). 공동 파일을 바꾸면 상대에게 알림 (README 9절)
 
 ### 두 GUI의 구분
 

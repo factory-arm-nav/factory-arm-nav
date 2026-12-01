@@ -280,8 +280,9 @@ ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개�
 
 ## 9. 협업 규칙
 
-- 브랜치: `main`(항상 실행 가능) ← `feat/<패키지>-<내용>` (예: `feat/sorting_vision-hsv`)
-- PR은 **상대방이 리뷰** 후 머지. 셀프 머지 금지.
+- 각자 `main`에 바로 커밋·푸시 (PR 없음, 2026-12-02 합의). `main`은 항상 빌드·실행되는 상태로 유지
+- 푸시 전에 `git pull --rebase`로 상대 커밋을 먼저 받고, 빌드가 되는지 확인
+- 공동 파일(`factory_interfaces`, `zone_poses.yaml`, `factory_gazebo`, `factory_bringup`)을 바꿨으면 커밋 메시지에 적고 상대에게 알림
 - `factory_interfaces`와 `docs/INTERFACES.md` 변경은 둘이 합의하고 DECISION.md에 기록.
 - 매주 금요일 오후: 통합 데모 + `docs/weekly/weekN.md` 회고.
 - 3주차 수요일 = **기능 동결**. 이후로는 버그 수정·측정·발표 준비만.
