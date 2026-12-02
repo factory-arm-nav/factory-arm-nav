@@ -16,10 +16,10 @@ from std_srvs.srv import Trigger
 
 # Coordinates match the standalone bench. Pallet goals are illustrative outer slots.
 PALLETS = {
-    "blue": (0.0, 0.65, math.pi / 2),
+    "blue": (0.0, 0.66, math.pi / 2),
     "red": (-0.65, 0.22, 0.0),
     "green": (-0.65, -0.22, 0.0),
-    "yellow": (0.0, -0.65, math.pi / 2),
+    "yellow": (0.0, -0.66, math.pi / 2),
 }
 TARGETS = {
     "center": (0.75, 0.0, 0.675, math.pi / 2),
@@ -77,14 +77,14 @@ def goal_constraints(x, y, z, yaw):
 
 def bench_collision_scene():
     scene = ApplyPlanningScene.Request()
-    objects = [collision_box("conveyor", (0.75, 0.5, 0.50), (0.4, 4.0, 0.1))]
-    for y in (-1.25, 0.5, 2.25):
+    objects = [collision_box("conveyor", (0.75, 3.75, 0.50), (0.4, 10.5, 0.1))]
+    for y in (-1.25, 0.5, 2.25, 4.15, 6.20, 8.35):
         for x in (0.60, 0.90):
             objects.append(collision_box(
                 f"conveyor_leg_{x}_{y}", (x, y, 0.225), (0.05, 0.05, 0.45),
             ))
     for name, (x, y, yaw) in PALLETS.items():
-        objects.append(collision_box(name, (x, y, 0.075), (0.6, 0.4, 0.15), yaw))
+        objects.append(collision_box(name, (x, y, 0.075), (0.68, 0.4, 0.15), yaw))
     scene.scene = PlanningScene(is_diff=True)
     scene.scene.world.collision_objects = objects
     return scene

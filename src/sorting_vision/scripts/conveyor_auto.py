@@ -15,7 +15,9 @@ from ros_gz_interfaces.msg import LogicalCameraImage
 class ConveyorAuto(Node):
     def __init__(self):
         super().__init__("sorting_conveyor_auto")
-        self.speed = self.declare_parameter("belt_speed", 0.1).value
+        self.speed = self.declare_parameter("belt_speed", 0.22).value
+        if not 0.03 <= self.speed <= 0.22:
+            raise ValueError("belt_speed must be between 0.03 and 0.22 m/s.")
         self.wait_for_arm = self.declare_parameter("wait_for_arm", False).value
         self.arm_ready = None
         self.last_pose = None
@@ -40,7 +42,7 @@ class ConveyorAuto(Node):
         # in its local frame. A larger exit window avoids chatter at the edge.
         half_y = 0.18 if self.occupied else 0.12
         boxes = (model.pose.position for model in message.model
-                 if model.name in {"box_blue", "box_red", "box_green", "box_yellow"})
+                 if model.name.startswith("box_"))
         self.occupied = any(
             abs(point.z) <= 0.20 and abs(point.y) <= half_y
             and abs(point.x - 0.41) <= 0.09

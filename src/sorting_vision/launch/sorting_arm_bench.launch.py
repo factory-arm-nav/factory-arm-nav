@@ -1,6 +1,7 @@
 """Start the UR10e and MoveIt inside the standalone sorting bench."""
 
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -18,6 +19,13 @@ def generate_launch_description():
     share = Path(get_package_share_directory("sorting_vision"))
     rviz = LaunchConfiguration("rviz")
     vacuum_pick = LaunchConfiguration("vacuum_pick")
+    world = ET.parse(share / "worlds/sorting_bench.sdf")
+    # Each carton model has an independent Gazebo suction slot.
+    vacuum_slots = [
+        model.attrib["name"].removeprefix("box_")
+        for model in world.findall("world/model")
+        if model.attrib["name"].startswith("box_")
+    ]
     description = ParameterValue(
         Command([
             "xacro ", str(share / "urdf/ur10e_vacuum.urdf.xacro"),
@@ -44,12 +52,15 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("gui", default_value="false"),
         DeclareLaunchArgument("rviz", default_value="false", description="Open RViz MotionPlanning"),
+        DeclareLaunchArgument("arm_speed", default_value="0.35"),
+        DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("auto_conveyor", default_value="true"),
         DeclareLaunchArgument("vacuum_pick", default_value="true"),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(share / "launch/bench.launch.py")),
             launch_arguments={
                 "gui": LaunchConfiguration("gui"),
+                "belt_speed": LaunchConfiguration("belt_speed"),
                 "auto_conveyor": LaunchConfiguration("auto_conveyor"),
                 "wait_for_arm": LaunchConfiguration("vacuum_pick"),
             }.items(),
@@ -97,17 +108,17 @@ def generate_launch_description():
             condition=IfCondition(LaunchConfiguration("vacuum_pick")),
             arguments=[
                 f"/sorting_vacuum/{color}/{command}@std_msgs/msg/Empty]gz.msgs.Empty"
-                for color in ("blue", "red", "green", "yellow")
+                for color in vacuum_slots
                 for command in ("attach", "detach")
             ] + [
                 f"/sorting_vacuum/{color}/state@std_msgs/msg/String[gz.msgs.StringMsg"
-                for color in ("blue", "red", "green", "yellow")
+                for color in vacuum_slots
             ],
         ),
         Node(
             package="sorting_vision", executable="vacuum_pick.py", output="screen",
             condition=IfCondition(LaunchConfiguration("vacuum_pick")),
-            parameters=[{"use_sim_time": True}],
+            parameters=[{"use_sim_time": True, "arm_speed": LaunchConfiguration("arm_speed")}],
         ),
         Node(
             package="sorting_vision", executable="reach_check.py", output="screen",

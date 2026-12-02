@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run four bench picks and verify each released carton on its matching pallet."""
+"""Run bench picks and verify each released carton on its matching pallet and tier."""
 
 import argparse
 import math
@@ -14,7 +14,7 @@ from ros_gz_interfaces.msg import LogicalCameraImage
 from std_msgs.msg import Float64
 from std_srvs.srv import Trigger
 
-from vacuum_pick import PALLETS, carton_pose
+from vacuum_pick import CARTON_SIZE, CARTON_SLOTS, carton_pose, pallet_slot_pose
 
 
 class WeekOneCheck(Node):
@@ -31,7 +31,7 @@ class WeekOneCheck(Node):
 
     def read_cartons(self, message):
         self.cartons = {
-            model.name: carton_pose(model, 0.5, 2.5) for model in message.model
+            model.name: carton_pose(model, message.pose.position) for model in message.model
             if model.name.startswith("box_")
         }
 
@@ -56,44 +56,53 @@ class WeekOneCheck(Node):
                 and self.belt_stopped_since is not None
                 and monotonic() - self.belt_stopped_since >= 0.5)
 
-    def on_pallet(self, name, color):
+    def on_pallet(self, name, color, layer, column):
         pos = self.cartons.get(name)
-        px, py, yaw = PALLETS[color]
+        px, py, yaw = pallet_slot_pose(color, column)
         if pos is None:
             return False
         dx, dy = pos[0] - px, pos[1] - py
         along = dx * math.cos(yaw) + dy * math.sin(yaw)
         across = -dx * math.sin(yaw) + dy * math.cos(yaw)
-        return abs(along) <= 0.18 and abs(across) <= 0.11 and abs(pos[2] - 0.21) <= 0.02
+        return abs(along) <= 0.04 and abs(across) <= 0.04 and abs(pos[2] - (0.21 + layer * CARTON_SIZE[2])) <= 0.02
 
-    def run(self, count):
+    def run(self, count, resume=False):
         if not self.pick.wait_for_service(timeout_sec=20):
             raise RuntimeError("Pick service unavailable.")
-        for color in ("blue", "red", "green", "yellow")[:count]:
-            name = f"box_{color}"
+        if resume and not self.wait_until(lambda: bool(self.cartons), 10):
+            raise RuntimeError("No Gazebo carton positions received.")
+        for slot in tuple(CARTON_SLOTS)[:count]:
+            color, layer, column = CARTON_SLOTS[slot]
+            name = f"box_{slot}"
+            # Resume only an already verified placement, using the same
+            # pallet bounds and height as the normal post-pick check.
+            if resume and self.on_pallet(name, color, layer, column):
+                self.get_logger().info(f"{slot}: already verified on pallet")
+                continue
             if not self.wait_until(lambda: self.stationary_at_pick(name), 30):
-                raise RuntimeError(f"{color}: carton did not stop at the pick station.")
+                raise RuntimeError(f"{slot}: carton did not stop at the pick station.")
             future = self.pick.call_async(Trigger.Request())
             if not self.wait_until(future.done, 100):
-                raise RuntimeError(f"{color}: pick service timed out.")
+                raise RuntimeError(f"{slot}: pick service timed out.")
             result = future.result()
             if not result.success:
-                raise RuntimeError(f"{color}: {result.message}")
+                raise RuntimeError(f"{slot}: {result.message}")
             # A successful release command alone does not show the carton
             # landed. Check its measured center after the arm has retreated.
-            if not self.wait_until(lambda: self.on_pallet(name, color), 5):
-                raise RuntimeError(f"{color}: released carton is not on its pallet: {self.cartons.get(name)}")
-            self.get_logger().info(f"{color}: verified on pallet")
+            if not self.wait_until(lambda: self.on_pallet(name, color, layer, column), 5):
+                raise RuntimeError(f"{slot}: released carton is not on its pallet: {self.cartons.get(name)}")
+            self.get_logger().info(f"{slot}: verified on pallet")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--count", type=int, choices=(1, 2, 3, 4), default=4)
+    parser.add_argument("--count", type=int, choices=range(1, len(CARTON_SLOTS) + 1), default=len(CARTON_SLOTS))
+    parser.add_argument("--resume", action="store_true", help="Skip cartons already on their matching pallets")
     options = parser.parse_args(remove_ros_args(sys.argv)[1:])
     rclpy.init()
     node = WeekOneCheck()
     try:
-        node.run(options.count)
+        node.run(options.count, resume=options.resume)
     except RuntimeError as error:
         node.get_logger().error(str(error))
         return 1

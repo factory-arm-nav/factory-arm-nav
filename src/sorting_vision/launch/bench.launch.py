@@ -13,6 +13,7 @@ def generate_launch_description():
     gui = LaunchConfiguration("gui")
     auto = LaunchConfiguration("auto_conveyor")
     return LaunchDescription([
+        DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("wait_for_arm", default_value="false"),
         DeclareLaunchArgument("auto_conveyor", default_value="false"),
         DeclareLaunchArgument("gui", default_value="false", description="Open the Gazebo 3D window"),
@@ -51,7 +52,8 @@ def generate_launch_description():
             package="sorting_vision",
             executable="conveyor_auto.py",
             condition=IfCondition(auto),
-            parameters=[{"wait_for_arm": LaunchConfiguration("wait_for_arm")}],
+            parameters=[{"wait_for_arm": LaunchConfiguration("wait_for_arm"),
+                         "belt_speed": LaunchConfiguration("belt_speed")}],
             output="screen",
         ),
         Node(

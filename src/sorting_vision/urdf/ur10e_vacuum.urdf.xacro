@@ -162,10 +162,16 @@
       </plugin>
     </gazebo>
   </xacro:macro>
+  <xacro:macro name="bench_vacuum_slots" params="color number">
+    <xacro:if value="${number &lt;= 8}">
+      <xacro:bench_vacuum_slot color="${color if number == 1 else color + '_' + str(number)}"/>
+      <xacro:bench_vacuum_slots color="${color}" number="${number + 1}"/>
+    </xacro:if>
+  </xacro:macro>
   <xacro:if value="$(arg bench_vacuum)">
-    <xacro:bench_vacuum_slot color="blue"/>
-    <xacro:bench_vacuum_slot color="red"/>
-    <xacro:bench_vacuum_slot color="green"/>
-    <xacro:bench_vacuum_slot color="yellow"/>
+    <xacro:bench_vacuum_slots color="blue" number="${1}"/>
+    <xacro:bench_vacuum_slots color="red" number="${1}"/>
+    <xacro:bench_vacuum_slots color="green" number="${1}"/>
+    <xacro:bench_vacuum_slots color="yellow" number="${1}"/>
   </xacro:if>
 </robot>

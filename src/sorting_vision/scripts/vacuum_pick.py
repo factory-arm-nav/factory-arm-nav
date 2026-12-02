@@ -33,10 +33,25 @@ except ModuleNotFoundError as exc:
     PickPlace = Inventory = None
 
 INVENTORY_COLORS = ("blue", "red", "green", "yellow")
+CARTON_SLOTS = {
+    color + (f"_{index + 1}" if index else ""): (color, *divmod(index, 4))
+    for color in INVENTORY_COLORS
+    for index in range(8)
+}
+STACK_SLOT_INDICES = ((0, 1, 2, 3), (6, 7, 8, 9))
+
+
+def pallet_slot_pose(color, column):
+    x, y, yaw = PALLETS[color]
+    # Pack four 130 mm carton widths along the deck, with 25 mm gaps.
+    # Rotating the carton across the row keeps its outer slots in reach.
+    along = (column - 1.5) * 0.155
+    return x + math.cos(yaw) * along, y + math.sin(yaw) * along, yaw + math.pi / 2
 
 
 CARTON_SIZE = (0.20, 0.13, 0.12)
 TRANSFER_TCP_Z = 0.96
+SIDE_TRANSFER_TCP_Z = 0.90
 SUCTION_GAP = 0.012
 # The simulated fixed joint preserves the gap at attachment, so reserve it
 # again at release to keep the carton bottom above the pallet deck.
@@ -51,13 +66,13 @@ UR_JOINTS = (
 FRONT_PICK_SEED = (-0.09, -1.49, 1.35, -1.44, -1.57, 0.03)
 
 
-def carton_pose(model, sensor_y, sensor_z):
+def carton_pose(model, sensor_position):
     # The sensor looks straight down: its +X is world -Z and +Z is world +X.
     point, q = model.pose.position, model.pose.orientation
     c = math.sqrt(0.5)
     x, y, z, w = c * (q.x + q.z), c * (q.w + q.y), c * (q.z - q.x), c * (q.w - q.y)
     yaw = math.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z))
-    return 0.75 + point.z, sensor_y + point.y, sensor_z - point.x, yaw
+    return sensor_position.x + point.z, sensor_position.y + point.y, sensor_position.z - point.x, yaw
 
 
 def await_result(future, timeout):
@@ -72,6 +87,10 @@ class TrajectoryTrackingError(RuntimeError):
     """The simulated joint controller stopped tracking the trajectory."""
 
 
+class MotionPlanningError(RuntimeError):
+    """MoveIt could not find a collision-free joint trajectory."""
+
+
 class CartesianPlanningError(RuntimeError):
     """The requested straight Cartesian path could not be followed completely."""
 
@@ -79,6 +98,9 @@ class CartesianPlanningError(RuntimeError):
 class VacuumPick(Node):
     def __init__(self):
         super().__init__("sorting_vacuum_pick")
+        self.arm_speed = self.declare_parameter("arm_speed", 0.35).value
+        if not 0.05 <= self.arm_speed <= 0.35:
+            raise ValueError("arm_speed must be between 0.05 and 0.35.")
         self.operation_lock = Lock()
         self.busy = False
         self.fault = False
@@ -92,13 +114,13 @@ class VacuumPick(Node):
         self.planning_carton_attached = False
         self.planning_carton_names = set()
         self.arm_clear = self.create_publisher(Bool, "/sorting_bench/arm_clear", 10)
-        for color in PALLETS:
-            prefix = f"/sorting_vacuum/{color}"
-            self.attach[color] = self.create_publisher(Empty, f"{prefix}/attach", 10)
-            self.detach[color] = self.create_publisher(Empty, f"{prefix}/detach", 10)
+        for slot in CARTON_SLOTS:
+            prefix = f"/sorting_vacuum/{slot}"
+            self.attach[slot] = self.create_publisher(Empty, f"{prefix}/attach", 10)
+            self.detach[slot] = self.create_publisher(Empty, f"{prefix}/detach", 10)
             self.create_subscription(
                 String, f"{prefix}/state",
-                lambda message, name=color: self.states.update({name: message.data}), 10,
+                lambda message, name=slot: self.states.update({name: message.data}), 10,
             )
         self.create_subscription(
             LogicalCameraImage, "/sorting_bench/pick_presence",
@@ -145,11 +167,14 @@ class VacuumPick(Node):
         message = Inventory()
         message.header.frame_id = "world"
         message.header.stamp = self.get_clock().now().to_msg()
-        message.counts = [int(color in completed) for color in INVENTORY_COLORS]
+        message.counts = [
+            sum(slot in completed for slot, (base, _, _) in CARTON_SLOTS.items() if base == color)
+            for color in INVENTORY_COLORS
+        ]
         message.pallet_present = [True] * 4
         message.outbound_free = 4
         message.processed = len(completed)
-        message.target = len(INVENTORY_COLORS)
+        message.target = len(CARTON_SLOTS)
         message.sort_state = (
             "PAUSED" if self.fault else "DONE" if message.processed == message.target
             else "RUNNING" if self.busy else "IDLE"
@@ -157,9 +182,8 @@ class VacuumPick(Node):
         self.inventory_output.publish(message)
 
     def accept_shared_pick(self, request):
-        # The standalone bench has one fixed carton and one center slot per
-        # color. Intercept picks and other slots need their own executors.
-        if (not request.stop_and_pick or request.slot_index != 0
+        # The bench uses four bench positions on each of the two levels.
+        if (not request.stop_and_pick or not any(request.slot_index in layer for layer in STACK_SLOT_INDICES)
                 or request.color not in {color.upper() for color in INVENTORY_COLORS}
                 or self.fault or self.operation_lock.locked()):
             return GoalResponse.REJECT
@@ -194,10 +218,10 @@ class VacuumPick(Node):
         # DetachableJoint attaches existing models at startup. Release each
         # initial carton before the conveyor receives permission to move.
         if not self.busy and not self.fault and not self.completed:
-            for color, publisher in self.detach.items():
-                if self.states.get(color) != "detached":
+            for slot, publisher in self.detach.items():
+                if self.states.get(slot) != "detached":
                     publisher.publish(Empty())
-        ready = all(self.states.get(color) == "detached" for color in PALLETS)
+        ready = all(self.states.get(slot) == "detached" for slot in CARTON_SLOTS)
         self.arm_clear.publish(Bool(data=ready and not self.busy and not self.fault))
 
     def target(self):
@@ -207,14 +231,14 @@ class VacuumPick(Node):
             raise RuntimeError("Wait for the conveyor to stop at the pick position.")
         _, message = self.station
         for model in message.model:
-            color = model.name.removeprefix("box_")
-            if model.name != f"box_{color}" or color not in PALLETS or color in self.completed:
+            slot = model.name.removeprefix("box_")
+            if model.name != f"box_{slot}" or slot not in CARTON_SLOTS or slot in self.completed:
                 continue
             point = model.pose.position
             if abs(point.y) > 0.13 or abs(point.z) > 0.20 or abs(point.x - 0.41) > 0.04:
                 continue
-            x, y, center_z, yaw = carton_pose(model, 0.0, 1.02)
-            return color, (x, y, center_z + CARTON_SIZE[2] / 2, yaw % math.pi)
+            x, y, center_z, yaw = carton_pose(model, message.pose.position)
+            return slot, (x, y, center_z + CARTON_SIZE[2] / 2, yaw % math.pi)
         raise RuntimeError("No unprocessed carton is in the pick zone.")
 
     def front_pick_goal(self, x, y, z, yaw):
@@ -236,7 +260,15 @@ class VacuumPick(Node):
         ik.timeout.nanosec = 250_000_000
         result = await_result(self.ik.call_async(request), 5.0)
         if result.error_code.val != 1:
-            raise RuntimeError(f"Front pick IK code {result.error_code.val}.")
+            # The cups have 180-degree symmetry. Keep the contact plane
+            # facing down while searching the other wrist orientation.
+            ik.pose_stamped.pose = goal_constraints(
+                x, y, z, yaw,
+            ).position_constraints[0].constraint_region.primitive_poses[0]
+            ik.robot_state.joint_state.position[-1] = math.pi
+            result = await_result(self.ik.call_async(request), 5.0)
+            if result.error_code.val != 1:
+                return None
         joints = dict(zip(result.solution.joint_state.name, result.solution.joint_state.position))
         return Constraints(joint_constraints=[
             JointConstraint(joint_name=name, position=joints[name],
@@ -246,20 +278,23 @@ class VacuumPick(Node):
 
     def move(self, stage, x, y, z, yaw, keep_above=False, front_pick=False):
         self.get_logger().info(stage)
-        goals = ([self.front_pick_goal(x, y, z, yaw)] if front_pick else
-                 [goal_constraints(x, y, z, yaw), goal_constraints(x, y, z, yaw + math.pi)])
+        preferred = self.front_pick_goal(x, y, z, yaw) if front_pick else None
+        goals = [preferred] if preferred is not None else [
+            goal_constraints(x, y, z, yaw), goal_constraints(x, y, z, yaw + math.pi),
+        ]
         try:
-            self.plan_and_move(stage, goals, 0.20, keep_above)
+            self.plan_and_move(stage, goals, self.arm_speed, keep_above)
         except TrajectoryTrackingError:
             # Replan from the measured pose at a lower speed after a controller abort.
             self.get_logger().warning(f"{stage}: replanning at lower speed.")
-            self.plan_and_move(stage, goals, 0.13, keep_above)
+            self.plan_and_move(stage, goals, min(0.13, self.arm_speed), keep_above)
 
     def plan_and_move(self, stage, goals, speed, keep_above):
         request = GetMotionPlan.Request()
         request.motion_plan_request = MotionPlanRequest(
             group_name="ur_manipulator", allowed_planning_time=5.0, num_planning_attempts=3,
-            max_velocity_scaling_factor=speed, max_acceleration_scaling_factor=0.20,
+            max_velocity_scaling_factor=speed,
+            max_acceleration_scaling_factor=0.24 if speed >= 0.24 else 0.15,
             goal_constraints=goals,
         )
         request.motion_plan_request.start_state.is_diff = True
@@ -272,20 +307,36 @@ class VacuumPick(Node):
                 SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[4.0, 4.0, 1.10]),
             ]
             ceiling = Pose()
-            ceiling.position.z = 1.51
+            ceiling.position.z = 1.45
             ceiling.orientation.w = 1.0
             height.constraint_region.primitive_poses = [ceiling]
             request.motion_plan_request.path_constraints = Constraints(position_constraints=[height])
 
-        # OMPL can produce a path that the finer post-plan validator rejects.
-        # Retry planning while keeping every collision check enabled.
+        # OMPL can resolve equivalent tool orientations using very different
+        # joint paths. Prefer less actual joint travel, including full wrist
+        # turns, while keeping the same collision and height constraints.
+        candidates = []
         for _ in range(3):
             plan = await_result(self.plan.call_async(request), 9.0).motion_plan_response
-            if plan.error_code.val == 1:
-                break
-        else:
-            raise RuntimeError(f"{stage}: MoveIt planning code {plan.error_code.val}")
-        self.run_trajectory(stage, plan.trajectory)
+            if plan.error_code.val == 1 and plan.trajectory.joint_trajectory.points:
+                candidates.append(plan.trajectory)
+                if len(candidates) == 2:
+                    break
+        if not candidates:
+            raise MotionPlanningError(f"{stage}: MoveIt planning code {plan.error_code.val}")
+        trajectory = min(candidates, key=self.joint_travel)
+        if len(candidates) == 2:
+            scores = ", ".join(f"{self.joint_travel(item):.2f}" for item in candidates)
+            self.get_logger().info(f"{stage}: candidate joint travel [{scores}] rad")
+        self.run_trajectory(stage, trajectory)
+
+    @staticmethod
+    def joint_travel(trajectory):
+        points = trajectory.joint_trajectory.points
+        return sum(
+            math.dist(previous.positions, current.positions)
+            for previous, current in zip(points, points[1:])
+        )
 
     def vertical(self, stage, tcp_z, tcp_xy=None):
         self.get_logger().info(stage)
@@ -367,7 +418,7 @@ class VacuumPick(Node):
             self.operation_lock.release()
 
     def run_belt_sync(self, _, response):
-        if self.fault or not all(self.states.get(color) == "detached" for color in PALLETS):
+        if self.fault or not all(self.states.get(slot) == "detached" for slot in CARTON_SLOTS):
             response.message = "The arm must be ready and all cups detached."
             return response
         if not (self.scene.service_is_ready() and self.plan.service_is_ready()
@@ -431,7 +482,7 @@ class VacuumPick(Node):
             self.busy = False
         return response
 
-    def update_collision_scene(self, color, attached=False):
+    def update_collision_scene(self, slot, attached=False):
         if self.cartons is None or monotonic() - self.cartons[0] > 1.5:
             raise RuntimeError("Waiting for current carton positions.")
         request = bench_collision_scene()
@@ -439,12 +490,12 @@ class VacuumPick(Node):
         objects = request.scene.world.collision_objects
         # Refresh carton geometry from Gazebo. Only the target contact is
         # excluded from world collisions, because the cups must touch its top.
-        target_name = f"box_{color}"
+        target_name = f"box_{slot}" if slot is not None else None
+        _, camera = self.cartons
         positions = {
-            item.name: carton_pose(item, 0.5, 2.5)
-            for item in self.cartons[1].model
+            item.name: carton_pose(item, camera.pose.position) for item in camera.model
         }
-        names = {f"box_{other}" for other in PALLETS} & positions.keys()
+        names = {f"box_{slot}" for slot in CARTON_SLOTS} & positions.keys()
         names.discard(target_name)
         for name in self.planning_carton_names - names:
             objects.append(CollisionObject(id=name, operation=CollisionObject.REMOVE))
@@ -471,28 +522,54 @@ class VacuumPick(Node):
         self.planning_carton_attached = attached
         self.planning_carton_names = names
 
-    def verify_contact(self, x, y, z):
-        try:
-            tcp = self.tf.lookup_transform("world", "gripper_tcp", rclpy.time.Time()).transform
-        except TransformException as error:
-            raise RuntimeError(f"suction contact: {error}") from error
-        if math.dist((tcp.translation.x, tcp.translation.y), (x, y)) > 0.012:
-            raise RuntimeError("Suction cups did not reach the carton top center.")
-        if abs(tcp.translation.z - z) > 0.016:
-            raise RuntimeError("Suction cups did not reach the carton top height.")
-        q = tcp.rotation
-        if 1 - 2 * (q.x*q.x + q.y*q.y) > -0.995:
-            raise RuntimeError("Suction cups are not pointing down at the carton.")
+    def check_stack_support(self, support_slot, color, layer, column):
+        if self.cartons is None or monotonic() - self.cartons[0] > 1.5:
+            raise RuntimeError("Waiting for current carton positions.")
+        _, camera = self.cartons
+        model = next((item for item in camera.model if item.name == f"box_{support_slot}"), None)
+        if model is None:
+            raise RuntimeError("SLOT_FULL: lower carton is not visible.")
+        x, y, z, _ = carton_pose(model, camera.pose.position)
+        px, py, _ = pallet_slot_pose(color, column)
+        support_z = 0.15 + (layer - 0.5) * CARTON_SIZE[2]
+        if math.hypot(x - px, y - py) > 0.04 or abs(z - support_z) > 0.02:
+            raise RuntimeError("SLOT_FULL: lower carton is not in place.")
 
-    def set_vacuum(self, color, on):
+    def verify_contact(self, x, y, z):
+        # The controller's result can arrive before the final joint-state TF.
+        # Wait for the measured pose, without relaxing the suction tolerances.
+        deadline = monotonic() + 1.0
+        reason = "No current gripper transform."
+        while monotonic() < deadline:
+            try:
+                tcp = self.tf.lookup_transform("world", "gripper_tcp", rclpy.time.Time()).transform
+            except TransformException as error:
+                reason = str(error)
+                sleep(0.04)
+                continue
+            xy_error = math.dist((tcp.translation.x, tcp.translation.y), (x, y))
+            height_error = tcp.translation.z - z
+            q = tcp.rotation
+            if xy_error > 0.012:
+                reason = f"Cup center error: {xy_error * 1000:.1f} mm."
+            elif abs(height_error) > 0.016:
+                reason = f"Cup height error: {height_error * 1000:.1f} mm."
+            elif 1 - 2 * (q.x*q.x + q.y*q.y) > -0.995:
+                reason = "Suction cups are not pointing down at the carton."
+            else:
+                return
+            sleep(0.04)
+        raise RuntimeError(f"Suction contact not confirmed: {reason}")
+
+    def set_vacuum(self, slot, on):
         expected = "attached" if on else "detached"
-        publisher = (self.attach if on else self.detach)[color]
+        publisher = (self.attach if on else self.detach)[slot]
         for _ in range(25):
-            if self.states.get(color) == expected:
+            if self.states.get(slot) == expected:
                 return
             publisher.publish(Empty())
             sleep(0.1)
-        raise RuntimeError(f"{color}: Gazebo did not confirm {expected}.")
+        raise RuntimeError(f"{slot}: Gazebo did not confirm {expected}.")
 
     def preview_approach(self, request, response):
         return self.pick(request, response, preview=True)
@@ -510,7 +587,7 @@ class VacuumPick(Node):
         if self.fault:
             response.message = "Pick paused after a fault. Restart the bench to reset."
             return response
-        if not all(self.states.get(color) == "detached" for color in PALLETS):
+        if not all(self.states.get(slot) == "detached" for slot in CARTON_SLOTS):
             response.message = "Waiting for the initial Gazebo vacuum release."
             return response
         if not (self.scene.service_is_ready() and self.plan.service_is_ready()
@@ -519,7 +596,12 @@ class VacuumPick(Node):
             response.message = "Waiting for MoveIt."
             return response
         try:
-            color, (x, y, z, yaw) = self.target()
+            slot, (x, y, z, yaw) = self.target()
+            color, layer, column = CARTON_SLOTS[slot]
+            support_number = column + 1
+            support_slot = color if support_number == 1 else f"{color}_{support_number}"
+            if layer:
+                self.check_stack_support(support_slot, color, layer, column)
         except RuntimeError as error:
             response.message = str(error)
             return response
@@ -531,18 +613,28 @@ class VacuumPick(Node):
             delta = math.dist((point.x, point.y, point.z), (x, y, z))
             yaw_error = (abs(math.remainder(request.pick_yaw - yaw, math.pi))
                          if math.isfinite(request.pick_yaw) else math.inf)
-            if (request.color != color.upper() or not math.isfinite(delta)
+            if (request.color != color.upper() or request.slot_index != STACK_SLOT_INDICES[layer][column]
+                    or not math.isfinite(delta)
                     or not math.isfinite(yaw_error) or delta > 0.04 or yaw_error > 0.18):
                 response.message = "MISSED_WINDOW: goal does not match the stopped carton."
                 return response
         self.busy = True
         self.publish_inventory()
         self.arm_clear.publish(Bool(data=False))
-        px, py, place_yaw = PALLETS[color]
-        # Keep the belt stopped for the entire transfer. The first-tier
-        # placement is centered on its pallet with release clearance.
+        px, py, place_yaw = pallet_slot_pose(color, column)
+        started = monotonic()
+        rear_pallet = PALLETS[color][0] < 0.0
+        # The extended deck has farther slots. The collision-checked
+        # transfer at 0.90 m keeps clearance while leaving more arm reach.
+        transfer_z = TRANSFER_TCP_Z if rear_pallet and abs(px) <= 0.85 else SIDE_TRANSFER_TCP_Z
+        # Only the final placement stroke rises by one carton height for
+        # the second layer. Both layers share the same front-pick posture.
+        place_z = PLACE_TCP_Z + layer * CARTON_SIZE[2]
+        pallet_approach_z = PALLET_APPROACH_Z + layer * CARTON_SIZE[2]
+        # Keep the belt stopped for the entire transfer. Each
+        # placement is centered on its support surface with release clearance.
         try:
-            self.update_collision_scene(color)
+            self.update_collision_scene(slot)
             self.feedback(goal, "WAIT_INTERCEPT")
             self.move("approach", x, y, z + 0.12, yaw, front_pick=True)
             if preview:
@@ -550,8 +642,8 @@ class VacuumPick(Node):
                 response.success = True
                 response.message = f"Approach ready above {color} carton."
                 return response
-            observed_color, (x, y, z, _) = self.target()
-            if observed_color != color:
+            observed_slot, (x, y, z, _) = self.target()
+            if observed_slot != slot:
                 raise RuntimeError("The carton at the pick station changed during approach.")
             self.feedback(goal, "SYNC_DESCEND")
             try:
@@ -563,48 +655,62 @@ class VacuumPick(Node):
                 self.vertical("descend", z + SUCTION_GAP, (x, y))
             self.verify_contact(x, y, z)
             self.feedback(goal, "CLOSE")
-            self.set_vacuum(color, True)
-            self.update_collision_scene(color, attached=True)
+            self.set_vacuum(slot, True)
+            self.update_collision_scene(slot, attached=True)
             self.feedback(goal, "LIFT")
-            self.vertical("lift", z + 0.15)
-            self.vertical("raise above queue", TRANSFER_TCP_Z)
+            # One vertical stroke replaces the stop between two lift stages.
+            # Side pallets use the lower clearance height; rear pallets keep
+            # the full-height detour and all transfers keep the height constraint.
+            try:
+                self.vertical("lift clear of queue", transfer_z)
+            except CartesianPlanningError:
+                self.vertical("lift", z + 0.15)
+                self.vertical("raise above queue", transfer_z)
             self.feedback(goal, "MOVE")
-            if px < 0.0:
+            if rear_pallet:
                 # Reach the rear pallets around the arm's left/right side.
                 # Splitting the sweep lets each plan choose a valid wrist
                 # configuration without dropping below the transfer height.
-                side_y = math.copysign(0.58, py)
+                side_y = math.copysign(0.58, PALLETS[color][1])
                 self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
                           place_yaw, keep_above=True)
-            self.move("transfer", px, py, TRANSFER_TCP_Z, place_yaw, keep_above=True)
             try:
-                self.vertical("lower above pallet", PALLET_APPROACH_Z)
+                self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True)
+            except MotionPlanningError as error:
+                # Use a lower waypoint above the extended deck when the
+                # fixed-height corridor cannot reach its far slot. All carton
+                # and pallet collisions still apply to the full new trajectory.
+                self.get_logger().warning(f"{error} Replanning to the extended deck.")
+                self.move("transfer to extended deck", px, py, 0.82, place_yaw)
+            try:
+                self.vertical("lower above pallet", pallet_approach_z)
             except CartesianPlanningError as error:
                 # A high transfer can finish on a wrist configuration that
                 # cannot follow the full vertical path to the rear pallets.
                 # Plan to a new pose above the deck with the carton attached
                 # and the collision scene still active.
                 self.get_logger().warning(f"{error} Replanning above the {color} pallet.")
-                self.move("realign above pallet", px, py, PALLET_APPROACH_Z, place_yaw)
+                self.move("realign above pallet", px, py, pallet_approach_z, place_yaw)
             self.feedback(goal, "PLACE")
-            self.vertical("place", PLACE_TCP_Z)
+            self.vertical("place", place_z)
             self.feedback(goal, "OPEN")
-            self.set_vacuum(color, False)
-            self.update_collision_scene(color)
+            self.set_vacuum(slot, False)
+            self.update_collision_scene(slot)
             # Reverse the short placement stroke to clear the released box.
             # Driving straight up to transfer height from a rear pallet can
             # exceed the wrist's available range. The next approach is
             # planned independently against the now-placed carton.
             self.feedback(goal, "RETURN")
             try:
-                self.vertical("retreat", PALLET_APPROACH_Z)
+                self.vertical("retreat", pallet_approach_z)
             except CartesianPlanningError as error:
                 self.get_logger().warning(f"{error} Replanning retreat from the {color} pallet.")
-                self.move("realign for retreat", px, py, PALLET_APPROACH_Z, place_yaw)
+                self.move("realign for retreat", px, py, pallet_approach_z, place_yaw)
             self.update_collision_scene(None)
-            self.completed.add(color)
+            self.completed.add(slot)
             response.success = True
-            response.message = f"Placed {color} carton."
+            response.message = f"Placed {slot} carton."
+            self.get_logger().info(f"{slot}: arm cycle {monotonic() - started:.2f} s")
         except RuntimeError as error:
             # Leave the belt stopped and retain the current grasp on failure.
             self.fault = True
