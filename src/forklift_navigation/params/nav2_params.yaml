@@ -98,14 +98,14 @@ controller_server:
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.25
-      yaw_goal_tolerance: 0.25
+      xy_goal_tolerance: 0.15               # [지게차] 0.25 → 0.15: 팔레트 앞 옆 어긋남을 줄여 정렬 시간 단축 (0.10은 목표 근처에서 맴돎, 2026-12-02)
+      yaw_goal_tolerance: 0.15              # [지게차] 0.25 → 0.15 rad (약 9°)
     # [지게차] 지역 제어: MPPI → Regulated Pure Pursuit (DECISION D-107)
     #   경로 위 앞쪽 한 점(lookahead)을 향해 원호로 따라감. 경로를 얌전히 따라가고 CPU 부담이 작음
     #   "Regulated" = 급커브·장애물 근처·목표 근처에서 스스로 감속
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
-      desired_linear_vel: 0.5               # [지게차] 최고 직진 속도 [m/s] (velocity_smoother 한계와 같음)
+      desired_linear_vel: 0.8               # [지게차] 최고 직진 속도 [m/s]. 0.5 → 0.8 (실제 라이노세로스 적재 1.11 m/s의 72 %). 1.0은 AMCL이 위치를 잃음 (D-117)
       # 앞을 보는 거리: 속도 × lookahead_time, 0.6 ~ 1.5 m 사이 (차체가 1.6 m라 너무 짧으면 흔들림)
       use_velocity_scaled_lookahead_dist: true
       lookahead_time: 1.5
@@ -125,7 +125,7 @@ controller_server:
       # 회전: 경로 방향과 45° 넘게 어긋나면 먼저 제자리 회전, 도착하면 목표 방향으로 회전
       use_rotate_to_heading: true
       rotate_to_heading_min_angle: 0.785
-      rotate_to_heading_angular_vel: 0.6   # [지게차] 포크 끝이 1.1 m 밖이라 천천히 (끝 속도 약 0.7 m/s)
+      rotate_to_heading_angular_vel: 0.6   # [지게차] 포크 끝이 1.1 m 밖이라 천천히 (끝 속도 약 0.7 m/s). 0.8은 AMCL이 위치를 잃음 (D-117)
       max_angular_accel: 1.5                # [지게차]
       allow_reversing: false                # use_rotate_to_heading과 같이 쓸 수 없음
       # 충돌 예측: 앞으로 1.5초 동안 갈 길에 장애물이 있으면 멈춤 (외곽 전체로 확인)
@@ -314,10 +314,10 @@ velocity_smoother:
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.5, 0.0, 2.0]
-    min_velocity: [-0.5, 0.0, -2.0]
-    max_accel: [2.5, 0.0, 3.2]
-    max_decel: [-2.5, 0.0, -3.2]
+    max_velocity: [0.8, 0.0, 2.0]      # [지게차] 0.5 → 0.8 m/s (RPP desired_linear_vel과 같게)
+    min_velocity: [-0.8, 0.0, -2.0]
+    max_accel: [1.0, 0.0, 2.0]         # [지게차] 모델 가속 한계(1.0 m/s², 2.0 rad/s²)에 맞춤
+    max_decel: [-1.0, 0.0, -2.0]
     odom_topic: "odom"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

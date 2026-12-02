@@ -99,6 +99,14 @@ def make_params(context, *args, **kwargs):
             p['robot_radius'] = cfg['robot_radius']
         p['inflation_layer']['inflation_radius'] = cfg['inflation_radius']
 
+    # 지게차: collision_monitor는 자기 외곽(포크·실은 팔레트) 점을 지운 라이다를 씀 (scan_self_filter)
+    # 실은 팔레트가 '외곽 안 장애물'로 보여 멈추는 문제. 코스트맵·AMCL은 원래 /scan 그대로
+    if LaunchConfiguration('robot').perform(context) == 'forklift':
+        cm = params['collision_monitor']['ros__parameters']
+        for src in cm.get('observation_sources', []):
+            if cm.get(src, {}).get('type', 'scan') == 'scan':
+                cm[src]['topic'] = 'scan_filtered'
+
     tmp = tempfile.NamedTemporaryFile('w', prefix=f'nav2_{size}_', suffix='.yaml', delete=False)
     yaml.safe_dump(params, tmp, sort_keys=False)
     tmp.close()
@@ -161,6 +169,10 @@ def forklift_actions(context, params_file, standby):
         # /forklift/spawn_pallet 서비스로 빈 팔레트를 만든다. 지게차 모델에 붙이기 플러그인이 있어 항상 필요
         # use_sim_time은 켜지 않음: /clock(1000 Hz)마다 Python 실행기가 깨어나 CPU 1코어를 씀 (2026-12-02 측정)
         Node(package='forklift_mission', executable='pallet_spawner', output='screen'),
+        # 라이다 자기 제거: 외곽 안 점을 지운 /scan_filtered → collision_monitor (sim time 안 씀)
+        Node(package='forklift_mission', executable='scan_self_filter', output='screen'),
+        # 반출 미션 서버 /forklift/fetch_zone (sim time 안 씀, Gazebo 위치는 gz.transport로)
+        Node(package='forklift_mission', executable='fetch_zone_server', output='screen'),
     ]
     if lc('use_rviz').lower() == 'true':
         actions.append(IncludeLaunchDescription(

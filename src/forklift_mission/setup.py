@@ -19,6 +19,8 @@ setup(
     entry_points={
         'console_scripts': [
             'pallet_spawner = forklift_mission.pallet_spawner:main',
+            'scan_self_filter = forklift_mission.scan_self_filter:main',
+            'fetch_zone_server = forklift_mission.fetch_zone_server:main',
         ],
     },
 )
