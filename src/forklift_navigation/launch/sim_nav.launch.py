@@ -12,8 +12,14 @@ robot:=turtlebot        : nav2_bringup 의 tb3_simulation_launch.py 를 그대�
   ros2 launch forklift_navigation sim_nav.launch.py slam:=True robot:=turtlebot robot_size:=turtlebot
   # 2) 만든 지도로 주행 (지게차 크기 외곽)
   ros2 launch forklift_navigation sim_nav.launch.py
-  # 3) 사람 3명까지 넣고 안전 시험
+  # 3) 사람 3명까지 넣고 안전 시험 (안전 모니터는 기본으로 켜짐, 끄려면 safety:=false)
   ros2 launch forklift_navigation sim_nav.launch.py with_person:=true
+
+지게차 속도 명령 흐름 (DECISION D-108, D-119)
+  Nav2 → velocity_smoother → collision_monitor ─ cmd_vel_drive ──┐
+  반출 미션 직진 동작 ─────────────────────── cmd_vel_mission ──┼→ twist_mux ─ cmd_vel_mux → cmd_vel_gate → cmd_vel → Gazebo
+  관제 GUI [비상정지] ─ /e_stop (잠금) ────────────────────────┘                  ↑ /e_stop·/safety/stop이면 0
+  safety_monitor (카메라 자세추정 + 라이다) ─ /safety/stop, /speed_limit(Nav2 감속), /safety/alert
   # 이미 떠 있는 world에 지게차만 (factory_bringup 전체 실행이 이렇게 부름)
   ros2 launch forklift_navigation sim_nav.launch.py start_world:=false
   # Gazebo 창·RViz 보기 (CPU 렌더링이라 느림)
@@ -41,6 +47,20 @@ ROBOT_SIZES = {
                  'inflation_radius': 1.2},
     'turtlebot': {'footprint': None, 'robot_radius': 0.22, 'inflation_radius': 0.7},
 }
+
+
+def venv_python():
+    """프로젝트 가상환경(.venv)의 python 경로. 안전 모니터(ultralytics)는 가상환경에만 있다.
+    symlink-install이면 이 파일의 실제 위치가 src/forklift_navigation/launch/ → 위로 3단계가 작업 폴더."""
+    cands = []
+    if os.environ.get('VIRTUAL_ENV'):
+        cands.append(os.path.join(os.environ['VIRTUAL_ENV'], 'bin', 'python3'))
+    ws = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+    cands.append(os.path.join(ws, '.venv', 'bin', 'python3'))
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return None
 
 
 def load_standby():
@@ -106,6 +126,8 @@ def make_params(context, *args, **kwargs):
         for src in cm.get('observation_sources', []):
             if cm.get(src, {}).get('type', 'scan') == 'scan':
                 cm[src]['topic'] = 'scan_filtered'
+        # 지게차: Nav2 출력은 twist_mux를 거친다 (반출 미션·비상정지와 우선순위 정리, D-119)
+        cm['cmd_vel_out_topic'] = 'cmd_vel_drive'
 
     tmp = tempfile.NamedTemporaryFile('w', prefix=f'nav2_{size}_', suffix='.yaml', delete=False)
     yaml.safe_dump(params, tmp, sort_keys=False)
@@ -172,8 +194,23 @@ def forklift_actions(context, params_file, standby):
         # 라이다 자기 제거: 외곽 안 점을 지운 /scan_filtered → collision_monitor (sim time 안 씀)
         Node(package='forklift_mission', executable='scan_self_filter', output='screen'),
         # 반출 미션 서버 /forklift/fetch_zone (sim time 안 씀, Gazebo 위치는 gz.transport로)
+        # 직진 동작은 cmd_vel_mission → twist_mux, 안전 정지·비상정지 때 일시 정지(PAUSED_SAFETY)
         Node(package='forklift_mission', executable='fetch_zone_server', output='screen'),
+        # 속도 명령 우선순위: Nav2(10) < 반출 미션(20), /e_stop 잠금(255) → cmd_vel_mux
+        Node(package='twist_mux', executable='twist_mux', output='screen',
+             parameters=[os.path.join(get_package_share_directory('safety_monitor'), 'config', 'twist_mux.yaml')],
+             remappings=[('cmd_vel_out', 'cmd_vel_mux')]),
+        # 마지막 관문: Gazebo로 가는 cmd_vel은 여기서만. 비상정지·안전 정지·입력 끊김이면 0 (sim time 안 씀)
+        Node(package='safety_monitor', executable='cmd_vel_gate', output='screen'),
     ]
+    if lc('safety').lower() == 'true':
+        py = venv_python()
+        if py is None:
+            print('[sim_nav] 경고: .venv를 못 찾아 안전 모니터(자세추정)를 띄우지 않음. '
+                  '비상정지·collision_monitor(라이다)는 동작함')
+        else:
+            # 안전 모니터: 카메라 YOLO pose + 라이다 거리 → 감속·정지·경보 (ultralytics가 가상환경에 있어 그 python으로)
+            actions.append(Node(package='safety_monitor', executable='safety_monitor', output='screen', prefix=py))
     if lc('use_rviz').lower() == 'true':
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'rviz_launch.py')),
@@ -198,6 +235,8 @@ def generate_launch_description():
                               description='false면 world를 띄우지 않고 이미 떠 있는 world에 지게차만 올림 (factory_bringup 전체 실행용)'),
         DeclareLaunchArgument('headless', default_value='True',
                               description='True면 Gazebo 창 없이 실행'),
+        DeclareLaunchArgument('safety', default_value='true',
+                              description='true면 안전 모니터(카메라 자세추정) 실행. 비상정지·속도 관문은 항상 켜짐'),
         DeclareLaunchArgument('use_rviz', default_value='False',
                               description='RViz 띄우기'),
         DeclareLaunchArgument('params_file', default_value=os.path.join(nav_dir, 'params', 'nav2_params.yaml'),

@@ -111,7 +111,11 @@ float32 progress                # 0~1
 | `/forklift/pallet/<이름>/attach`, `/detach` | `std_msgs/Empty` | 반출 미션·스포너 → Gazebo 포크–팔레트 붙이기 (`<이름>` = `pallet_<색>_<세대>`) |
 | `/forklift/pallet/<이름>/state` | `std_msgs/String` | Gazebo → 지게차 (`attached` / `detached`, 바뀔 때만 발행) |
 | `/world/factory/create` | `ros_gz_interfaces/SpawnEntity` (서비스) | 팔레트 스포너 → Gazebo (ros_gz_bridge) |
-| `/e_stop` | `std_msgs/Bool` | 관제 GUI → twist_mux lock |
+| `/e_stop` | `std_msgs/Bool` (TRANSIENT_LOCAL) | 관제 GUI → twist_mux 잠금·cmd_vel_gate·반출 미션·안전 모니터 (D-119) |
+| `/safety/stop` | `std_msgs/Bool` (TRANSIENT_LOCAL) | 안전 모니터 → cmd_vel_gate(0 보냄)·반출 미션(일시 정지) |
+| `/speed_limit` | `nav2_msgs/SpeedLimit` | 안전 모니터 → Nav2 controller (사람 4 m 안 30 %, 0 = 제한 없음) |
+| `cmd_vel_drive` / `cmd_vel_mission` / `cmd_vel_mux` | `geometry_msgs/Twist` | Nav2(collision_monitor) / 반출 미션 → twist_mux → cmd_vel_gate (지게차 내부) |
+| `/cmd_vel` | `geometry_msgs/Twist` | cmd_vel_gate → Gazebo (지게차는 이 노드만 보냄) |
 | `/gripper/command` | `control_msgs/GripperCommand` (액션) | 로봇팔 노드 → 그리퍼 컨트롤러 |
 | `/sorting/zone_poses` | 파라미터(YAML) | 색별 팔레트 위치·칸 12개 좌표 — 팔(플레이스)과 지게차(접근점)가 같은 파일 사용 |
 

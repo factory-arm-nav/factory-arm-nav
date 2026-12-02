@@ -291,7 +291,8 @@
       <topic>forklift/camera/image_raw</topic>
       <gz_frame_id>camera_optical_frame</gz_frame_id>
       <camera>
-        <horizontal_fov>1.2</horizontal_fov>
+        <!-- 2.0 rad(±57°): 1.2(±34°)면 횡단보도를 옆에서 걸어 들어오는 사람이 1.5 m 앞에서야 보였음 (2026-12-02, D-119) -->
+        <horizontal_fov>2.0</horizontal_fov>
         <image><width>640</width><height>480</height><format>R8G8B8</format></image>
         <clip><near>0.1</near><far>30</far></clip>
       </camera>

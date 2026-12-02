@@ -343,7 +343,7 @@ collision_monitor:
       footprint_topic: "/local_costmap/published_footprint"
       time_before_collision: 1.2
       simulation_time_step: 0.1
-      min_points: 6
+      min_points: 3                       # [지게차] 6 → 3: 라이다(높이 0.15 m)에 사람은 발목만 잡혀 1 m에서 4 ~ 5점, 2 m에서 2 ~ 3점 (D-119)
       visualize: False
       enabled: True
     observation_sources: ["scan"]

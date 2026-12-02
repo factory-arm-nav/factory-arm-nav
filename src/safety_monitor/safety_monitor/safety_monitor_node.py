@@ -1,0 +1,436 @@
+"""안전 모니터: 전방 카메라 자세추정(YOLO pose)으로 사람을 찾고, 라이다로 거리를 재서 감속·정지한다 (DECISION D-108, D-119).
+
+  /forklift/camera/image_raw ─┐
+  /scan_filtered (라이다)     ─┼─▶ [이 노드] ─┬─▶ /safety/stop (Bool)        → cmd_vel_gate가 0을 보냄 (정지)
+  /e_stop (비상정지 상태)     ─┘              ├─▶ /speed_limit (SpeedLimit)  → Nav2 controller 감속
+                                              ├─▶ /safety/alert (SafetyAlert) → 관제 GUI·업무 화면 경보
+                                              └─▶ /safety/pose_image (Image) → 관제 GUI 전방 카메라 (뼈대 그림)
+
+판단 (거리는 라이다 기준, 라이다 = 지게차 중심에서 앞 0.37 m)
+  정지  DANGER : 경로 위(지게차 폭 ±0.3 m + 여유 0.5 m 안, 앞쪽) 사람이 2.0 m 안, 또는 어디든 1.2 m 안
+                 2.0 m = 감지 지연 0.3초 × 1.0 m/s(0.3 m) + 제동 0.5 m(1.0 m/s², 감속 1.0) + 포크 끝까지 0.73 m + 여유 0.5 m
+  감속  CAUTION: 4.0 m 안 → Nav2 최고 속도 30 % (0.3 m/s, 제동 거리 약 0.05 m)
+  쓰러짐 PERSON_FALLEN: 어깨–엉덩이 선이 세로에서 60° 넘게 기움(또는 상자가 가로로 김) → 경보, 4.0 m 안이면 정지
+  횡단보도 양보 (D-119, 2026-12-02): 카메라로 본 횡단보도 위 사람을 지도 좌표(AMCL TF)로 추적(위치·걷는 속도, 화면 밖으로
+                 나가도 6초 예측). 포크 끝이 횡단보도 2.0 m 앞일 때, 건너는 동안(폭 1.2 + 차 길이 1.6 + 여유 0.6 m ÷ 1.0 m/s
+                 ≈ 3.4초 + 1초) 사람이 지나갈 자리 ±1.1 m에 들어올 것으로 보이면 횡단보도 앞에서 정지·대기.
+                 이미 들어선 뒤에는 이 규칙으로 멈추지 않음(빨리 빠져나감). 걷는 방향을 모르면 지게차 쪽으로 1 m/s로 가정
+                 → 첫 시험에서 옆으로 걸어 들어온 사람과 접촉(−25 cm) 2번이 모두 횡단보도였음
+  해제: 조건이 1.0초 동안 없으면 (깜빡임 방지)
+
+거리 재기 (2026-12-02 수정: 처음엔 그 방향 라이다 최솟값 → 오탐 정지 11/12건)
+  1) 카메라: 발끝 화소 + 카메라 높이 1.40 m·기울기 0.30 rad → 바닥까지 거리 (약 1.5 m보다 가까우면 발이 화면 밖)
+  2) 라이다: 사람 상자 가로 범위(가운데 60 %)를 각도로 바꿔 그 방향 빔들 (/scan_filtered: 자기 몸·실은 팔레트 지움)
+  3) 라이다 빔 중 카메라 추정과 가장 가까운 값을 쓴다. 차이가 max(0.7 m, 35 %)보다 크면 사람 앞의 팔레트·컨베이어를
+     본 것이므로 카메라 추정을 쓴다. 발이 화면 밖(가까움)이면 라이다 최솟값 (안전 쪽)
+
+성능: 모델 추론은 5 Hz (약 40 ms/장 → CPU 약 0.2코어), 시뮬레이션 시간을 쓰지 않는다.
+실행: ultralytics가 가상환경에 있으므로 `ros2 run --prefix <.venv>/bin/python3 safety_monitor safety_monitor`
+      (sim_nav.launch.py가 가상환경 python을 찾아 붙여 줌)
+"""
+import math
+import os
+import threading
+import time
+
+import numpy as np
+import rclpy
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from cv_bridge import CvBridge
+from factory_interfaces.msg import SafetyAlert
+from nav2_msgs.msg import SpeedLimit
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Image, LaserScan
+from std_msgs.msg import Bool
+from tf2_ros import Buffer, TransformListener
+
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+KP_L_SHOULDER, KP_R_SHOULDER, KP_L_HIP, KP_R_HIP = 5, 6, 11, 12      # COCO 관절 번호
+
+
+def find_model(name):
+    """models/<name>을 작업 폴더에서 찾는다 (symlink-install이면 이 파일의 실제 위치 = src/safety_monitor/...)."""
+    here = os.path.realpath(__file__)
+    for up in range(2, 7):
+        ws = here
+        for _ in range(up):
+            ws = os.path.dirname(ws)
+        cand = os.path.join(ws, 'models', name)
+        if os.path.exists(cand):
+            return cand
+    return name            # 없으면 ultralytics가 이름으로 내려받음
+
+
+class SafetyMonitor(Node):
+    def __init__(self):
+        super().__init__('safety_monitor')
+        dp = self.declare_parameter
+        dp('model', 'yolo11n-pose.pt')
+        dp('conf', 0.35)                   # 0.5 → 0.35: 가까운 사람을 놓친 경우가 있어서 (2026-12-02)
+        dp('rate', 5.0)                    # [Hz] 추론 주기
+        dp('camera_hfov', 2.0)             # [rad] forklift.urdf.xacro front_camera (1.2 → 2.0, 2026-12-02)
+        dp('camera_x', 0.46)               # [m] base_link에서 카메라 (마스트 0.40 + 0.06)
+        dp('camera_height', 1.40)          # [m] 바닥에서 카메라 (base_link 0.08 + 마스트 1.32)
+        dp('camera_pitch', 0.30)           # [rad] 아래로
+        dp('lidar_x', 0.37)                # [m] base_link에서 라이다
+        dp('half_width', 0.30)             # [m] 지게차 반폭
+        dp('path_margin', 0.50)            # [m] 경로 양옆 여유
+        dp('stop_distance', 2.0)           # [m] 경로 위 사람 → 정지
+        dp('near_stop_distance', 1.2)      # [m] 어디든 → 정지
+        dp('slow_distance', 4.0)           # [m] → 감속
+        dp('slow_percent', 30.0)           # [%] 감속할 때 Nav2 최고 속도 비율
+        dp('clear_time', 1.0)              # [s] 조건이 이만큼 없으면 해제
+        dp('fallen_angle', 60.0)           # [°] 몸통이 세로에서 이만큼 넘게 기울면 쓰러짐
+        dp('scan_topic', '/scan_filtered')  # 자기 몸·실은 팔레트를 지운 라이다 (원본 /scan이면 실은 팔레트가 0.3 m로 보임)
+        dp('match_tolerance', 0.7)         # [m] 라이다–카메라 거리 차이 허용 (거리의 35 %와 큰 쪽)
+        dp('crosswalk_approach', 2.0)      # [m] 포크 끝이 횡단보도 이만큼 앞이면 진입 판단
+        dp('crosswalk_track_time', 6.0)    # [s] 마지막으로 본 뒤 이만큼 예측을 유지
+        dp('person_speed', 1.0)            # [m/s] 방향을 모르는 사람의 가정 속도
+        dp('crossing_speed', 1.0)          # [m/s] 지게차가 건널 때 속도 (Nav2 최고 속도)
+        dp('debug', False)                 # True면 정지할 때 검출 내용(상자·각도·거리)을 로그로 남김
+        dp('trace_file', '')               # 비어 있지 않으면 매 판단을 한 줄씩 기록 (시각, 검출, 거리, 횡단보도 상태)
+        dp('debug_dir', '')                # 비어 있지 않으면 정지할 때 그림도 저장 (원인 분석용)
+        p = lambda n: self.get_parameter(n).value      # noqa: E731
+        self.p = p
+
+        from ultralytics import YOLO                    # 가상환경에만 있음 → 늦게 불러 오류 메시지를 알아보기 쉽게
+        import torch
+        torch.set_num_threads(2)                        # Gazebo·Nav2와 CPU를 나눠 씀
+        path = find_model(p('model'))
+        self.model = YOLO(path)
+        self.model.predict(np.zeros((480, 640, 3), np.uint8), verbose=False)   # 첫 추론 준비(약 1초)를 미리
+        self.get_logger().info(f'자세추정 모델: {path}')
+
+        zp = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
+        with open(zp) as f:
+            self.cw = yaml.safe_load(f)['walkways']['crosswalk']      # {x_min, x_max, y_min, y_max}
+        self.cw_tracks = []                 # 횡단보도 위 사람: dict(y, vy, n, t)
+        self.tf = Buffer()
+        self.tf_listener = TransformListener(self.tf, self)
+        self.yield_active = False
+        self.v = 0.0                        # 지게차 앞뒤 속도 [m/s] (/odom)
+
+        self.bridge = CvBridge()
+        self.lock = threading.Lock()
+        self.image = None
+        self.scan = None
+        self.e_stop = False
+        self.stop_active = False
+        self.slow_active = False
+        self.last_stop_cond = 0.0
+        self.last_slow_cond = 0.0
+        self.last_alert = (None, None, 0.0)
+
+        self.stop_pub = self.create_publisher(Bool, '/safety/stop', LATCHED)
+        self.limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 10)
+        self.alert_pub = self.create_publisher(SafetyAlert, '/safety/alert', 10)
+        self.img_pub = self.create_publisher(Image, '/safety/pose_image', 2)
+        self.create_subscription(Image, '/forklift/camera/image_raw', self.on_image, qos_profile_sensor_data)
+        self.create_subscription(LaserScan, p('scan_topic'), lambda m: setattr(self, 'scan', m), qos_profile_sensor_data)
+        self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
+        self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
+        self.stop_pub.publish(Bool(data=False))
+        self.create_timer(1.0 / p('rate'), self.step)
+        self.get_logger().info(f'안전 모니터 시작: 경로 위 {p("stop_distance")} m·어디든 {p("near_stop_distance")} m 정지, '
+                               f'{p("slow_distance")} m 감속 {p("slow_percent"):.0f} %')
+
+    # ------------------------------------------------------------------ 받기
+    def on_image(self, msg):
+        with self.lock:
+            self.image = msg
+
+    def on_estop(self, msg):
+        if msg.data == self.e_stop:
+            return
+        self.e_stop = msg.data
+        self.alert(SafetyAlert.LEVEL_DANGER if msg.data else SafetyAlert.LEVEL_INFO, 'ESTOP', -1.0,
+                   '비상정지 눌림 — 지게차 정지' if msg.data else '비상정지 해제', force=True)
+
+    # ------------------------------------------------------------------ 거리
+    def bearing(self, u, width):
+        """화소 열 u → 카메라 정면 기준 각도 [rad], 왼쪽 +."""
+        fx = (width / 2) / math.tan(self.p('camera_hfov') / 2)
+        return math.atan2(-(u - width / 2), fx)
+
+    def person_distance(self, a_lo, a_hi, cam):
+        """(거리, 출처). 카메라 발끝 추정과 맞는 라이다 빔을 고른다 (사람 앞 물체를 사람으로 읽지 않게)."""
+        beams = self.lidar_all(a_lo, a_hi)
+        if cam is None:                                   # 발이 화면 밖 = 가까움 → 라이다 최솟값 (안전 쪽)
+            # 라이다에도 안 잡히면(발목이 빔 사이) 가까운 사람으로 본다: 처음엔 '거리 모름 → 감속'이라 0.55초 늦게 멈췄음
+            return (min(beams), '라이다') if beams else (self.p('near_stop_distance'), '가까움')
+        if beams:
+            r = min(beams, key=lambda b: abs(b - cam))
+            if abs(r - cam) <= max(self.p('match_tolerance'), 0.35 * cam):
+                return r, '라이다'
+        return cam, '카메라'
+
+    def lidar_all(self, a_lo, a_hi):
+        scan = self.scan
+        if scan is None:
+            return []
+        i0 = max(0, int(math.floor((a_lo - scan.angle_min) / scan.angle_increment)))
+        i1 = min(len(scan.ranges) - 1, int(math.ceil((a_hi - scan.angle_min) / scan.angle_increment)))
+        return [r for r in scan.ranges[i0:i1 + 1] if math.isfinite(r) and scan.range_min <= r <= scan.range_max]
+
+    def lidar_values(self, a_lo, a_hi):
+        """디버그용: 그 각도 범위 라이다 값 (가까운 순 5개)."""
+        scan = self.scan
+        if scan is None:
+            return []
+        i0 = max(0, int(math.floor((a_lo - scan.angle_min) / scan.angle_increment)))
+        i1 = min(len(scan.ranges) - 1, int(math.ceil((a_hi - scan.angle_min) / scan.angle_increment)))
+        return sorted(round(r, 2) for r in scan.ranges[i0:i1 + 1] if math.isfinite(r))[:5]
+
+    def ground_distance(self, u_foot, v_foot, height, width):
+        """발끝 화소 (u, v) → 라이다 기준 바닥 거리. 발이 화면 아래로 잘렸으면 None (= 가까움).
+        광선을 카메라 기울기만큼 돌려 바닥(높이 0)과 만나는 점을 구한다. 처음엔 정면 성분만 써서
+        화면 가장자리(±50°) 사람이 실제의 약 60 %로 나왔음 (5.1 m → 2.9 m, 2026-12-02)."""
+        if v_foot >= height - 2:
+            return None
+        f = (width / 2) / math.tan(self.p('camera_hfov') / 2)
+        xr, yr = (u_foot - width / 2) / f, (v_foot - height / 2) / f      # 오른쪽 +, 아래 +
+        p = self.p('camera_pitch')
+        down = math.sin(p) + yr * math.cos(p)                             # 광선의 아래 방향 성분
+        if down <= 0.02:
+            return 30.0                                                   # 수평선 근처 = 아주 멂
+        t = self.p('camera_height') / down
+        gx = self.p('camera_x') + t * (math.cos(p) - yr * math.sin(p))    # base_link 기준 바닥 점
+        gy = -t * xr
+        return math.hypot(gx - self.p('lidar_x'), gy)
+
+    # ------------------------------------------------------------------ 한 번 판단
+    def step(self):
+        with self.lock:
+            msg, self.image = self.image, None
+        if msg is None:
+            yld = self.crosswalk(self.robot_pose(), [])
+            self.update(yld, yld, [], crosswalk=yld)
+            return
+        img = self.bridge.imgmsg_to_cv2(msg, 'rgb8')
+        h, w = img.shape[:2]
+        res = self.model.predict(img[:, :, ::-1], conf=self.p('conf'), classes=[0], verbose=False)[0]
+        people = []
+        boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.zeros((0, 4))
+        kps = res.keypoints.xy.cpu().numpy() if res.keypoints is not None else None
+        kconf = res.keypoints.conf.cpu().numpy() if res.keypoints is not None and res.keypoints.conf is not None else None
+        for i, (x1, y1, x2, y2) in enumerate(boxes):
+            cx, half = (x1 + x2) / 2, (x2 - x1) * 0.3
+            a_hi, a_lo = self.bearing(cx - half, w), self.bearing(cx + half, w)
+            d, src = self.person_distance(a_lo, a_hi, self.ground_distance(cx, y2, h, w))
+            ang = self.bearing(cx, w)
+            fallen = self.is_fallen(kps[i] if kps is not None else None,
+                                    kconf[i] if kconf is not None else None, x2 - x1, y2 - y1)
+            if d is None:
+                people.append(dict(d=None, ang=ang, on_path=False, fallen=fallen, box=(x1, y1, x2, y2), src='-'))
+                continue
+            px = self.p('lidar_x') + d * math.cos(ang)          # base_link 기준 사람 위치
+            py = d * math.sin(ang)
+            on_path = px > 0 and abs(py) <= self.p('half_width') + self.p('path_margin')
+            people.append(dict(d=d, ang=ang, on_path=on_path, fallen=fallen, box=(x1, y1, x2, y2), src=src,
+                               conf=float(res.boxes.conf[i]), cam=self.ground_distance(cx, y2, h, w),
+                               beams=self.lidar_values(a_lo, a_hi)))
+
+        stop = slow = False
+        worst = None
+        for pp in people:
+            d = pp['d']
+            if d is None:
+                slow = True                                     # 사람은 보이는데 거리를 모름 → 감속만
+                continue
+            if (pp['on_path'] and d <= self.p('stop_distance')) or d <= self.p('near_stop_distance') \
+                    or (pp['fallen'] and d <= self.p('slow_distance')):
+                stop = True
+            if d <= self.p('slow_distance'):
+                slow = True
+            if worst is None or d < worst['d']:
+                worst = pp
+        if stop and not self.stop_active and self.p('debug'):
+            for pp in people:
+                self.get_logger().warn(
+                    f"[디버그] 정지 원인 후보: 상자 {[int(v) for v in pp['box']]} 신뢰도 {pp.get('conf', 0):.2f} "
+                    f"각도 {math.degrees(pp['ang']):+.0f}° 거리 {pp['d']} ({pp['src']}) 카메라 추정 {pp.get('cam')} "
+                    f"라이다 {pp.get('beams')} 경로 위 {pp['on_path']} 쓰러짐 {pp['fallen']}")
+            if self.p('debug_dir'):
+                import cv2
+                os.makedirs(self.p('debug_dir'), exist_ok=True)
+                cv2.imwrite(os.path.join(self.p('debug_dir'), f'stop_{time.time():.1f}.jpg'), res.plot())
+        pose = self.robot_pose()
+        yld = self.crosswalk(pose, people)
+        if self.p('trace_file'):
+            with open(self.p('trace_file'), 'a') as f:
+                ps = ' '.join(f"[{pp['d'] if pp['d'] is None else round(pp['d'], 2)} {pp['src']} {math.degrees(pp['ang']):+.0f}° "
+                              f"{'경로' if pp['on_path'] else '-'} 신뢰도 {pp.get('conf', 0):.2f} 카메라 "
+                              f"{None if pp.get('cam') is None else round(pp['cam'], 2)}]" for pp in people)
+                tr = ' '.join(f"(y {t['y']:.1f} vy {t['vy']:+.1f} n{t['n']})" for t in self.cw_tracks)
+                f.write(f"{time.time():.2f} 정지 {int(stop)} 양보 {int(yld)} v {self.v:.2f} 위치 "
+                        f"{'-' if pose is None else f'({pose[0]:.2f},{pose[1]:.2f},{math.degrees(pose[2]):.0f}°)'} "
+                        f"사람 {len(people)} {ps} 추적 {tr}\n")
+        self.update(stop or yld, slow or yld, people, worst, crosswalk=yld)
+        if self.img_pub.get_subscription_count() > 0:
+            self.publish_image(res, msg, people)
+
+    # ------------------------------------------------------------------ 횡단보도 양보
+    def robot_pose(self):
+        """지도 위 지게차 (x, y, yaw) — AMCL이 만든 TF. 없으면 None."""
+        try:
+            t = self.tf.lookup_transform('map', 'base_link', rclpy.time.Time())
+        except Exception:
+            return None
+        q = t.transform.rotation
+        return (t.transform.translation.x, t.transform.translation.y,
+                math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+
+    def crosswalk(self, pose, people):
+        """횡단보도 사람을 추적하고, 지금 들어가면 안 되면 True."""
+        now = time.monotonic()
+        cw = self.cw
+        self.cw_tracks = [t for t in self.cw_tracks if now - t['t'] < self.p('crosswalk_track_time')]
+        if pose is None:
+            return False
+        xr, yr, th = pose
+        c, s_ = math.cos(th), math.sin(th)
+        # 1) 관측 → 지도 좌표 → 횡단보도 안이면 추적에 반영
+        for pp in people:
+            if pp['d'] is None:
+                continue
+            px, py = self.p('lidar_x') + pp['d'] * math.cos(pp['ang']), pp['d'] * math.sin(pp['ang'])
+            xm, ym = xr + c * px - s_ * py, yr + s_ * px + c * py
+            if not (cw['x_min'] - 0.6 <= xm <= cw['x_max'] + 0.6 and cw['y_min'] - 0.5 <= ym <= cw['y_max'] + 0.5):
+                continue
+            best = None
+            for t in self.cw_tracks:
+                yp = t['y'] + t['vy'] * (now - t['t'])
+                if abs(yp - ym) < 1.5 and (best is None or abs(yp - ym) < abs(best['y'] + best['vy'] * (now - best['t']) - ym)):
+                    best = t
+            if best is None:
+                self.cw_tracks.append(dict(y=ym, vy=0.0, n=1, t=now))
+            else:
+                dt = max(now - best['t'], 0.05)
+                v = max(-1.5, min(1.5, (ym - best['y']) / dt))
+                best['vy'] = v if best['n'] == 1 else 0.6 * best['vy'] + 0.4 * v
+                best['y'], best['n'], best['t'] = ym, best['n'] + 1, now
+        # 2) 횡단보도로 들어가려는 중인가: 앞으로 움직이는 중(또는 이미 대기 중)이고 진행 방향이 x축에서 60° 안쪽일 때만.
+        #    제자리 회전 중 잠깐 횡단보도 쪽을 향한 것은 제외 (출고장 앞에서 잘못 멈춘 일, 2026-12-02)
+        if abs(c) < 0.5 or not (self.v > 0.05 or self.yield_active):
+            return False
+        tip_x = xr + 1.1 * c
+        d_enter = (cw['x_min'] - tip_x) / c if c > 0 else (tip_x - cw['x_max']) / (-c)
+        if not (0.0 <= d_enter <= self.p('crosswalk_approach')):
+            return False
+        x_mid = (cw['x_min'] + cw['x_max']) / 2
+        y_cross = yr + (s_ / c) * (x_mid - xr)                       # 지게차가 횡단보도를 지날 y
+        width = cw['x_max'] - cw['x_min']
+        horizon = (d_enter + width + 1.6 + 0.6) / self.p('crossing_speed') + 1.0
+        band = 0.3 + 0.8                                             # 지게차 반폭 + 여유
+        for t in self.cw_tracks:
+            age = now - t['t']
+            vy = t['vy'] if t['n'] >= 2 else math.copysign(self.p('person_speed'), y_cross - t['y'])
+            for k in range(int(horizon / 0.2) + 1):
+                yp = t['y'] + vy * (age + k * 0.2)
+                yp = max(cw['y_min'], min(cw['y_max'], yp))
+                if abs(yp - y_cross) < band:
+                    return True
+        return False
+
+    def is_fallen(self, kp, kc, bw, bh):
+        if kp is not None and kc is not None:
+            idx = [KP_L_SHOULDER, KP_R_SHOULDER, KP_L_HIP, KP_R_HIP]
+            if all(kc[j] > 0.5 for j in idx):
+                sx, sy = (kp[KP_L_SHOULDER] + kp[KP_R_SHOULDER]) / 2
+                hx, hy = (kp[KP_L_HIP] + kp[KP_R_HIP]) / 2
+                tilt = math.degrees(math.atan2(abs(sx - hx), abs(sy - hy) + 1e-6))
+                return tilt > self.p('fallen_angle')
+        return bw > bh * 1.3
+
+    # ------------------------------------------------------------------ 내보내기
+    def update(self, stop_cond, slow_cond, people, worst=None, crosswalk=False):
+        now = time.monotonic()
+        if stop_cond:
+            self.last_stop_cond = now
+        if slow_cond or stop_cond:
+            self.last_slow_cond = now
+        stop = stop_cond or (self.stop_active and now - self.last_stop_cond < self.p('clear_time'))
+        slow = slow_cond or stop or (self.slow_active and now - self.last_slow_cond < self.p('clear_time'))
+
+        if stop != self.stop_active:
+            self.stop_active = stop
+            self.stop_pub.publish(Bool(data=stop))
+            self.get_logger().warn('사람 가까움 → 정지' if stop else '정지 해제')
+        if slow != self.slow_active:
+            self.slow_active = slow
+            lim = SpeedLimit()
+            lim.percentage = True
+            lim.speed_limit = float(self.p('slow_percent')) if slow else 0.0     # 0 = 제한 없음 (Nav2 규칙)
+            self.limit_pub.publish(lim)
+            self.get_logger().info(f'감속 {self.p("slow_percent"):.0f} %' if slow else '감속 해제')
+
+        if crosswalk != self.yield_active:
+            self.yield_active = crosswalk
+            self.get_logger().warn('횡단보도에 사람 → 앞에서 대기' if crosswalk else '횡단보도 비었음 → 진행')
+        if crosswalk:
+            self.alert(SafetyAlert.LEVEL_DANGER, 'PERSON_ON_PATH', -1.0, '횡단보도에 사람 — 건널 때까지 대기')
+            return
+        if worst is not None:
+            d = worst['d']
+            where = '경로 위' if worst['on_path'] else ('왼쪽' if worst['ang'] > 0 else '오른쪽')
+            if worst['fallen']:
+                self.alert(SafetyAlert.LEVEL_DANGER, 'PERSON_FALLEN', d, f'쓰러진 사람 {d:.1f} m ({where})' + (' — 정지' if stop else ''))
+            elif stop:
+                kind = 'PERSON_ON_PATH' if worst['on_path'] else 'PERSON_NEAR'
+                self.alert(SafetyAlert.LEVEL_DANGER, kind, d, f'사람 {d:.1f} m ({where}) — 정지')
+            elif slow:
+                self.alert(SafetyAlert.LEVEL_CAUTION, 'PERSON_NEAR', d, f'사람 {d:.1f} m ({where}) — 감속 {self.p("slow_percent"):.0f} %')
+        elif not stop and not slow and self.last_alert[0] not in (None, SafetyAlert.LEVEL_INFO) and not self.e_stop:
+            self.alert(SafetyAlert.LEVEL_INFO, 'PERSON_NEAR', -1.0, '주변에 사람 없음 — 정상 주행')
+
+    def alert(self, level, kind, dist, text, force=False):
+        """같은 (단계, 종류)면 2초에 한 번만 (화면 경보 이력이 넘치지 않게)."""
+        now = time.monotonic()
+        lv, kd, t = self.last_alert
+        if not force and lv == level and kd == kind and now - t < 2.0:
+            return
+        self.last_alert = (level, kind, now)
+        m = SafetyAlert()
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.header.frame_id = 'base_link'
+        m.level, m.type, m.distance, m.message = level, kind, float(dist), text
+        self.alert_pub.publish(m)
+
+    def publish_image(self, res, msg, people):
+        import cv2
+        img = res.plot()                                # BGR, 상자·뼈대
+        for pp in people:
+            x1, y1 = int(pp['box'][0]), int(pp['box'][1])
+            label = f"{pp['d']:.1f} m ({pp['src']})" if pp['d'] is not None else '거리 모름'
+            color = (0, 0, 230) if (pp['on_path'] and pp['d'] is not None and pp['d'] <= self.p('stop_distance')) else (0, 180, 255)
+            cv2.putText(img, label.replace('라이다', 'lidar').replace('카메라', 'cam').replace('거리 모름', '?'),
+                        (x1, max(15, y1 - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        state = 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')
+        cv2.putText(img, state, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                    (0, 0, 230) if state == 'STOP' else ((0, 180, 255) if state == 'SLOW' else (0, 200, 0)), 2)
+        out = self.bridge.cv2_to_imgmsg(img, 'bgr8')
+        out.header = msg.header
+        self.img_pub.publish(out)
+
+
+def main():
+    rclpy.init()
+    node = SafetyMonitor()
+    ex = MultiThreadedExecutor(num_threads=2)
+    ex.add_node(node)
+    try:
+        ex.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

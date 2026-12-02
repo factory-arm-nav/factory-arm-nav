@@ -22,11 +22,13 @@ import numpy as np
 import rclpy
 from factory_interfaces.msg import Inventory, SafetyAlert
 from nav_msgs.msg import OccupancyGrid, Path
+from sensor_msgs.msg import Image
 from PySide6.QtCore import QObject, Signal
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.clock import JumpThreshold
 from rclpy.duration import Duration
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformListener
 
 
@@ -49,6 +51,8 @@ class RosQtBridge(QObject):
     sim_time = Signal(float)                 # 시뮬레이션 시간 [s], 10 Hz
     pose_lost = Signal(str)                  # 로봇 위치를 못 구할 때 이유
     time_reset = Signal()                    # 시뮬레이션 시간이 뒤로 감 (다시 시작) → 화면의 자취·경로 지우기
+    e_stop_state = Signal(bool)              # /e_stop 현재 값 (어느 화면에서 눌러도 같이 보임)
+    pose_image = Signal(object)              # /safety/pose_image: np.ndarray (행, 열, 3) BGR — 자세추정 그림
 
     def __init__(self, node_name: str, robot_frame: str = 'base_link', map_frame: str = 'map',
                  pose_rate_hz: float = 10.0):
@@ -98,6 +102,10 @@ class RosQtBridge(QObject):
         # emit을 바로 넘기면 rclpy가 콜백 서명을 못 읽어 오류 → 일반 함수로 감쌈
         n.create_subscription(Inventory, '/inventory', lambda m: self.inventory_received.emit(m), 10)
         n.create_subscription(SafetyAlert, '/safety/alert', lambda m: self.safety_alert.emit(m), 10)
+        # 비상정지: 잠금 값이라 늦게 켠 화면도 현재 상태를 받도록 TRANSIENT_LOCAL (twist_mux·cmd_vel_gate와 같음)
+        self._e_stop_pub = n.create_publisher(Bool, '/e_stop', latched)
+        n.create_subscription(Bool, '/e_stop', lambda m: self.e_stop_state.emit(bool(m.data)), latched)
+        n.create_subscription(Image, '/safety/pose_image', self._on_pose_image, qos_profile_sensor_data)
 
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, n)
@@ -111,6 +119,19 @@ class RosQtBridge(QObject):
     def _on_time_jump(self, _jump):
         self._tf_buffer.clear()
         self.time_reset.emit()
+
+    def set_e_stop(self, on: bool):
+        """비상정지 걸기(True)·풀기(False). 지게차는 cmd_vel_gate가 바로 세운다 (DECISION D-119)."""
+        if self.node is not None:
+            self._e_stop_pub.publish(Bool(data=bool(on)))
+
+    def _on_pose_image(self, msg: Image):
+        if msg.encoding not in ('bgr8', 'rgb8'):
+            return
+        img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step // 3, 3)[:, :msg.width]
+        if msg.encoding == 'rgb8':
+            img = img[:, :, ::-1]
+        self.pose_image.emit(np.ascontiguousarray(img))
 
     def _on_map(self, msg: OccupancyGrid):
         info = msg.info

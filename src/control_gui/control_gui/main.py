@@ -5,7 +5,7 @@
   상태       : 지게차 위치·위치 추정·미션, 색별 재고, 경보 이력
   조종       : 목적지 버튼(팔레트 4·출고장 4·대기점), 7곳 순회, 멈춤, 진행 표시, 위치 다시 잡기
   시뮬레이션 : 시뮬레이션 켜기·끄기 (사람 3명 포함, Gazebo 3D 창)
-아래: 비상정지 (2주차에 twist_mux lock 연결)
+아래: 비상정지 — 누르면 /e_stop 잠금(지게차 즉시 정지, 반출 미션은 일시 정지), 다시 누르면 해제 (D-119)
 
 실행 (워크스페이스 루트, 빌드·source 후 가상환경을 켜고)
   source .venv/bin/activate
@@ -21,8 +21,8 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from factory_gui_common.layout import load_layout, room_bounds
 from factory_gui_common.ros_qt_bridge import RosQtBridge
-from PySide6.QtCore import QElapsedTimer, QTimer
-from PySide6.QtGui import QFont, QImage
+from PySide6.QtCore import QElapsedTimer, Qt, QTimer
+from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QGridLayout, QGroupBox, QHBoxLayout,
                                QLabel, QListWidget, QMainWindow, QPushButton, QRadioButton, QTabWidget,
                                QVBoxLayout, QWidget)
@@ -119,11 +119,13 @@ class ControlWindow(QMainWindow):
         self.tabs.addTab(self._build_drive_tab(), '조종')
         self.tabs.addTab(self._build_sim_tab(), '시뮬레이션')
 
+        self.bridge = bridge
         self.btn_estop = QPushButton('비상정지')
         self.btn_estop.setMinimumHeight(60)
-        self.btn_estop.setStyleSheet('background:#c62828; color:white; font-size:20px; font-weight:bold;')
-        self.btn_estop.setEnabled(False)
-        self.btn_estop.setToolTip('2주차: twist_mux lock(/e_stop)에 연결. 지금은 [조종] 탭의 [멈춤]을 쓰세요')
+        self.btn_estop.setToolTip('누르면 지게차가 바로 멈추고(/e_stop 잠금) 반출 미션은 일시 정지합니다. 다시 누르면 해제')
+        self._e_stop = False
+        self._style_estop(False)
+        self.btn_estop.clicked.connect(lambda: self.bridge.set_e_stop(not self._e_stop))
 
         right = QWidget()
         rv = QVBoxLayout(right)
@@ -154,6 +156,8 @@ class ControlWindow(QMainWindow):
         bridge.path_received.connect(self.map_view.set_path)
         bridge.inventory_received.connect(self._on_inventory)
         bridge.safety_alert.connect(self._on_alert)
+        bridge.e_stop_state.connect(self._on_e_stop)
+        bridge.pose_image.connect(self._on_pose_image)
         bridge.time_reset.connect(self._on_time_reset)
         bridge.sim_time.connect(self.map_view.set_sim_time)
         bridge.sim_time.connect(self._on_sim_time)
@@ -204,6 +208,15 @@ class ControlWindow(QMainWindow):
         self.lbl_sort = QLabel('분류 상태: 신호 없음 (성민 쪽 분류 관리자가 보냄)')
         self.lbl_sort.setWordWrap(True)
         g.addWidget(self.lbl_sort, 2, 0, 1, 4)
+        v.addWidget(box)
+
+        box = QGroupBox('전방 카메라 — 자세추정 (/safety/pose_image)')
+        bv = QVBoxLayout(box)
+        self.lbl_cam = QLabel('영상 없음 (안전 모니터가 꺼져 있거나 시뮬레이션 전)')
+        self.lbl_cam.setAlignment(Qt.AlignCenter)
+        self.lbl_cam.setFixedSize(384, 288)
+        self.lbl_cam.setStyleSheet('background:#222; color:#bbb;')
+        bv.addWidget(self.lbl_cam, alignment=Qt.AlignCenter)
         v.addWidget(box)
 
         box = QGroupBox('경보 이력 (/safety/alert)')
@@ -465,6 +478,28 @@ class ControlWindow(QMainWindow):
 
     def _on_alert(self, a):
         self.alerts.insertItem(0, f'[{LEVEL_NAME.get(a.level, a.level)}] {a.type}  {a.message}')
+        while self.alerts.count() > 200:
+            self.alerts.takeItem(self.alerts.count() - 1)
+
+    def _style_estop(self, on):
+        if on:
+            self.btn_estop.setText('비상정지 중 — 눌러서 해제')
+            self.btn_estop.setStyleSheet('background:#ffeb3b; color:#b71c1c; font-size:20px; font-weight:bold;'
+                                         'border:4px solid #b71c1c;')
+        else:
+            self.btn_estop.setText('비상정지')
+            self.btn_estop.setStyleSheet('background:#c62828; color:white; font-size:20px; font-weight:bold;')
+
+    def _on_e_stop(self, on):
+        self._e_stop = on
+        self._style_estop(on)
+        self.statusBar().showMessage('비상정지 중: 지게차 정지' if on else '비상정지 해제')
+
+    def _on_pose_image(self, img):
+        h, w = img.shape[:2]
+        q = QImage(img.data, w, h, img.strides[0], QImage.Format_BGR888)
+        self.lbl_cam.setPixmap(QPixmap.fromImage(q).scaled(self.lbl_cam.size(), Qt.KeepAspectRatio,
+                                                            Qt.SmoothTransformation))
 
     def shutdown(self):
         """창을 닫거나 프로그램이 끝날 때 한 번: 주행을 멈추고, GUI가 켠 시뮬레이션이면 같이 끈다."""

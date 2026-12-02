@@ -12,6 +12,8 @@
   TO_OUTBOUND  Nav2로 출고장 빈 칸 앞(pre_drop_x)까지
   DROP         곧게 들어가 칸 중심에 팔레트를 맞춤 → 포크 내림 → 떼기(detach)
   RETURN       곧게 후진 → Nav2로 대기점
+  PAUSED_SAFETY  /safety/stop(사람 가까움) 또는 /e_stop(비상정지)이면 그 자리에서 멈추고 기다림.
+               Nav2 구간은 목표를 취소했다가 해제되면 같은 목표를 다시 보냄. 멈춘 시간은 시간 초과에서 뺌 (D-119)
 
 단순화 (DECISION D-116)
   ALIGN·DROP의 직진 정렬은 Gazebo 실제 위치(팔레트·지게차)를 쓴다. 포크와 팔레트 포켓 사이 여유가 옆으로 ±25 mm인데
@@ -42,13 +44,15 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Empty, Float64, String
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import Bool, Empty, Float64, String
 
 STAGES = ['TO_ZONE', 'ALIGN', 'LIFT', 'LEAVE_ZONE', 'TO_OUTBOUND', 'DROP', 'RETURN']
 COLORS = ['BLUE', 'RED', 'GREEN', 'YELLOW']      # Inventory.counts 순서
 FORK_CENTER_X = 0.80        # base_link에서 포크 날 가운데까지 (포크 x +0.5 ~ +1.1) = 팔레트 중심이 올 자리
 PALLET_HALF_LEN = 0.30      # 진입 방향 팔레트 반 길이
 FORK_TIP_X = 1.10
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
 
 
 class Aborted(Exception):
@@ -93,8 +97,11 @@ class FetchZoneServer(Node):
         self.pallet_state = {}        # 이름 → "attached" / "detached"
         self.inventory = None
         self.busy = False
+        self.halt = {'safety': False, 'e_stop': False}     # 안전 정지·비상정지 (둘 중 하나라도 켜지면 멈춤)
+        self.stage = None
 
-        self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
+        # 직진 동작 속도 명령 → twist_mux(우선순위 20) → cmd_vel_gate → Gazebo (D-119)
+        self.cmd_pub = self.create_publisher(Twist, 'cmd_vel_mission', 10)
         self.lift_pub = self.create_publisher(Float64, '/forklift/lift_cmd', 10)
         self.attach_pub = {n: self.create_publisher(Empty, f'/forklift/pallet/{n}/attach', 10) for n in self.pallet_names}
         self.detach_pub = {n: self.create_publisher(Empty, f'/forklift/pallet/{n}/detach', 10) for n in self.pallet_names}
@@ -103,6 +110,10 @@ class FetchZoneServer(Node):
                                      lambda m, n=n: self._set_state(n, m.data), 10, callback_group=cb)
         self.create_subscription(JointState, 'joint_states', self._on_joints, 10, callback_group=cb)
         self.create_subscription(Inventory, '/inventory', lambda m: setattr(self, 'inventory', m), 10, callback_group=cb)
+        self.create_subscription(Bool, '/safety/stop', lambda m: self.halt.__setitem__('safety', m.data), LATCHED,
+                                 callback_group=cb)
+        self.create_subscription(Bool, '/e_stop', lambda m: self.halt.__setitem__('e_stop', m.data), LATCHED,
+                                 callback_group=cb)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=cb)
         self.spawn_cli = self.create_client(SpawnPallet, '/forklift/spawn_pallet', callback_group=cb)
 
@@ -162,6 +173,7 @@ class FetchZoneServer(Node):
         color = gh.request.color
         result = FetchZone.Result()
         self.gh = gh
+        self.stage = None
         t0 = time.monotonic()
         try:
             self.run(color, gh)
@@ -283,10 +295,36 @@ class FetchZoneServer(Node):
     def feedback(self, stage, done=False):
         fb = FetchZone.Feedback()
         fb.stage = stage
-        fb.progress = 1.0 if done else STAGES.index(stage) / len(STAGES)
+        base = self.stage if stage == 'PAUSED_SAFETY' else stage        # 멈춘 동안은 멈추기 전 단계의 진행률
+        fb.progress = 1.0 if done else (STAGES.index(base) / len(STAGES) if base in STAGES else 0.0)
         self.gh.publish_feedback(fb)
+        if stage != 'PAUSED_SAFETY':
+            self.stage = stage
         if not done:
             self.get_logger().info(f'단계: {stage}')
+
+    def halted(self):
+        return self.halt['safety'] or self.halt['e_stop']
+
+    def wait_while_halted(self):
+        """안전 정지·비상정지가 켜져 있으면 풀릴 때까지 기다린다. 기다린 시간[s]을 돌려줌 (시간 초과 계산에서 뺌).
+        속도 0은 cmd_vel_gate가 보내므로 여기서는 미션 쪽 명령만 멈춘다."""
+        if not self.halted():
+            return 0.0
+        t0 = time.monotonic()
+        why = '비상정지' if self.halt['e_stop'] else '사람 가까움'
+        self.get_logger().warn(f'{why} → 일시 정지 ({self.stage} 중)')
+        resume = self.stage
+        self.feedback('PAUSED_SAFETY')
+        self.stop()
+        while self.halted():
+            self.check_cancel()
+            time.sleep(0.1)
+        waited = time.monotonic() - t0
+        self.get_logger().info(f'해제 → {resume} 이어서 ({waited:.1f}초 멈춤)')
+        if resume:
+            self.feedback(resume)
+        return waited
 
     def check_cancel(self):
         if self.gh.is_cancel_requested:
@@ -307,6 +345,7 @@ class FetchZoneServer(Node):
         t0 = time.monotonic()
         while True:
             self.check_cancel()
+            t0 += self.wait_while_halted()
             rx, ry, ryaw = self.pose(self.robot)
             along = (tx - rx) * hx + (ty - ry) * hy               # + = 목표가 앞
             lat = -hy * (rx - tx) + hx * (ry - ty)                # + = 선 왼쪽에 있음
@@ -330,6 +369,7 @@ class FetchZoneServer(Node):
         t0 = time.monotonic()
         while True:
             self.check_cancel()
+            t0 += self.wait_while_halted()
             err = wrap(yaw - self.pose(self.robot)[2])
             if abs(err) < 0.01:
                 break
@@ -404,6 +444,8 @@ class FetchZoneServer(Node):
             self.get_logger().info(f'빈 팔레트 스폰: {res.pallet_name}')
 
     def nav_to(self, x, y, yaw, what):
+        """Nav2로 (x, y, yaw)까지. 안전 정지·비상정지가 켜지면 목표를 취소하고 기다렸다가 같은 목표를 다시 보낸다
+        (Nav2는 멈춘 채 10초가 지나면 '진행 없음'으로 실패하고 복구 동작을 하므로 그냥 두지 않음)."""
         if not self.nav.wait_for_server(timeout_sec=10.0):
             raise Aborted('Nav2 주행 서버가 없음')
         goal = NavigateToPose.Goal()
@@ -412,24 +454,48 @@ class FetchZoneServer(Node):
         ps.pose.position.x, ps.pose.position.y = float(x), float(y)
         ps.pose.orientation.z, ps.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         goal.pose = ps
-        send = self.nav.send_goal_async(goal)
         t0 = time.monotonic()
-        while not send.done():
-            if time.monotonic() - t0 > 10.0:
-                raise Aborted(f'{what}: Nav2가 목표를 받지 않음')
-            time.sleep(0.05)
-        handle = send.result()
-        if not handle.accepted:
-            raise Aborted(f'{what}: Nav2가 목표를 거절함')
-        res = handle.get_result_async()
-        while not res.done():
-            if self.gh.is_cancel_requested or time.monotonic() - t0 > self.p('nav_timeout'):
-                handle.cancel_goal_async()
-                time.sleep(0.5)
-                raise Aborted('취소됨' if self.gh.is_cancel_requested else f'{what}: Nav2 시간 초과')
-            time.sleep(0.1)
-        if res.result().status != GoalStatus.STATUS_SUCCEEDED:
-            raise Aborted(f'{what}: Nav2 주행 실패 (상태 {res.result().status})')
+        resumed = False
+        while True:
+            t0 += self.wait_while_halted()
+            if resumed:
+                # 멈추는 사이 목표 바로 옆까지 와 있으면 Nav2를 다시 부르지 않는다: 출발점 ≈ 목표면 경로 계획이
+                # 빈 경로를 내서 실패함 ("plan has 0 poses", 2026-12-02 노랑 출고장 앞). 방향만 맞춘다
+                rx, ry, _ = self.pose(self.robot)
+                if math.hypot(rx - x, ry - y) < 0.35:
+                    self.get_logger().info(f'{what}: 이미 목표 {math.hypot(rx - x, ry - y) * 100:.0f} cm 앞 → 방향만 맞춤')
+                    self.rotate_to(yaw)
+                    return
+            send = self.nav.send_goal_async(goal)
+            ts = time.monotonic()
+            while not send.done():
+                if time.monotonic() - ts > 10.0:
+                    raise Aborted(f'{what}: Nav2가 목표를 받지 않음')
+                time.sleep(0.05)
+            handle = send.result()
+            if not handle.accepted:
+                raise Aborted(f'{what}: Nav2가 목표를 거절함')
+            res = handle.get_result_async()
+            paused = False
+            while not res.done():
+                if self.gh.is_cancel_requested or time.monotonic() - t0 > self.p('nav_timeout'):
+                    handle.cancel_goal_async()
+                    time.sleep(0.5)
+                    raise Aborted('취소됨' if self.gh.is_cancel_requested else f'{what}: Nav2 시간 초과')
+                if self.halted():
+                    handle.cancel_goal_async()          # 멈춘 동안 Nav2가 복구 동작을 하지 않게
+                    ts = time.monotonic()
+                    while not res.done() and time.monotonic() - ts < 3.0:
+                        time.sleep(0.05)
+                    paused = True
+                    break
+                time.sleep(0.1)
+            if paused:
+                resumed = True
+                continue                                # 기다렸다가 같은 목표를 다시 보냄
+            if res.result().status != GoalStatus.STATUS_SUCCEEDED:
+                raise Aborted(f'{what}: Nav2 주행 실패 (상태 {res.result().status})')
+            return
 
 
 def main():
