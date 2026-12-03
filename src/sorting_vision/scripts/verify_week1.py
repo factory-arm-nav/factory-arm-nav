@@ -82,7 +82,8 @@ class WeekOneCheck(Node):
             if not self.wait_until(lambda: self.stationary_at_pick(name), 30):
                 raise RuntimeError(f"{slot}: carton did not stop at the pick station.")
             future = self.pick.call_async(Trigger.Request())
-            if not self.wait_until(future.done, 100):
+            # Include collision-checked replanning and the retreat in the service deadline.
+            if not self.wait_until(future.done, 150):
                 raise RuntimeError(f"{slot}: pick service timed out.")
             result = future.result()
             if not result.success:

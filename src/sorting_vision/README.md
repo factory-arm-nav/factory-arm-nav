@@ -162,6 +162,6 @@ HSV·YOLO-OBB·YOLO+HSV 동일 데이터 비교는 별도 검증이 필요하다
 
 ### 시뮬레이션 속도 설정
 
-`sorting_arm_bench.launch.py`의 기본값은 `belt_speed:=0.22` m/s와 `arm_speed:=0.35`이다. Gazebo의 실시간 배율 목표는 2.0이며, 실제 배율은 컴퓨터와 렌더링 부하에 따라 달라진다.
+`sorting_arm_bench.launch.py`의 기본값은 `belt_speed:=0.22` m/s와 `arm_speed:=0.42`이다. Gazebo의 실시간 배율 목표는 2.0이며, 실제 배율은 컴퓨터와 렌더링 부하에 따라 달라진다.
 `arm_speed`는 접근·운반에서 MoveIt 관절 속도 한계에 곱하는 비율이며, 흡착 직전 수직 접근의 설정은 그대로 사용한다.
 속도를 낮춰 비교하려면 실행 인자로 `belt_speed:=0.15 arm_speed:=0.24`를 지정한다. 운반 TCP 높이는 0.90–0.96 m로 설정하며, 멀리 떨어진 뒤쪽 끝 칸은 팔의 도달 범위를 확보하기 위해 0.90 m를 사용한다. 픽 노드 로그의 `arm cycle`은 접근 계획부터 후퇴 완료까지 벽시계 시간이다.

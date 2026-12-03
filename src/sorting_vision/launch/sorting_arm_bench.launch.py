@@ -52,7 +52,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("gui", default_value="false"),
         DeclareLaunchArgument("rviz", default_value="false", description="Open RViz MotionPlanning"),
-        DeclareLaunchArgument("arm_speed", default_value="0.35"),
+        DeclareLaunchArgument("arm_speed", default_value="0.42"),
         DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("auto_conveyor", default_value="true"),
         DeclareLaunchArgument("vacuum_pick", default_value="true"),

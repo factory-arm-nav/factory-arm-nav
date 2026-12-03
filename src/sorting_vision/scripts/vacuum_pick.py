@@ -9,13 +9,14 @@ import rclpy
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, MotionPlanRequest, PositionConstraint
-from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPositionIK
+from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPositionFK, GetPositionIK
 from rclpy.action import ActionClient, ActionServer, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from ros_gz_interfaces.msg import LogicalCameraImage
+from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import Bool, Empty, Float64, String
 from std_srvs.srv import Trigger
@@ -98,9 +99,9 @@ class CartesianPlanningError(RuntimeError):
 class VacuumPick(Node):
     def __init__(self):
         super().__init__("sorting_vacuum_pick")
-        self.arm_speed = self.declare_parameter("arm_speed", 0.35).value
-        if not 0.05 <= self.arm_speed <= 0.35:
-            raise ValueError("arm_speed must be between 0.05 and 0.35.")
+        self.arm_speed = self.declare_parameter("arm_speed", 0.42).value
+        if not 0.05 <= self.arm_speed <= 0.42:
+            raise ValueError("arm_speed must be between 0.05 and 0.42.")
         self.operation_lock = Lock()
         self.busy = False
         self.fault = False
@@ -131,9 +132,13 @@ class VacuumPick(Node):
             self.receive_cartons, qos_profile_sensor_data,
         )
         self.create_subscription(Float64, "/conveyor/cmd_vel", self.receive_speed, 10)
+        self.joint_sample = None
+        self.create_subscription(JointState, "/joint_states", self.receive_joints,
+                                 qos_profile_sensor_data)
         self.scene = self.create_client(ApplyPlanningScene, "/apply_planning_scene")
         self.plan = self.create_client(GetMotionPlan, "/plan_kinematic_path")
         self.ik = self.create_client(GetPositionIK, "/compute_ik")
+        self.fk = self.create_client(GetPositionFK, "/compute_fk")
         self.cartesian = self.create_client(GetCartesianPath, "/compute_cartesian_path")
         self.tf = Buffer()
         self.tf_listener = TransformListener(self.tf, self)
@@ -241,23 +246,32 @@ class VacuumPick(Node):
             return slot, (x, y, center_z + CARTON_SIZE[2] / 2, yaw % math.pi)
         raise RuntimeError("No unprocessed carton is in the pick zone.")
 
-    def front_pick_goal(self, x, y, z, yaw):
+    def receive_joints(self, message):
+        joints = dict(zip(message.name, message.position))
+        if all(name in joints for name in UR_JOINTS):
+            self.joint_sample = monotonic(), tuple(joints[name] for name in UR_JOINTS)
+
+    def pose_ik_request(self, x, y, z, yaw, seed):
         request = GetPositionIK.Request()
         ik = request.ik_request
         ik.group_name = "ur_manipulator"
         ik.ik_link_name = "tool0"
         ik.pose_stamped.header.frame_id = "world"
-        # The 2×2 layout is symmetric under a half turn. Select the
-        # equivalent yaw nearest the reference wrist instead of unwinding it.
         ik.pose_stamped.pose = goal_constraints(
-            x, y, z, yaw + math.pi,
+            x, y, z, yaw,
         ).position_constraints[0].constraint_region.primitive_poses[0]
         ik.robot_state.joint_state.name = list(UR_JOINTS)
-        ik.robot_state.joint_state.position = list(FRONT_PICK_SEED)
-        # Preserve attached bodies in the current planning scene.
+        ik.robot_state.joint_state.position = list(seed)
+        # Retain the attached carton in collision checks.
         ik.robot_state.is_diff = True
         ik.avoid_collisions = True
         ik.timeout.nanosec = 250_000_000
+        return request
+
+    def front_pick_goal(self, x, y, z, yaw):
+        # Keep the existing front-pick bend and try the symmetric wrist angle.
+        request = self.pose_ik_request(x, y, z, yaw + math.pi, FRONT_PICK_SEED)
+        ik = request.ik_request
         result = await_result(self.ik.call_async(request), 5.0)
         if result.error_code.val != 1:
             # The cups have 180-degree symmetry. Keep the contact plane
@@ -270,31 +284,80 @@ class VacuumPick(Node):
             if result.error_code.val != 1:
                 return None
         joints = dict(zip(result.solution.joint_state.name, result.solution.joint_state.position))
+        return self.joint_goal(joints)
+
+    @staticmethod
+    def joint_goal(joints):
         return Constraints(joint_constraints=[
             JointConstraint(joint_name=name, position=joints[name],
                             tolerance_above=0.004, tolerance_below=0.004, weight=1.0)
             for name in UR_JOINTS
         ])
 
-    def move(self, stage, x, y, z, yaw, keep_above=False, front_pick=False):
+    def nearby_joint_goals(self, x, y, z, yaw):
+        sample = self.joint_sample
+        if sample is None or monotonic() - sample[0] > 1.5:
+            return []
+        seed = sample[1]
+        candidates = []
+        for angle in (yaw, yaw + math.pi):
+            request = self.pose_ik_request(x, y, z, angle, seed)
+            result = await_result(self.ik.call_async(request), 5.0)
+            if result.error_code.val == 1:
+                state = result.solution.joint_state
+                joints = dict(zip(state.name, state.position))
+                if all(name in joints for name in UR_JOINTS):
+                    # Compare actual controller angles. Wrapping the difference
+                    # would hide a full wrist revolution in a joint goal.
+                    distance = math.dist(seed, tuple(joints[name] for name in UR_JOINTS))
+                    candidates.append((distance, self.joint_goal(joints)))
+        candidates.sort(key=lambda candidate: candidate[0])
+        return [goal for _, goal in candidates]
+
+    def rear_waypoint_yaw(self, side_y, fallback):
+        try:
+            current = self.tf.lookup_transform("world", "tool0", rclpy.time.Time()).transform
+        except TransformException:
+            return fallback
+        # Turn the cup frame by the base-relative sweep to the side waypoint.
+        # This keeps the wrist's heading relative to the shoulder on the detour.
+        q = current.rotation
+        tool_yaw = 2 * math.atan2(q.y, q.x)
+        start_angle = math.atan2(current.translation.y, current.translation.x)
+        return tool_yaw + math.remainder(math.copysign(math.pi / 2, side_y) - start_angle, math.tau)
+
+    def move(self, stage, x, y, z, yaw, keep_above=False, front_pick=False, descent_z=None,
+             prefer_nearby_ik=False):
         self.get_logger().info(stage)
         preferred = self.front_pick_goal(x, y, z, yaw) if front_pick else None
         goals = [preferred] if preferred is not None else [
             goal_constraints(x, y, z, yaw), goal_constraints(x, y, z, yaw + math.pi),
         ]
+        if prefer_nearby_ik:
+            for joint_goal in self.nearby_joint_goals(x, y, z, yaw):
+                try:
+                    self.plan_and_move(stage, [joint_goal], self.arm_speed, keep_above,
+                                       descent_z, single_attempt=True)
+                except MotionPlanningError:
+                    continue
+                except TrajectoryTrackingError:
+                    # The controller stopped. Replan from current feedback.
+                    break
+                self.get_logger().info(f"{stage}: used nearby joint goal")
+                return
         try:
-            self.plan_and_move(stage, goals, self.arm_speed, keep_above)
+            self.plan_and_move(stage, goals, self.arm_speed, keep_above, descent_z)
         except TrajectoryTrackingError:
             # Replan from the measured pose at a lower speed after a controller abort.
             self.get_logger().warning(f"{stage}: replanning at lower speed.")
-            self.plan_and_move(stage, goals, min(0.13, self.arm_speed), keep_above)
+            self.plan_and_move(stage, goals, min(0.13, self.arm_speed), keep_above, descent_z)
 
-    def plan_and_move(self, stage, goals, speed, keep_above):
+    def plan_and_move(self, stage, goals, speed, keep_above, descent_z, single_attempt=False):
         request = GetMotionPlan.Request()
         request.motion_plan_request = MotionPlanRequest(
             group_name="ur_manipulator", allowed_planning_time=5.0, num_planning_attempts=3,
             max_velocity_scaling_factor=speed,
-            max_acceleration_scaling_factor=0.24 if speed >= 0.24 else 0.15,
+            max_acceleration_scaling_factor=0.30 if speed >= 0.24 else 0.15,
             goal_constraints=goals,
         )
         request.motion_plan_request.start_state.is_diff = True
@@ -316,19 +379,46 @@ class VacuumPick(Node):
         # joint paths. Prefer less actual joint travel, including full wrist
         # turns, while keeping the same collision and height constraints.
         candidates = []
-        for _ in range(3):
+        for _ in range(1 if single_attempt else (4 if descent_z is not None else 3)):
             plan = await_result(self.plan.call_async(request), 9.0).motion_plan_response
             if plan.error_code.val == 1 and plan.trajectory.joint_trajectory.points:
+                if descent_z is not None and not self.can_descend(plan.trajectory, descent_z):
+                    self.get_logger().info(f"{stage}: skipping endpoint without a straight descent")
+                    continue
                 candidates.append(plan.trajectory)
                 if len(candidates) == 2:
                     break
         if not candidates:
+            if descent_z is not None:
+                raise MotionPlanningError(f"{stage}: no transfer endpoint supports straight descent.")
             raise MotionPlanningError(f"{stage}: MoveIt planning code {plan.error_code.val}")
         trajectory = min(candidates, key=self.joint_travel)
         if len(candidates) == 2:
             scores = ", ".join(f"{self.joint_travel(item):.2f}" for item in candidates)
             self.get_logger().info(f"{stage}: candidate joint travel [{scores}] rad")
         self.run_trajectory(stage, trajectory)
+
+    def can_descend(self, trajectory, tcp_z):
+        joints = trajectory.joint_trajectory
+        fk = GetPositionFK.Request()
+        fk.header.frame_id = "world"
+        fk.fk_link_names = ["tool0"]
+        # Keep the attached carton from the planning scene while checking
+        # straight descent from the transfer's predicted final joint pose.
+        fk.robot_state.is_diff = True
+        fk.robot_state.joint_state.name = list(joints.joint_names)
+        fk.robot_state.joint_state.position = list(joints.points[-1].positions)
+        result = await_result(self.fk.call_async(fk), 5.0)
+        if result.error_code.val != 1 or not result.pose_stamped:
+            return False
+        waypoint = result.pose_stamped[0].pose
+        q = waypoint.orientation
+        waypoint.position.z = tcp_z - 0.070 * (1 - 2 * (q.x*q.x + q.y*q.y))
+        try:
+            self.cartesian_plan("transfer descent check", waypoint, fk.robot_state)
+        except CartesianPlanningError:
+            return False
+        return True
 
     @staticmethod
     def joint_travel(trajectory):
@@ -360,21 +450,62 @@ class VacuumPick(Node):
             waypoint.position.y = tcp_xy[1] - 0.070 * axis[1]
         self.run_trajectory(stage, self.cartesian_plan(stage, waypoint))
 
-    def cartesian_plan(self, stage, waypoint):
+    def straight_transfer(self, stage, x, y, z, yaw, allow_half_turn=True):
+        # Keep the clearance height and evaluate both equivalent cup
+        # directions by joint travel, even if one turns the tool farther.
+        try:
+            current = self.tf.lookup_transform("world", "tool0", rclpy.time.Time()).transform
+        except TransformException:
+            return False
+        if current.translation.z < z + 0.070 - 0.005:
+            return False
+        paths = []
+        for direction in ((yaw, yaw + math.pi) if allow_half_turn else (yaw,)):
+            goal = goal_constraints(x, y, z, direction)
+            waypoint = goal.position_constraints[0].constraint_region.primitive_poses[0]
+            try:
+                paths.append(self.cartesian_plan(stage, waypoint))
+            except CartesianPlanningError as error:
+                self.get_logger().info(str(error))
+        if not paths:
+            return False
+        trajectory = min(paths, key=self.wrist_travel)
+        self.get_logger().info(f"{stage}: executing straight path at clearance height")
+        try:
+            self.run_trajectory(stage, trajectory)
+        except TrajectoryTrackingError as error:
+            # Replan from the measured pose if the controller aborted the
+            # straight move while the carton is still attached.
+            self.get_logger().warning(f"{error} Using the joint-space transfer.")
+            return False
+        return True
+
+    def cartesian_plan(self, stage, waypoint, start_state=None):
         request = GetCartesianPath.Request(
             group_name="ur_manipulator", link_name="tool0", waypoints=[waypoint],
             max_step=0.006, avoid_collisions=True, revolute_jump_threshold=0.30,
-            max_velocity_scaling_factor=0.30,
-            max_acceleration_scaling_factor=0.25,
+            max_velocity_scaling_factor=min(0.35, self.arm_speed),
+            max_acceleration_scaling_factor=0.30,
         )
         request.header.frame_id = "world"
+        if start_state is not None:
+            request.start_state = start_state
         request.start_state.is_diff = True
         plan = await_result(self.cartesian.call_async(request), 9.0)
         if plan.error_code.val != 1 or plan.fraction < 0.999:
             raise CartesianPlanningError(f"{stage}: Cartesian path fraction {plan.fraction:.2f}, code {plan.error_code.val}.")
         return plan.solution
 
+    @staticmethod
+    def wrist_travel(trajectory):
+        joints = trajectory.joint_trajectory
+        wrist = joints.joint_names.index("wrist_3_joint")
+        return sum(abs(a.positions[wrist] - b.positions[wrist])
+                   for a, b in zip(joints.points, joints.points[1:]))
+
     def run_trajectory(self, stage, trajectory, samples=None):
+        if "transfer" in stage:
+            self.get_logger().info(f"{stage}: planned wrist_3 travel {self.wrist_travel(trajectory):.2f} rad")
         goal = await_result(self.execute.send_goal_async(
             ExecuteTrajectory.Goal(trajectory=trajectory),
         ), 5.0)
@@ -672,16 +803,35 @@ class VacuumPick(Node):
                 # Splitting the sweep lets each plan choose a valid wrist
                 # configuration without dropping below the transfer height.
                 side_y = math.copysign(0.58, PALLETS[color][1])
-                self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
-                          place_yaw, keep_above=True)
+                side_yaw = self.rear_waypoint_yaw(side_y, place_yaw)
+                # The green-side diagonal keeps the same clearance and
+                # avoids sampling a large joint sweep merely to reach the side.
+                if color != "green" or not self.straight_transfer(
+                    "green side transfer", 0.0, side_y, transfer_z, side_yaw,
+                    allow_half_turn=False,
+                ):
+                    try:
+                        self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
+                                  side_yaw, keep_above=True, prefer_nearby_ik=True)
+                    except MotionPlanningError:
+                        self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
+                                  place_yaw, keep_above=True)
             try:
-                self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True)
+                if color != "yellow" or not self.straight_transfer(
+                    "yellow transfer", px, py, transfer_z, place_yaw,
+                ):
+                    # Red's first upper carton uses the same rear route.
+                    # Filter only its endpoint so the following descent stays vertical.
+                    check_descent = color == "green" or slot == "red_5"
+                    self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True,
+                              descent_z=pallet_approach_z if check_descent else None,
+                              prefer_nearby_ik=True)
             except MotionPlanningError as error:
                 # Use a lower waypoint above the extended deck when the
                 # fixed-height corridor cannot reach its far slot. All carton
                 # and pallet collisions still apply to the full new trajectory.
                 self.get_logger().warning(f"{error} Replanning to the extended deck.")
-                self.move("transfer to extended deck", px, py, 0.82, place_yaw)
+                self.move("transfer to extended deck", px, py, 0.82, place_yaw, prefer_nearby_ik=True)
             try:
                 self.vertical("lower above pallet", pallet_approach_z)
             except CartesianPlanningError as error:
@@ -690,7 +840,8 @@ class VacuumPick(Node):
                 # Plan to a new pose above the deck with the carton attached
                 # and the collision scene still active.
                 self.get_logger().warning(f"{error} Replanning above the {color} pallet.")
-                self.move("realign above pallet", px, py, pallet_approach_z, place_yaw)
+                self.move("realign above pallet", px, py, pallet_approach_z, place_yaw,
+                          prefer_nearby_ik=True)
             self.feedback(goal, "PLACE")
             self.vertical("place", place_z)
             self.feedback(goal, "OPEN")
