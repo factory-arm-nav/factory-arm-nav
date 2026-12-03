@@ -1,0 +1,8 @@
+# 프로젝트 가상환경(.venv)에 pip로 설치하는 패키지
+# ROS 2(rclpy·cv_bridge 등)는 시스템 것을 쓰므로 가상환경은 --system-site-packages로 만든다 (README 8절)
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy<2                 # ROS Jazzy cv_bridge가 numpy 1.x 기준으로 빌드됨
+torch                   # CPU 전용판 (GPU 없음)
+torchvision
+ultralytics             # YOLO 검출·자세추정
+PySide6-Essentials      # 관제 GUI·업무 화면

@@ -1,0 +1,41 @@
+# Gazebo ↔ ROS 토픽 연결 (TurtleBot3 브리지와 같은 이름 + 지게차 카메라·포크)
+# /clock과 모델 생성 서비스(/world/factory/create)는 world 공용이라 factory_gazebo/launch/world.launch.py가 연결
+- ros_topic_name: "joint_states"
+  gz_topic_name: "joint_states"
+  ros_type_name: "sensor_msgs/msg/JointState"
+  gz_type_name: "gz.msgs.Model"
+  direction: GZ_TO_ROS
+- ros_topic_name: "odom"
+  gz_topic_name: "odom"
+  ros_type_name: "nav_msgs/msg/Odometry"
+  gz_type_name: "gz.msgs.Odometry"
+  direction: GZ_TO_ROS
+- ros_topic_name: "tf"
+  gz_topic_name: "tf"
+  ros_type_name: "tf2_msgs/msg/TFMessage"
+  gz_type_name: "gz.msgs.Pose_V"
+  direction: GZ_TO_ROS
+- ros_topic_name: "cmd_vel"
+  gz_topic_name: "cmd_vel"
+  ros_type_name: "geometry_msgs/msg/Twist"
+  gz_type_name: "gz.msgs.Twist"
+  direction: ROS_TO_GZ
+- ros_topic_name: "scan"
+  gz_topic_name: "scan"
+  ros_type_name: "sensor_msgs/msg/LaserScan"
+  gz_type_name: "gz.msgs.LaserScan"
+  direction: GZ_TO_ROS
+# 전방 카메라 (2주차 자세추정용)
+- ros_topic_name: "forklift/camera/image_raw"
+  gz_topic_name: "forklift/camera/image_raw"
+  ros_type_name: "sensor_msgs/msg/Image"
+  gz_type_name: "gz.msgs.Image"
+  direction: GZ_TO_ROS
+# 포크 높이 명령 [m] (0 ~ 0.15)
+- ros_topic_name: "forklift/lift_cmd"
+  gz_topic_name: "forklift/lift_cmd"
+  ros_type_name: "std_msgs/msg/Float64"
+  gz_type_name: "gz.msgs.Double"
+  direction: ROS_TO_GZ
+# 팔레트 붙이기·떼기 토픽(/forklift/pallet/<이름>/attach·detach·state)은
+# sim_nav.launch.py가 URDF의 DetachableJoint 플러그인에서 자동으로 추가한다

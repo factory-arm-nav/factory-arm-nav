@@ -1,0 +1,7 @@
+# StartSorting: 업무 화면 → 분류 관리자
+# 원본: docs/INTERFACES.md (바꿀 때 둘 다 고칠 것)
+
+uint32 target_count             # 지정 수량 N
+---
+bool accepted
+string message

@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>factory_bringup</name>
+  <version>0.1.0</version>
+  <description>전체 실행 (공동): world + 분류 셀 + 지게차 + GUI, 부분 실행(sorting_only / forklift_only)</description>
+  <maintainer email="factory-arm-nav@users.noreply.github.com">factory-arm-nav</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>factory_gazebo</exec_depend>
+  <exec_depend>forklift_navigation</exec_depend>
+  <exec_depend>control_gui</exec_depend>
+  <!-- 분류 쪽 패키지(sorting_arm·sorting_vision·sort_manager·worker_ui)는 설치돼 있으면 자동으로 포함 → 의존성에 넣지 않음 -->
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

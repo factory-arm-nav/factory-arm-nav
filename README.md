@@ -137,13 +137,13 @@ UR10e 선정과 작업 셀 규격의 근거는 [DECISION.md](DECISION.md)의 D-1
 
 | 항목 | 내용 |
 |---|---|
-| 차체 | 자체 제작 단순 차동구동 모델 + 포크(**실제로 50 mm 올라가는 직선 관절**). 1주차는 TurtleBot3 Waffle로 Nav2 파이프라인부터 확인 |
-| 센서 | 2D 라이다(전방 270°), 전방 RGB 카메라 |
+| 차체 | 자체 제작 차동구동 모델 (`forklift_description`). 외형은 레이맨 라이노세로스 RBOT30F 참고, 크기는 쿼터 팔레트용으로 축소 (D-115). 포크는 실제로 올라가는 직선 관절(0 ~ 150 mm) |
+| 센서 | 2D 라이다(차체 앞 아래 0.15 m, 전방 270°), 전방 RGB 카메라(마스트 위, 자세추정용) |
 | 지도 | `slam_toolbox`로 창고 구역을 한 번 매핑해 `maps/warehouse.yaml` 저장 → 이후 AMCL로 위치 추정 |
 | 경로 계획 / 추종 | Nav2 기본 플러그인: 전역 NavFn, 지역 Regulated Pure Pursuit (CPU 부담이 적음, D-107) |
-| 차체 규격 | 쿼터 팔레트(600×400)용 소형 AMR 지게차급: 차체 약 1.0 × 0.6 m, 포크 길이 600 mm(팔레트 400 면으로 진입), 포크 간격 250 mm, 최대속도 1.0 m/s(적재 시 0.5 m/s) |
+| 차체 규격 | 쿼터 팔레트(600×400)용 소형 AMR 지게차급: 차체 약 1.0 × 0.6 m, 포크 길이 600 mm(팔레트 400 면으로 진입), 포크 간격 210 mm(포켓 가운데), 최대속도 1.0 m/s(모델 한계), Nav2 주행 1.0 m/s(적재 포함, D-117) |
 | 진입 경로 | 좌 P1은 왼쪽 통로에서, 우 P4는 오른쪽 통로에서 y 방향으로 직진 / 뒤 P2·P3는 뒤쪽 통로에서 x 방향으로 직진 |
-| 팔레트 들기 | 구역 앞 대기점까지 Nav2 → 저속 직진 접근 → `DetachableJoint`로 포크에 부착 → **포크를 50 mm 올려 팔레트를 바닥에서 띄움** → 이동. 내릴 때는 포크 내림 → 해제 → 후진 |
+| 반출 미션 | `/forklift/fetch_zone` (`forklift_mission/fetch_zone_server`): 진입 직전까지 Nav2 → 옆 어긋남 보정(비스듬히 후진) → 직진해 포크를 포켓에 넣음 → 붙이기 + 포크 60 mm(팔레트도 6 cm 뜸) → 후진해 구역 벗어남 → 빈 팔레트 스폰 → 출고장 빈 칸 → 내려놓기 → 대기점. 4색 모두 성공 (120 ~ 163초, D-116) |
 | 반출 미션 | `FetchZone(color)` 액션: 구역 이동 → 들기 → 출고장 이동 → 내리기 → 대기점 복귀 |
 | 빈 팔레트 | 작업자가 채워 넣는 것으로 가정. 시뮬레이션에서는 지게차가 팔레트를 들고 구역을 벗어나면 스포너가 같은 자리에 빈 팔레트를 새로 생성 |
 | 출고장 | 4칸. 내려놓은 팔레트는 데모 동안 그대로 둠 (칸이 다 차면 에이전트가 반출 전에 알림) |
@@ -180,7 +180,7 @@ UR10e 선정과 작업 셀 규격의 근거는 [DECISION.md](DECISION.md)의 D-1
 ## 6. 폴더 구조 (colcon 워크스페이스)
 
 ```
-factory_amr_nav/                 ← 이 폴더가 colcon 워크스페이스 루트
+factory-arm-nav/                 ← 이 폴더가 colcon 워크스페이스 루트
 ├── README.md / DECISION.md / ROLES.md
 ├── docs/
 │   ├── INTERFACES.md            # 토픽·서비스·액션 정의 (공동 소유, 변경 시 합의)
@@ -189,13 +189,14 @@ factory_amr_nav/                 ← 이 폴더가 colcon 워크스페이스 루
 ├── src/
 │   ├── factory_interfaces/      # 공동  msg / srv / action (ament_cmake)
 │   ├── factory_gazebo/          # 공동  world, 모델(컨베이어·상자·팔레트·사람), 스포너
-│   ├── factory_bringup/         # 공동  전체 실행 launch, 성능 프로파일
+│   ├── factory_bringup/         # 공동  전체·부분 실행 launch (분류 쪽 패키지 자동 포함)
 │   ├── sorting_vision/          # 성민 비전 노드, 좌표 변환
 │   ├── sort_manager/            # 성민 지정 수량 시퀀스, 재고
 │   ├── worker_ui/               # 성민 업무 화면(PySide6) + 에이전트
 │   ├── sorting_arm/             # 성민 UR10e + 4컵 진공 그리퍼 + MoveIt2 픽앤플레이스 (패키지 분리 계획)
 │   ├── forklift_description/    # 지게차 지게차 URDF/xacro
-│   ├── forklift_navigation/     # 지게차 Nav2 설정, 지도, FetchZone 액션 서버
+│   ├── forklift_navigation/     # 지게차 Nav2 설정, 지도, 시뮬레이션 실행 파일
+│   ├── forklift_mission/        # 지게차 빈 팔레트 스포너, (2주차) FetchZone 액션 서버
 │   ├── safety_monitor/          # 지게차 자세추정 위험 감지, collision_monitor·twist_mux 설정
 │   └── control_gui/             # 지게차 관제 GUI(PySide6)
 ├── tools/model_comparison/      # 성민 데이터 수집·라벨링·학습·평가 스크립트 (colcon 빌드 대상 아님)
@@ -235,28 +236,55 @@ factory_amr_nav/                 ← 이 폴더가 colcon 워크스페이스 루
 
 CPU 렌더링이라 Gazebo 창·카메라·라이다를 다 켜면 느립니다. 성능 규칙은 [DECISION.md](DECISION.md) D-111.
 
+GUI는 PySide6가 가상환경에만 있어서 `ros2 run --prefix python3 ...`로 실행합니다
+(colcon이 시스템 Python으로 실행 파일을 만들기 때문에 `--prefix` 없이 실행하면 PySide6를 못 찾음).
+
 ```bash
 # 1) 추가 패키지 (1일차에 한 번)
-sudo apt install ros-jazzy-nav2-bringup ros-jazzy-slam-toolbox ros-jazzy-nav2-collision-monitor \
+sudo apt install ros-jazzy-navigation2 ros-jazzy-nav2-bringup ros-jazzy-nav2-minimal-tb3-sim ros-jazzy-turtlebot3-teleop \
+  ros-jazzy-slam-toolbox ros-jazzy-nav2-collision-monitor \
   ros-jazzy-twist-mux ros-jazzy-turtlebot3-gazebo ros-jazzy-ur-simulation-gz ros-jazzy-ur-moveit-config \
   ros-jazzy-ros2-controllers
 
-# 2) 빌드
+# 2) Python 가상환경 (처음 한 번): 시스템 ROS 패키지를 보면서 YOLO·PySide6만 추가
+cd ~/study/factory-arm-nav        # git clone https://github.com/factory-arm-nav/factory-arm-nav.git 한 폴더
+python3 -m venv --system-site-packages .venv
+touch .venv/COLCON_IGNORE          # colcon이 .venv 안을 패키지로 착각하지 않게
+source .venv/bin/activate && pip install -r requirements.txt
+
+# 2-1) WSL에서 GUI 한글이 네모(□)로 나오면: Ubuntu에 한글 폰트가 없는 것 → Windows 폰트를 내 계정에 연결 (sudo 불필요)
+mkdir -p ~/.local/share/fonts/windows
+for f in malgun.ttf malgunbd.ttf NanumSquareR.ttf gulim.ttc; do ln -sf /mnt/c/Windows/Fonts/$f ~/.local/share/fonts/windows/; done
+fc-cache -f ~/.local/share/fonts      # 확인: fc-list :lang=ko
+
+# 3) 빌드
 source /opt/ros/jazzy/setup.bash
-cd ~/study/factory_amr_nav
 rosdep install --from-paths src --ignore-src -y
 colcon build --symlink-install && source install/setup.bash
 
-# 3) 실행 (패키지가 생기면 갱신)
-ros2 launch factory_bringup sim.launch.py gui:=false     # 전체
-ros2 launch factory_bringup sorting_only.launch.py       # 성민 개발용: 분류 셀만
-ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개발용: 창고 + 지게차만
+# 4) 지게차 쪽 실행 (지금 동작하는 것)
+ros2 launch forklift_navigation sim_nav.launch.py                 # 공장 world + 지게차(TurtleBot3 대역) + Nav2
+ros2 launch forklift_navigation sim_nav.launch.py with_person:=true   # 사람 3명 포함
+source .venv/bin/activate
+ros2 run --prefix python3 control_gui control_gui                  # 전체 관제 GUI: 시뮬레이션 켜기·끄기, 목적지 보내기까지 이 창에서
+python3 src/forklift_navigation/scripts/drive_check.py             # 7개 지점 주행 확인
+ros2 service call /forklift/spawn_pallet factory_interfaces/srv/SpawnPallet "{color: RED}"   # 빈 팔레트 스폰 (sim_nav가 스포너도 띄움)
+
+# 5) 전체 실행 (factory_bringup). GUI를 띄우려면 가상환경을 켠 셸에서
+source .venv/bin/activate
+ros2 launch factory_bringup sim.launch.py                # 전체: world + 분류 셀 + 지게차 + 관제 GUI·업무 화면
+ros2 launch factory_bringup sim.launch.py gui:=false with_person:=true   # GUI 없이, 사람 3명 포함
+ros2 launch factory_bringup sorting_only.launch.py       # 성민 개발용: world + 분류 셀 노드만
+ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개발용: world + 지게차 + Nav2만
+# 분류 쪽 패키지는 launch/<패키지 이름>.launch.py가 있으면 자동 포함 (없으면 "건너뜀" 표시)
+# 규칙: src/factory_bringup/launch/parts.py 맨 위. world·/clock·/world/factory/create 브리지는 factory_gazebo/world.launch.py가 띄움
 ```
 
 ## 9. 협업 규칙
 
-- 브랜치: `main`(항상 실행 가능) ← `feat/<패키지>-<내용>` (예: `feat/sorting_vision-hsv`)
-- PR은 **상대방이 리뷰** 후 머지. 셀프 머지 금지.
+- 각자 `main`에 바로 커밋·푸시 (PR 없음, 2026-12-02 합의). `main`은 항상 빌드·실행되는 상태로 유지
+- 푸시 전에 `git pull --rebase`로 상대 커밋을 먼저 받고, 빌드가 되는지 확인
+- 공동 파일(`factory_interfaces`, `zone_poses.yaml`, `factory_gazebo`, `factory_bringup`)을 바꿨으면 커밋 메시지에 적고 상대에게 알림
 - `factory_interfaces`와 `docs/INTERFACES.md` 변경은 둘이 합의하고 DECISION.md에 기록.
 - 매주 금요일 오후: 통합 데모 + `docs/weekly/weekN.md` 회고.
 - 3주차 수요일 = **기능 동결**. 이후로는 버그 수정·측정·발표 준비만.

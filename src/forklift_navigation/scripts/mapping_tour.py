@@ -2,7 +2,7 @@
 
 사용
   # 터미널 1
-  ros2 launch forklift_navigation sim_nav.launch.py slam:=True robot_size:=turtlebot
+  ros2 launch forklift_navigation sim_nav.launch.py slam:=True robot:=turtlebot robot_size:=turtlebot
   # 터미널 2 (Nav2가 활성화된 뒤)
   python3 src/forklift_navigation/scripts/mapping_tour.py
   # 끝나면 지도 저장
@@ -27,13 +27,15 @@ with open(_zone) as _f:
     _standby = yaml.safe_load(_f)['standby']
 START_X, START_Y = _standby['x'], _standby['y']
 
-# 순회 지점 (world 좌표, x, y). 방 16 × 14 m, 라이다 사거리 3.5 m → 방 전체가 보이도록,
+# 순회 지점 (world 좌표, x, y). 방 16 × 16 m, 라이다 사거리 3.5 m → 방 전체가 보이도록,
 # 장애물에서 1 m 이상 떨어진 곳으로 고름
 WAYPOINTS = [
     (-8.5, -2.0),   # 출고장 아래쪽
     (-8.5, 2.5),    # 출고장 위쪽
+    (-7.5, 5.2),    # 북서쪽 기둥 옆 (방 넓힌 뒤 추가)
     (-6.0, 4.0),    # 북서쪽 랙 앞
     (-2.0, 4.0),    # 북쪽 통로 가운데
+    (-2.0, 6.2),    # 북쪽 보행자 통로 (랙 앞)
     (0.0, 3.2),     # 왼쪽 통로 (P1 파랑 진입점 위)
     (2.2, 4.0),     # 컨베이어 투입부 뒤
     (5.0, 4.0),     # 북동쪽 끝
@@ -42,7 +44,9 @@ WAYPOINTS = [
     (2.0, -4.0),    # 불량함 아래
     (0.0, -3.2),    # 오른쪽 통로 (P4 노랑 진입점 아래)
     (-2.0, -4.0),   # 남쪽 통로 가운데
+    (-2.0, -6.2),   # 남쪽 보행자 통로 (랙 앞)
     (-6.0, -4.0),   # 남서쪽 랙 앞
+    (-7.5, -5.2),   # 남서쪽 기둥 옆
     (-2.6, 0.0),    # 뒤쪽 통로 (P2·P3 진입점)
     (START_X, START_Y),  # 대기점으로 복귀
 ]

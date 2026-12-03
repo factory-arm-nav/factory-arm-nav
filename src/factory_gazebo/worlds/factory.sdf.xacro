@@ -3,7 +3,7 @@
   공장 world: 분류 셀(로봇팔·컨베이어·팔레트 4장) + 창고(통로·출고장·대기점)
 
   좌표계: world = map, 원점 = UR10e 베이스 (DECISION D-112, D-114)
-  방 크기: x −10 ~ +6 m, y −7 ~ +7 m (16 × 14 m), 벽 높이 2 m
+  방 크기: x −10 ~ +6 m, y −8 ~ +8 m (16 × 16 m), 벽 높이 2 m (2026-12-02 y ±7 → ±8, D-118)
   보행자 통로(노란색, 폭 1.2 m): 북쪽·남쪽 벽을 따라 1개씩 + 지게차 경로를 가로지르는 횡단보도(x = −4.5)
   구역 좌표의 기준은 config/zone_poses.yaml. 여기 값을 바꾸면 그 파일도 같이 바꿀 것.
 
@@ -113,21 +113,22 @@
          창고 (지게차 담당)
          =================================================================== -->
 
-    <!-- 벽: 안쪽 경계 x −10 ~ +6, y −7 ~ +7 -->
-    <xacro:static_box name="wall_north" x="-2.0" y="7.1"  z="1.0" sx="16.4" sy="0.2"  sz="2.0" r="0.85" g="0.85" b="0.8"/>
-    <xacro:static_box name="wall_south" x="-2.0" y="-7.1" z="1.0" sx="16.4" sy="0.2"  sz="2.0" r="0.85" g="0.85" b="0.8"/>
-    <xacro:static_box name="wall_west"  x="-10.1" y="0.0" z="1.0" sx="0.2"  sy="14.4" sz="2.0" r="0.85" g="0.85" b="0.8"/>
-    <xacro:static_box name="wall_east"  x="6.1"  y="0.0"  z="1.0" sx="0.2"  sy="14.4" sz="2.0" r="0.85" g="0.85" b="0.8"/>
+    <!-- 벽: 안쪽 경계 x −10 ~ +6, y −8 ~ +8 -->
+    <xacro:static_box name="wall_north" x="-2.0" y="8.1"  z="1.0" sx="16.4" sy="0.2"  sz="2.0" r="0.85" g="0.85" b="0.8"/>
+    <xacro:static_box name="wall_south" x="-2.0" y="-8.1" z="1.0" sx="16.4" sy="0.2"  sz="2.0" r="0.85" g="0.85" b="0.8"/>
+    <xacro:static_box name="wall_west"  x="-10.1" y="0.0" z="1.0" sx="0.2"  sy="16.4" sz="2.0" r="0.85" g="0.85" b="0.8"/>
+    <xacro:static_box name="wall_east"  x="6.1"  y="0.0"  z="1.0" sx="0.2"  sy="16.4" sz="2.0" r="0.85" g="0.85" b="0.8"/>
 
-    <!-- 랙(선반): 북·남 벽에 붙여 2개씩 (y ±6.0 ~ ±6.8). 위치 추정(AMCL) 특징물 역할도 함 -->
-    <xacro:static_box name="rack_nw" x="-6.5" y="6.4"  z="1.0" sx="6.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
-    <xacro:static_box name="rack_ne" x="3.5"  y="6.4"  z="1.0" sx="4.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
-    <xacro:static_box name="rack_sw" x="-6.5" y="-6.4" z="1.0" sx="6.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
-    <xacro:static_box name="rack_se" x="3.5"  y="-6.4" z="1.0" sx="4.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
+    <!-- 랙(선반): 북·남 벽에 붙여 2개씩 (y ±7.0 ~ ±7.8). 위치 추정(AMCL) 특징물 역할도 함 -->
+    <xacro:static_box name="rack_nw" x="-6.5" y="7.4"  z="1.0" sx="6.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
+    <xacro:static_box name="rack_ne" x="3.5"  y="7.4"  z="1.0" sx="4.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
+    <xacro:static_box name="rack_sw" x="-6.5" y="-7.4" z="1.0" sx="6.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
+    <xacro:static_box name="rack_se" x="3.5"  y="-7.4" z="1.0" sx="4.0" sy="0.8" sz="2.0" r="0.2" g="0.35" b="0.6"/>
 
-    <!-- 기둥 4개 (0.4 × 0.4 m) -->
-    <xacro:static_box name="pillar_nw" x="-7.0" y="3.0"  z="1.0" sx="0.4" sy="0.4" sz="2.0" r="0.5" g="0.5" b="0.5"/>
-    <xacro:static_box name="pillar_sw" x="-7.0" y="-3.0" z="1.0" sx="0.4" sy="0.4" sz="2.0" r="0.5" g="0.5" b="0.5"/>
+    <!-- 기둥 4개 (0.4 × 0.4 m)
+         서쪽 2개는 (−7.0, ±3.0)에서 옮김: 대기점 회전 여유 2 cm, 출고장 O1·O4 앞 16 ~ 18 cm뿐이었음 (D-118) -->
+    <xacro:static_box name="pillar_nw" x="-6.0" y="5.0"  z="1.0" sx="0.4" sy="0.4" sz="2.0" r="0.5" g="0.5" b="0.5"/>
+    <xacro:static_box name="pillar_sw" x="-6.0" y="-5.0" z="1.0" sx="0.4" sy="0.4" sz="2.0" r="0.5" g="0.5" b="0.5"/>
     <xacro:static_box name="pillar_ne" x="3.5"  y="3.0"  z="1.0" sx="0.4" sy="0.4" sz="2.0" r="0.5" g="0.5" b="0.5"/>
     <xacro:static_box name="pillar_se" x="3.5"  y="-3.0" z="1.0" sx="0.4" sy="0.4" sz="2.0" r="0.5" g="0.5" b="0.5"/>
 
@@ -148,9 +149,9 @@
     <xacro:floor_mark name="standby_mark" x="-8.0" y="-4.0" yaw="0" sx="1.2" sy="0.8" r="0.3" g="0.75" b="0.3"/>
 
     <!-- 보행자 통로 표시 (폭 1.2 m, zone_poses.yaml walkways) -->
-    <xacro:floor_mark name="walkway_north" x="-2.0" y="5.2"  yaw="0" sx="15.0" sy="1.2" r="0.95" g="0.85" b="0.2"/>
-    <xacro:floor_mark name="walkway_south" x="-2.0" y="-5.2" yaw="0" sx="15.0" sy="1.2" r="0.95" g="0.85" b="0.2"/>
-    <xacro:floor_mark name="crosswalk"     x="-4.5" y="0.0"  yaw="0" sx="1.2"  sy="9.2" r="0.95" g="0.85" b="0.2"/>
+    <xacro:floor_mark name="walkway_north" x="-2.0" y="6.2"  yaw="0" sx="15.0" sy="1.2" r="0.95" g="0.85" b="0.2"/>
+    <xacro:floor_mark name="walkway_south" x="-2.0" y="-6.2" yaw="0" sx="15.0" sy="1.2" r="0.95" g="0.85" b="0.2"/>
+    <xacro:floor_mark name="crosswalk"     x="-4.5" y="0.0"  yaw="0" sx="1.2"  sy="11.2" r="0.95" g="0.85" b="0.2"/>
 
     <!-- ===================================================================
          분류 셀 (성민 담당) — 지금은 자리만 잡은 임시 모형
@@ -214,11 +215,11 @@
          =================================================================== -->
     <xacro:if value="$(arg with_person)">
       <!-- 횡단보도: 대기점·출고장 ↔ 분류 셀 사이 지게차 경로를 가로지름 (안전 시험의 주 대상) -->
-      <xacro:walker name="worker_crosswalk" x1="-4.5" y1="-4.4" x2="-4.5" y2="4.4" speed="1.0"/>
+      <xacro:walker name="worker_crosswalk" x1="-4.5" y1="-5.4" x2="-4.5" y2="5.4" speed="1.0"/>
       <!-- 북쪽 통로: 랙 앞을 따라 걸음 -->
-      <xacro:walker name="worker_north" x1="-9.0" y1="5.2" x2="4.5" y2="5.2" speed="1.1"/>
+      <xacro:walker name="worker_north" x1="-9.0" y1="6.2" x2="4.5" y2="6.2" speed="1.1"/>
       <!-- 남쪽 통로: 반대 방향에서 출발 -->
-      <xacro:walker name="worker_south" x1="4.5" y1="-5.2" x2="-9.0" y2="-5.2" speed="0.9"/>
+      <xacro:walker name="worker_south" x1="4.5" y1="-6.2" x2="-9.0" y2="-6.2" speed="0.9"/>
     </xacro:if>
   </world>
 </sdf>

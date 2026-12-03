@@ -1,0 +1,11 @@
+# FetchZone: 에이전트(업무 화면) → 지게차
+# 원본: docs/INTERFACES.md (바꿀 때 둘 다 고칠 것)
+
+string color
+---
+bool success
+uint32 delivered_count
+string error
+---
+string stage                    # TO_ZONE | ALIGN | LIFT | LEAVE_ZONE | TO_OUTBOUND | DROP | RETURN | PAUSED_SAFETY
+float32 progress                # 0~1

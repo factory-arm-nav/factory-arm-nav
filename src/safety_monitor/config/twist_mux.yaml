@@ -1,0 +1,23 @@
+# 지게차 속도 명령 우선순위 (DECISION D-108, D-119)
+#   들어오는 것: Nav2(collision_monitor 뒤) / 반출 미션 직진 동작
+#   /e_stop(std_msgs/Bool) true면 모든 입력을 막음 (잠금)
+#   나가는 것: cmd_vel_mux → cmd_vel_gate(마지막 관문) → cmd_vel → Gazebo
+# 주의: twist_mux는 잠금·시간 초과 때 0을 보내지 않고 그냥 조용해진다. Gazebo DiffDrive는 마지막 명령을
+#       계속 유지하므로(0.3 m/s로 4초에 1.15 m 더 감, 2026-12-02 측정) 정지는 cmd_vel_gate가 책임진다.
+twist_mux:
+  ros__parameters:
+    use_stamped: false
+    topics:
+      navigation:
+        topic: cmd_vel_drive        # Nav2 controller → velocity_smoother → collision_monitor 출력
+        timeout: 0.5
+        priority: 10
+      mission:
+        topic: cmd_vel_mission      # 반출 미션 직진 동작 (정렬·포크 넣기·후진)
+        timeout: 0.5
+        priority: 20
+    locks:
+      e_stop:
+        topic: e_stop               # 관제 GUI [비상정지]
+        timeout: 0.0                # 시간 초과 없음: 해제를 보낼 때까지 잠김
+        priority: 255

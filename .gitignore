@@ -37,3 +37,8 @@ rosbag*/
 # 지도 이미지는 예외: Nav2 실행에 꼭 필요한 파일
 *.pgm
 !src/forklift_navigation/maps/*.pgm
+
+# Claude Code 로컬 작업 규칙 (개인 설정, 저장소에 올리지 않음)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
