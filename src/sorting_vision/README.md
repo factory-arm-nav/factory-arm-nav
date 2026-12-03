@@ -165,3 +165,62 @@ HSV·YOLO-OBB·YOLO+HSV 동일 데이터 비교는 별도 검증이 필요하다
 `sorting_arm_bench.launch.py`의 기본값은 `belt_speed:=0.22` m/s와 `arm_speed:=0.42`이다. Gazebo의 실시간 배율 목표는 2.0이며, 실제 배율은 컴퓨터와 렌더링 부하에 따라 달라진다.
 `arm_speed`는 접근·운반에서 MoveIt 관절 속도 한계에 곱하는 비율이며, 흡착 직전 수직 접근의 설정은 그대로 사용한다.
 속도를 낮춰 비교하려면 실행 인자로 `belt_speed:=0.15 arm_speed:=0.24`를 지정한다. 운반 TCP 높이는 0.90–0.96 m로 설정하며, 멀리 떨어진 뒤쪽 끝 칸은 팔의 도달 범위를 확보하기 위해 0.90 m를 사용한다. 픽 노드 로그의 `arm cycle`은 접근 계획부터 후퇴 완료까지 벽시계 시간이다.
+
+## 공용 월드에서 지게차와 연동
+
+현재 통합 런치는 시험용입니다. 독립 벤치의 32개 적재 검증과 별도로,
+공용 월드에서 적재·반출·재적재까지 이어지는 물리 시험을 통과해야 합니다.
+
+통합 브랜치에서 공용 패키지, 분류 셀 및 지게차를 함께 빌드합니다.
+WSL의 Nav2 및 twist_mux 설치는 저장소 루트의 환경 설정을 따릅니다.
+
+```bash
+cd ~/factory_amr_nav
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-up-to factory_bringup sorting_vision safety_monitor --symlink-install
+source install/setup.bash
+export ROS_DOMAIN_ID=81 GZ_PARTITION=factory_integration
+ros2 launch sorting_vision integrated_factory.launch.py headless:=false with_person:=false
+```
+
+통합 런치는 팀의 월드 파일과 지게차 런치를 재사용하고 분류용 런치를 포함합니다.
+시뮬레이션 실행에만 적용되는 충돌 엔진 설정은 임시 월드에 기록합니다.
+분류 런치는 기존 `factory` 월드에 구동 벨트와 카메라·UR10e를 추가합니다.
+팔레트 좌표는 공용 `zone_poses.yaml`을 읽습니다. 공용 600 mm 팔레트에는
+140 mm 간격으로 상자를 놓습니다. 분류 관리자는 상자를 한 개씩 공급하고,
+정지 픽과 실제 적재 위치를 확인한 뒤 재고에 반영합니다.
+
+다른 터미널에서도 같은 ROS 도메인과 Gazebo 파티션을 사용합니다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/factory_amr_nav/install/setup.bash
+export ROS_DOMAIN_ID=81 GZ_PARTITION=factory_integration
+ros2 topic echo /inventory
+```
+
+파랑 한 개를 적재한 뒤 반출하고, 새 팔레트에 다시 한 개를 쌓는 확인 절차입니다.
+
+```bash
+ros2 service call /sort_manager/start factory_interfaces/srv/StartSorting "{target_count: 1}"
+# counts 첫 항목이 1이 된 뒤
+ros2 service call /sort_manager/fetch_blue std_srvs/srv/Trigger "{}"
+# counts 첫 항목이 0, reserved가 false, outbound_free가 3이 된 뒤
+ros2 service call /sort_manager/start factory_interfaces/srv/StartSorting "{target_count: 1}"
+```
+
+반출 요청은 `/sort_manager/fetch_blue`, `fetch_red`, `fetch_green`, `fetch_yellow`로
+보냅니다. 분류 관리자가 벨트를 막고 팔을 대피시킨 다음 팀원의
+`/forklift/fetch_zone` 액션을 호출합니다. 지게차가 결과 수량을 읽을 때까지
+기존 적재 수량을 유지합니다. 미션 성공과 빈 팔레트의 새 세대를 실제로 확인하면
+해당 재고를 0으로 바꾸고 예약을 풉니다. 이동 중 실패하면 예약을 유지하고
+정지 상태에서 Gazebo의 팔레트 위치를 확인할 수 있게 오류를 기록합니다.
+
+`/sort_manager/pause` 또는 `/sort_manager/stop`으로 새 상자 투입을 멈출 수
+있습니다. 진행 중인 팔 동작이나 반출은 완료될 수 있습니다.
+`/sort_manager/resume`은 중단한 수량 목표를 이어서 처리합니다.
+기존 `sorting_arm_bench.launch.py`와 독립 32개 검증 방식도 사용할 수 있습니다.
+
+현재 공급 상자는 색상별 8개이며, 공용 지게차 설정의 팔레트 세대 수를
+따릅니다. 다음 빈 팔레트 세대가 없으면 반출 요청을 시작하기 전에 거절합니다.
+통합 시험은 먼저 `with_person:=false`에서 진행합니다.

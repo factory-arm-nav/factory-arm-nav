@@ -19,6 +19,8 @@ class ConveyorAuto(Node):
         if not 0.03 <= self.speed <= 0.22:
             raise ValueError("belt_speed must be between 0.03 and 0.22 m/s.")
         self.wait_for_arm = self.declare_parameter("wait_for_arm", False).value
+        self.wait_for_manager = self.declare_parameter("wait_for_manager", False).value
+        self.manager_ready = None
         self.arm_ready = None
         self.last_pose = None
         self.clear_since = None
@@ -30,7 +32,11 @@ class ConveyorAuto(Node):
             qos_profile_sensor_data,
         )
         self.create_subscription(Bool, "/sorting_bench/arm_clear", self.update_arm, 10)
+        self.create_subscription(Bool, "/sort_manager/belt_enabled", self.update_manager, 10)
         self.create_timer(0.10, self.publish_speed, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def update_manager(self, message):
+        self.manager_ready = monotonic() if message.data else None
 
     def update_arm(self, message):
         self.arm_ready = monotonic() if message.data else None
@@ -61,7 +67,9 @@ class ConveyorAuto(Node):
                  and self.clear_since is not None and now - self.clear_since >= 0.3)
         arm_clear = not self.wait_for_arm or (self.arm_ready is not None
                                                and now - self.arm_ready < 1.5)
-        speed = self.speed if ready and arm_clear else 0.0
+        enabled = not self.wait_for_manager or (self.manager_ready is not None
+                                                and now - self.manager_ready < 1.5)
+        speed = self.speed if ready and arm_clear and enabled else 0.0
         if speed != self.command:
             self.get_logger().info(f"Belt command: {speed:.2f} m/s")
             self.command = speed

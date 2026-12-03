@@ -75,16 +75,18 @@ def goal_constraints(x, y, z, yaw):
     return Constraints(position_constraints=[position], orientation_constraints=[orientation])
 
 
-def bench_collision_scene():
+def bench_collision_scene(pallets=PALLETS, factory=False):
     scene = ApplyPlanningScene.Request()
-    objects = [collision_box("conveyor", (0.75, 3.75, 0.50), (0.4, 10.5, 0.1))]
-    for y in (-1.25, 0.5, 2.25, 4.15, 6.20, 8.35):
+    belt_y, length = (0.50, 4.0) if factory else (3.75, 10.5)
+    objects = [collision_box("conveyor", (0.75, belt_y, 0.50), (0.4, length, 0.1))]
+    stands = (-1.25, 0.5, 2.25, 4.15, 6.20)
+    for y in stands[:3] if factory else (*stands, 8.35):
         for x in (0.60, 0.90):
             objects.append(collision_box(
                 f"conveyor_leg_{x}_{y}", (x, y, 0.225), (0.05, 0.05, 0.45),
             ))
-    for name, (x, y, yaw) in PALLETS.items():
-        objects.append(collision_box(name, (x, y, 0.075), (0.68, 0.4, 0.15), yaw))
+    for name, (x, y, yaw) in pallets.items():
+        objects.append(collision_box(name, (x, y, 0.075), (0.60 if factory else 0.68, 0.4, 0.15), yaw))
     scene.scene = PlanningScene(is_diff=True)
     scene.scene.world.collision_objects = objects
     return scene

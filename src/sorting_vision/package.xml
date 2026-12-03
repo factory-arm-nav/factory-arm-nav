@@ -24,7 +24,11 @@
   <exec_depend>ros_gz_interfaces</exec_depend>
   <exec_depend>ur_simulation_gz</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>factory_interfaces</exec_depend>
+  <exec_depend>factory_gazebo</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <exec_depend>controller_manager</exec_depend>
+  <exec_depend>control_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>moveit_configs_utils</exec_depend>
   <exec_depend>moveit_msgs</exec_depend>

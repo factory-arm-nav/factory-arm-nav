@@ -7,9 +7,9 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.conditions import IfCondition
-from launch.substitutions import OrSubstitution
-from launch.substitutions import Command, LaunchConfiguration
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import AndSubstitution, NotSubstitution, OrSubstitution
+from launch.substitutions import Command, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from moveit_configs_utils import MoveItConfigsBuilder
@@ -26,15 +26,24 @@ def generate_launch_description():
         for model in world.findall("world/model")
         if model.attrib["name"].startswith("box_")
     ]
-    description = ParameterValue(
-        Command([
+    def sorting_topic(topic):
+        return PythonExpression([
+            f"'/sorting{topic}' if '", LaunchConfiguration("factory_mode"),
+            f"' == 'true' else '{topic}'",
+        ])
+
+    description_topic = sorting_topic("/robot_description")
+    # Both robot descriptions define base_link. Keep their TF graphs
+    # separate while retaining the tested UR joint and MoveIt group names.
+    tf_remaps = [(topic, sorting_topic(topic)) for topic in ("/tf", "/tf_static")]
+    description_xml = Command([
             "xacro ", str(share / "urdf/ur10e_vacuum.urdf.xacro"),
             " ur_type:=ur10e bench_vacuum:=", LaunchConfiguration("vacuum_pick"),
+            " description_topic:=", description_topic,
             " simulation_controllers:=",
             str(share / "config/bench_controllers.yaml"),
-        ]),
-        value_type=str,
-    )
+    ])
+    description = ParameterValue(description_xml, value_type=str)
     # MoveIt, TF, and the Gazebo spawner all consume the same robot description.
     moveit = (
         MoveItConfigsBuilder("ur", package_name="ur_moveit_config")
@@ -44,12 +53,20 @@ def generate_launch_description():
         .to_dict()
     )
     moveit["robot_description"] = description
+    # The shared simulator can drift a few hundredths of a radian while
+    # planning under load. Contact alignment is still checked at the cups.
+    moveit["trajectory_execution.allowed_start_tolerance"] = ParameterValue(
+        PythonExpression(["0.04 if '", LaunchConfiguration("factory_mode"),
+                          "' == 'true' else 0.01"]), value_type=float,
+    )
     moveit["ompl"].setdefault("ur_manipulator", {})["longest_valid_segment_fraction"] = 0.002
     controllers = moveit["moveit_simple_controller_manager"]
     controllers["controller_names"] = ["joint_trajectory_controller"]
     controllers["joint_trajectory_controller"]["default"] = True
 
     return LaunchDescription([
+        DeclareLaunchArgument("factory_mode", default_value="false"),
+        DeclareLaunchArgument("world_name", default_value="sorting_bench"),
         DeclareLaunchArgument("gui", default_value="false"),
         DeclareLaunchArgument("rviz", default_value="false", description="Open RViz MotionPlanning"),
         DeclareLaunchArgument("arm_speed", default_value="0.42"),
@@ -58,6 +75,7 @@ def generate_launch_description():
         DeclareLaunchArgument("vacuum_pick", default_value="true"),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(share / "launch/bench.launch.py")),
+            condition=UnlessCondition(LaunchConfiguration("factory_mode")),
             launch_arguments={
                 "gui": LaunchConfiguration("gui"),
                 "belt_speed": LaunchConfiguration("belt_speed"),
@@ -66,12 +84,13 @@ def generate_launch_description():
             }.items(),
         ),
         Node(
-            package="robot_state_publisher", executable="robot_state_publisher",
+            package="robot_state_publisher", executable="robot_state_publisher", name="sorting_robot_state_publisher",
             parameters=[{"robot_description": description, "use_sim_time": True}],
+            remappings=[("/robot_description", description_topic), *tf_remaps],
         ),
         Node(
             package="ros_gz_sim", executable="create", output="screen",
-            arguments=["-world", "sorting_bench", "-name", "ur", "-topic", "robot_description",
+            arguments=["-world", LaunchConfiguration("world_name"), "-name", "ur", "-string", description_xml,
                        "-x", "0", "-y", "0", "-z", "0"],
         ),
         Node(
@@ -82,6 +101,7 @@ def generate_launch_description():
         Node(
             package="moveit_ros_move_group", executable="move_group", output="screen",
             parameters=[moveit, {"use_sim_time": True}],
+            remappings=[("/robot_description", description_topic), *tf_remaps],
         ),
         Node(
             package="rviz2", executable="rviz2", output="screen",
@@ -89,6 +109,7 @@ def generate_launch_description():
             arguments=["-d", str(share / "config/sorting_bench.rviz")],
             # Pass the same custom URDF and SRDF without relying on topic timing.
             parameters=[moveit, {"use_sim_time": True}],
+            remappings=tf_remaps,
             additional_env={"QT_QPA_PLATFORM": "xcb", "LIBGL_ALWAYS_SOFTWARE": "1"},
         ),
         Node(
@@ -98,7 +119,8 @@ def generate_launch_description():
         ),
         Node(
             package="ros_gz_bridge", executable="parameter_bridge",
-            condition=IfCondition(OrSubstitution(rviz, vacuum_pick)),
+            condition=IfCondition(AndSubstitution(OrSubstitution(rviz, vacuum_pick),
+                                                 NotSubstitution(LaunchConfiguration("factory_mode")))),
             arguments=[
                 "/sorting_bench/carton_scene@ros_gz_interfaces/msg/LogicalCameraImage[gz.msgs.LogicalCameraImage",
             ],
@@ -118,7 +140,9 @@ def generate_launch_description():
         Node(
             package="sorting_vision", executable="vacuum_pick.py", output="screen",
             condition=IfCondition(LaunchConfiguration("vacuum_pick")),
-            parameters=[{"use_sim_time": True, "arm_speed": LaunchConfiguration("arm_speed")}],
+            remappings=tf_remaps,
+            parameters=[{"use_sim_time": True, "arm_speed": LaunchConfiguration("arm_speed"),
+                         "factory_mode": LaunchConfiguration("factory_mode")}],
         ),
         Node(
             package="sorting_vision", executable="reach_check.py", output="screen",

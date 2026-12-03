@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Coordinate the sorting arm and the unmodified factory forklift."""
+from math import atan2, cos, hypot, pi, sin, sqrt
+from pathlib import Path
+from time import monotonic
+import xml.etree.ElementTree as ET
+
+import rclpy
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from control_msgs.action import FollowJointTrajectory
+from factory_interfaces.action import FetchZone, PickPlace
+from factory_interfaces.msg import BoxDetection, Inventory
+from factory_interfaces.srv import StartSorting
+from gz.msgs10.pose_v_pb2 import Pose_V
+from gz.transport13 import Node as GazeboNode
+from rclpy.action import ActionClient
+from rclpy.clock import Clock, ClockType
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from ros_gz_interfaces.msg import LogicalCameraImage, LogicalCameraImageModel
+from ros_gz_interfaces.srv import SpawnEntity
+from std_msgs.msg import Bool, Float64
+from std_srvs.srv import Trigger
+
+from vacuum_pick import CARTON_SIZE, CARTON_SLOTS, INVENTORY_COLORS, STACK_SLOT_INDICES, pallet_slot_pose
+
+
+class FactorySortManager(Node):
+    def __init__(self):
+        super().__init__("sort_manager")
+        share = Path(get_package_share_directory("factory_gazebo"))
+        config = yaml.safe_load((share / "config/zone_poses.yaml").read_text())
+        self.zones = {
+            color.lower(): tuple(zone["center"][axis] for axis in ("x", "y", "yaw"))
+            for color, zone in config["pallets"].items()
+        }
+        self.outbound = [(slot["x"], slot["y"]) for slot in config["outbound"]["slots"]]
+        self.pallet_generations = int(config["max_generations"])
+        sorting = Path(get_package_share_directory("sorting_vision"))
+        self.carton_models = {
+            model.attrib["name"]: '<sdf version="1.9">' + ET.tostring(model, encoding="unicode") + '</sdf>'
+            for model in ET.parse(sorting / "worlds/sorting_bench.sdf").findall("world/model")
+            if model.attrib["name"].startswith("box_")
+        }
+        self.spawn = self.create_client(SpawnEntity, "/world/factory/create")
+        self.feeding = None
+        self.counts = dict.fromkeys(INVENTORY_COLORS, 0)
+        self.done = set()
+        self.loaded = {color: set() for color in INVENTORY_COLORS}
+        self.detections = {}
+        self.snapshot = (0.0, {})
+        self.target = 0
+        self.running = False
+        self.belt_stopped = None
+        self.operation = None
+        self.reserved = None
+        self.fault = ""
+        self.next_inventory = 0.0
+        self.started_stops = 0
+        self.pick = ActionClient(self, PickPlace, "/arm/pick_place")
+        self.controller = ActionClient(self, FollowJointTrajectory,
+                                       "/joint_trajectory_controller/follow_joint_trajectory")
+        self.fetch = ActionClient(self, FetchZone, "/forklift/fetch_zone")
+        self.park = self.create_client(Trigger, "/sorting_vacuum_pick/park")
+        self.scene = self.create_publisher(LogicalCameraImage, "/sorting_bench/carton_scene", qos_profile_sensor_data)
+        self.station = self.create_publisher(LogicalCameraImage, "/sorting_bench/pick_presence", qos_profile_sensor_data)
+        self.enable_belt = self.create_publisher(Bool, "~/belt_enabled", 10)
+        self.inventory = self.create_publisher(
+            Inventory, "/inventory", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self.create_subscription(Float64, "/conveyor/cmd_vel", self.on_belt, 10)
+        self.create_subscription(BoxDetection, "/vision/detections", self.on_detection, 10)
+        self.create_service(StartSorting, "~/start", self.start)
+        self.create_service(Trigger, "~/pause", self.pause)
+        self.create_service(Trigger, "~/resume", self.resume)
+        self.create_service(Trigger, "~/stop", self.pause)
+        for color in INVENTORY_COLORS:
+            self.create_service(Trigger, f"~/fetch_{color}", self.fetch_service(color))
+
+        self.gz = GazeboNode()
+        if not self.gz.subscribe(Pose_V, "/world/factory/dynamic_pose/info", self.receive_poses):
+            raise RuntimeError("Cannot subscribe to factory model poses.")
+        self.create_timer(0.1, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def receive_poses(self, message):
+        # Replace the snapshot atomically so removed models disappear too.
+        poses = {pose.name: pose for pose in message.pose
+                 if pose.name.startswith(("box_", "pallet_"))}
+        self.snapshot = monotonic(), poses
+
+    def on_belt(self, msg):
+        if abs(msg.data) > 1e-6:
+            self.belt_stopped = None
+        elif self.belt_stopped is None:
+            self.belt_stopped = monotonic()
+
+    def on_detection(self, msg):
+        self.detections[msg.track_id] = (monotonic(), msg)
+
+    def start(self, request, response):
+        if (self.operation or self.fault or self.running
+                or not 0 < request.target_count <= len(CARTON_SLOTS) - len(self.done)):
+            response.message = "Busy, faulted, or target is outside the remaining carton supply."
+            return response
+        self.target = len(self.done) + request.target_count
+        self.running = True
+        response.accepted = True
+        response.message = "Sorting started."
+        return response
+
+    def pause(self, _, response):
+        self.running = False
+        response.success = True
+        response.message = "Belt paused. An active arm or forklift operation may finish."
+        return response
+
+    def resume(self, _, response):
+        response.success = not self.fault and len(self.done) < self.target
+        if response.success:
+            self.running = True
+        else:
+            response.message = self.fault or "No unfinished sorting request."
+        return response
+
+    def pallet(self, color, poses):
+        x, y, _ = self.zones[color]
+        return next((name for name, pose in poses.items()
+                     if name.startswith(f"pallet_{color}_")
+                     and hypot(pose.position.x - x, pose.position.y - y) < 0.09
+                     and abs(pose.position.z) < 0.035), None)
+
+    def free_slots(self, poses):
+        return sum(not any(name.startswith("pallet_")
+                           and hypot(pose.position.x - x, pose.position.y - y) < 0.36
+                           for name, pose in poses.items()) for x, y in self.outbound)
+
+    def publish_inventory(self, poses):
+        msg = Inventory()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "world"
+        msg.counts = [self.counts[color] for color in INVENTORY_COLORS]
+        msg.reserved = [self.reserved == color for color in INVENTORY_COLORS]
+        msg.pallet_present = [bool(self.pallet(color, poses)) for color in INVENTORY_COLORS]
+        msg.outbound_free = self.free_slots(poses) if poses else 0
+        msg.processed, msg.target = len(self.done), self.target
+        msg.conveyor_stops = self.started_stops
+        msg.sort_state = ("PAUSED" if self.fault or self.reserved else "RUNNING" if self.running
+                          else "DONE" if self.target and len(self.done) >= self.target else "IDLE")
+        self.inventory.publish(msg)
+
+    def publish_camera(self, poses):
+        # Convert world poses to the downward camera convention expected by the
+        # existing arm and conveyor. Native Gazebo poses also expose pallet generations.
+        camera = LogicalCameraImage()
+        camera.pose.position.x, camera.pose.position.z = 0.75, 1.02
+        c = sqrt(0.5)
+        camera.pose.orientation.y = camera.pose.orientation.w = c
+        for name, pose in poses.items():
+            if not name.startswith("box_"):
+                continue
+            item = LogicalCameraImageModel(name=name)
+            p, q = item.pose.position, item.pose.orientation
+            p.x, p.y, p.z = 1.02 - pose.position.z, pose.position.y, pose.position.x - 0.75
+            r = pose.orientation
+            q.x, q.y, q.z, q.w = c*(r.x-r.z), c*(r.y-r.w), c*(r.z+r.x), c*(r.w+r.y)
+            camera.model.append(item)
+        self.scene.publish(camera)
+        self.station.publish(camera)
+
+    def stop_fault(self, reason):
+        self.fault = reason
+        self.operation = None
+        self.running = False
+        self.get_logger().error(reason)
+
+    def tick(self):
+        now = monotonic()
+        stamp, poses = self.snapshot
+        if now - stamp > 1.5:
+            poses = {}
+        if poses:
+            self.publish_camera(poses)
+        self.enable_belt.publish(Bool(data=bool(poses) and self.running and not self.reserved
+                                      and not self.operation and not self.fault))
+        if now >= self.next_inventory:
+            self.publish_inventory(poses)
+            self.next_inventory = now + 1.0
+        if not poses:
+            return
+        if self.feeding:
+            name, deadline = self.feeding
+            if name in poses:
+                self.feeding = None
+            elif now > deadline:
+                self.stop_fault(f"{name}: spawned carton not detected.")
+                self.feeding = None
+            return
+        if self.running and not self.operation and not self.reserved and not self.fault:
+            active = any(name in self.carton_models and name not in self.done for name in poses)
+            if (not active and self.pick.server_is_ready() and self.controller.server_is_ready()
+                    and self.spawn.service_is_ready()):
+                self.feed()
+                return
+        if self.operation and self.operation[0] == "placed":
+            _, name, color, layer, column, deadline = self.operation
+            pose = poses.get(name)
+            x, y, _ = pallet_slot_pose(color, column, self.zones, 0.14)
+            z = 0.15 + (layer + 0.5) * CARTON_SIZE[2]
+            if (pose and hypot(pose.position.x - x, pose.position.y - y) < 0.018
+                    and abs(pose.position.z - z) < 0.02):
+                self.done.add(name)
+                self.loaded[color].add(name)
+                self.counts[color] += 1
+                self.operation = None
+                self.running = self.running and len(self.done) < self.target
+                self.next_inventory = 0.0
+                self.get_logger().info(f"{name}: confirmed on {color} pallet")
+            elif now > deadline:
+                self.stop_fault(f"{name}: placement not confirmed on the common pallet.")
+        if (self.operation or not self.running or self.reserved or self.fault
+                or self.belt_stopped is None or now - self.belt_stopped < 0.6
+                or not self.pick.server_is_ready()):
+            return
+        for name, pose in poses.items():
+            if (name in self.done or name.removeprefix("box_") not in CARTON_SLOTS
+                    or abs(pose.position.x - 0.75) > 0.20 or abs(pose.position.y) > 0.13
+                    or abs(pose.position.z - 0.61) > 0.04):
+                continue
+            self.request_pick(name, pose, poses)
+            return
+
+    def feed(self):
+        name = next((item for item in self.carton_models if item not in self.done), None)
+        if name is None:
+            self.running = False
+            return
+        request = SpawnEntity.Request()
+        entity = request.entity_factory
+        entity.name, entity.sdf, entity.relative_to = name, self.carton_models[name], "world"
+        entity.pose.position.x, entity.pose.position.y, entity.pose.position.z = 0.75, 0.42, 0.611
+        entity.pose.orientation.z, entity.pose.orientation.w = sin(0.725), cos(0.725)
+        self.feeding = (name, monotonic() + 12)
+        self.spawn.call_async(request).add_done_callback(self.feed_result)
+
+    def feed_result(self, future):
+        try:
+            if future.result().success:
+                return
+        except Exception as error:
+            self.get_logger().error(str(error))
+        self.stop_fault("Gazebo rejected the next carton.")
+        self.feeding = None
+
+    def request_pick(self, name, pose, poses):
+        color = CARTON_SLOTS[name.removeprefix("box_")][0]
+        if not self.pallet(color, poses) or self.counts[color] >= 8:
+            self.get_logger().warn(f"{color}: fetch its loaded pallet before continuing.", throttle_duration_sec=5.0)
+            return
+        layer, column = divmod(self.counts[color], 4)
+        point, q = pose.position, pose.orientation
+        goal = PickPlace.Goal(color=color.upper(), stop_and_pick=True,
+                              slot_index=STACK_SLOT_INDICES[layer][column])
+        goal.pick_position.x, goal.pick_position.y = point.x, point.y
+        goal.pick_position.z = point.z + CARTON_SIZE[2] / 2
+        goal.pick_yaw = atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z)) % pi
+        goal.stamp = self.get_clock().now().to_msg()
+        # Use a matching vision track when visible. The bench's validated
+        # stopped pickup still locks onto the measured carton pose.
+        fresh = [(hypot(msg.position.x-point.x, msg.position.y-point.y), msg.track_id)
+                 for stamp, msg in self.detections.values()
+                 if monotonic() - stamp < 1 and msg.color.upper() == color.upper()]
+        if fresh and min(fresh)[0] < 0.12:
+            goal.track_id = min(fresh)[1]
+        else:
+            goal.track_id = -1
+        self.started_stops += 1
+        self.operation = ("pick",)
+        self.send(self.pick, goal, lambda result: self.finish_pick(result, name, color, layer, column))
+
+    def send(self, client, goal, callback, feedback=None):
+        def accepted(future):
+            try:
+                handle = future.result()
+                if not handle.accepted:
+                    self.stop_fault("Action goal rejected.")
+                    return
+                handle.get_result_async().add_done_callback(finished)
+            except Exception as error:
+                self.stop_fault(str(error))
+
+        def finished(future):
+            try:
+                callback(future.result().result)
+            except Exception as error:
+                self.stop_fault(str(error))
+
+        client.send_goal_async(goal, feedback_callback=feedback).add_done_callback(accepted)
+
+    def finish_pick(self, result, name, color, layer, column):
+        if result.success:
+            self.operation = ("placed", name, color, layer, column, monotonic() + 5)
+        else:
+            self.stop_fault(f"{name}: {result.error}")
+
+    def fetch_service(self, color):
+        def request(_, response):
+            stamp, poses = self.snapshot
+            pallet = self.pallet(color, poses)
+            if (self.operation or self.feeding or self.reserved or self.fault or not pallet
+                    or monotonic() - stamp > 1.5 or not self.counts[color]
+                    or not self.free_slots(poses) or not self.fetch.server_is_ready()
+                    or not self.park.service_is_ready()):
+                response.message = "No loaded pallet or free outbound slot, server unavailable, or cell busy."
+                return response
+            if int(pallet.rsplit("_", 1)[-1]) + 1 >= self.pallet_generations:
+                response.message = "The forklift has no replacement pallet generation for this zone."
+                return response
+            self.reserved = color
+            self.operation = ("fetch",)
+            self.publish_inventory(poses)
+            self.park.call_async(Trigger.Request()).add_done_callback(
+                lambda future: self.parked(future, color, pallet),
+            )
+            response.success = True
+            response.message = "Reserved. Forklift will start after the arm parks."
+            return response
+        return request
+
+    def parked(self, future, color, pallet):
+        try:
+            response = future.result()
+            if not response.success:
+                self.reserved = None
+                self.stop_fault(f"Arm park failed: {response.message}")
+                return
+            self.send(self.fetch, FetchZone.Goal(color=color.upper()),
+                      lambda result: self.finish_fetch(result, color, pallet),
+                      lambda feedback: self.get_logger().info(
+                          f"{color} forklift: {feedback.feedback.stage}"),
+                      )
+        except Exception as error:
+            self.stop_fault(str(error))
+
+    def finish_fetch(self, result, color, previous):
+        stamp, poses = self.snapshot
+        replacement = self.pallet(color, poses)
+        delivered = poses.get(previous)
+        cargo_arrived = delivered and any(
+            hypot(delivered.position.x - x, delivered.position.y - y) < 0.28
+            for x, y in self.outbound
+        ) and all(
+            name in poses
+            and hypot(poses[name].position.x - delivered.position.x,
+                      poses[name].position.y - delivered.position.y) < 0.32
+            and poses[name].position.z - delivered.position.z > 0.17
+            for name in self.loaded[color]
+        )
+        if (not result.success or monotonic() - stamp > 1.5
+                or not replacement or replacement == previous or not cargo_arrived):
+            # Keep the reservation if the physical handoff is uncertain.
+            self.stop_fault(f"{color}: forklift handoff requires inspection: {result.error}")
+            return
+        expected = self.counts[color]
+        self.counts[color] = 0
+        self.loaded[color].clear()
+        self.reserved = None
+        self.operation = None
+        self.publish_inventory(poses)
+        self.get_logger().info(f"{color}: delivered {result.delivered_count}/{expected}, new {replacement}")
+
+
+def main():
+    rclpy.init()
+    node = FactorySortManager()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

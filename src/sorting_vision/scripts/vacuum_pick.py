@@ -2,16 +2,20 @@
 """Execute one stationary carton pick-and-place in the Gazebo sorting bench."""
 
 import math
+from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
 
 import rclpy
+import yaml
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, MotionPlanRequest, PositionConstraint
 from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPositionFK, GetPositionIK
 from rclpy.action import ActionClient, ActionServer, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -42,11 +46,11 @@ CARTON_SLOTS = {
 STACK_SLOT_INDICES = ((0, 1, 2, 3), (6, 7, 8, 9))
 
 
-def pallet_slot_pose(color, column):
-    x, y, yaw = PALLETS[color]
+def pallet_slot_pose(color, column, pallets=PALLETS, spacing=0.155):
+    x, y, yaw = pallets[color]
     # Pack four 130 mm carton widths along the deck, with 25 mm gaps.
     # Rotating the carton across the row keeps its outer slots in reach.
-    along = (column - 1.5) * 0.155
+    along = (column - 1.5) * spacing
     return x + math.cos(yaw) * along, y + math.sin(yaw) * along, yaw + math.pi / 2
 
 
@@ -102,6 +106,17 @@ class VacuumPick(Node):
         self.arm_speed = self.declare_parameter("arm_speed", 0.42).value
         if not 0.05 <= self.arm_speed <= 0.42:
             raise ValueError("arm_speed must be between 0.05 and 0.42.")
+        self.factory_mode = self.declare_parameter("factory_mode", False).value
+        self.pallets = PALLETS
+        self.slot_spacing = 0.155
+        if self.factory_mode:
+            config = Path(get_package_share_directory("factory_gazebo")) / "config/zone_poses.yaml"
+            zones = yaml.safe_load(config.read_text())["pallets"]
+            self.pallets = {
+                color.lower(): tuple(zone["center"][axis] for axis in ("x", "y", "yaw"))
+                for color, zone in zones.items()
+            }
+            self.slot_spacing = 0.14
         self.operation_lock = Lock()
         self.busy = False
         self.fault = False
@@ -145,17 +160,24 @@ class VacuumPick(Node):
         self.execute = ActionClient(self, ExecuteTrajectory, "/execute_trajectory")
         # Keep transport callbacks responsive while a pick service waits for MoveIt.
         self.pick_group = MutuallyExclusiveCallbackGroup()
-        self.create_service(Trigger, "~/pick", self.pick, callback_group=self.pick_group)
+        if self.factory_mode:
+            self.create_service(Trigger, "~/park", self.park, callback_group=self.pick_group)
+            self.create_service(Trigger, "~/initialize", self.initialize_factory_arm,
+                                callback_group=self.pick_group)
+        else:
+            self.create_service(Trigger, "~/pick", self.pick, callback_group=self.pick_group)
         self.create_service(Trigger, "~/preview_approach", self.preview_approach,
                             callback_group=self.pick_group)
         self.create_service(Trigger, "~/check_belt_sync", self.check_belt_sync,
                             callback_group=self.pick_group)
-        self.create_timer(0.1, self.publish_clear)
+        self.create_timer(0.1, self.publish_clear,
+                          clock=Clock(clock_type=ClockType.STEADY_TIME) if self.factory_mode else None)
         self.inventory_output = None
         if PickPlace is not None:
-            self.inventory_output = self.create_publisher(
-                Inventory, "/inventory", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
-            )
+            if not self.factory_mode:
+                self.inventory_output = self.create_publisher(
+                    Inventory, "/inventory", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                )
             self.shared_pick = ActionServer(
                 self, PickPlace, "/arm/pick_place", execute_callback=self.execute_shared_pick,
                 goal_callback=self.accept_shared_pick, callback_group=self.pick_group,
@@ -222,11 +244,17 @@ class VacuumPick(Node):
     def publish_clear(self):
         # DetachableJoint attaches existing models at startup. Release each
         # initial carton before the conveyor receives permission to move.
-        if not self.busy and not self.fault and not self.completed:
-            for slot, publisher in self.detach.items():
+        if self.factory_mode:
+            active = ({item.name.removeprefix("box_") for item in self.cartons[1].model}
+                      if self.cartons is not None else set())
+            slots = (active & CARTON_SLOTS.keys()) - self.completed
+        else:
+            slots = CARTON_SLOTS
+        if not self.busy and not self.fault and (self.factory_mode or not self.completed):
+            for slot in slots:
                 if self.states.get(slot) != "detached":
-                    publisher.publish(Empty())
-        ready = all(self.states.get(slot) == "detached" for slot in CARTON_SLOTS)
+                    self.detach[slot].publish(Empty())
+        ready = bool(slots) and all(self.states.get(slot) == "detached" for slot in slots)
         self.arm_clear.publish(Bool(data=ready and not self.busy and not self.fault))
 
     def target(self):
@@ -616,7 +644,8 @@ class VacuumPick(Node):
     def update_collision_scene(self, slot, attached=False):
         if self.cartons is None or monotonic() - self.cartons[0] > 1.5:
             raise RuntimeError("Waiting for current carton positions.")
-        request = bench_collision_scene()
+        request = (bench_collision_scene(self.pallets, factory=True)
+                   if self.factory_mode else bench_collision_scene())
         request.scene.robot_state.is_diff = True
         objects = request.scene.world.collision_objects
         # Refresh carton geometry from Gazebo. Only the target contact is
@@ -657,6 +686,15 @@ class VacuumPick(Node):
         if self.cartons is None or monotonic() - self.cartons[0] > 1.5:
             raise RuntimeError("Waiting for current carton positions.")
         _, camera = self.cartons
+        if self.factory_mode:
+            px, py, _ = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
+            support_z = 0.15 + (layer - 0.5) * CARTON_SIZE[2]
+            for item in camera.model:
+                if item.name.startswith(f"box_{color}"):
+                    x, y, z, _ = carton_pose(item, camera.pose.position)
+                    if math.hypot(x - px, y - py) <= 0.018 and abs(z - support_z) <= 0.018:
+                        return
+            raise RuntimeError("SLOT_FULL: lower carton is not in place.")
         model = next((item for item in camera.model if item.name == f"box_{support_slot}"), None)
         if model is None:
             raise RuntimeError("SLOT_FULL: lower carton is not visible.")
@@ -705,6 +743,36 @@ class VacuumPick(Node):
     def preview_approach(self, request, response):
         return self.pick(request, response, preview=True)
 
+    def initialize_factory_arm(self, _, response):
+        # Startup precedes the normal collision scene. Keep this one-time
+        # entry point unavailable after any carton pose stream is present.
+        if self.cartons is not None or not self.operation_lock.acquire(blocking=False):
+            response.message = "Startup parking is available only before sorting starts."
+            return response
+        try:
+            self.move("initialize above conveyor", 0.75, 0.0, 0.92, math.pi / 2, front_pick=True)
+            response.success = True
+        except RuntimeError as error:
+            response.message = str(error)
+        finally:
+            self.operation_lock.release()
+        return response
+
+    def park(self, _, response):
+        if self.fault or not self.operation_lock.acquire(blocking=False):
+            response.message = "Arm is busy or faulted."
+            return response
+        try:
+            self.update_collision_scene(None)
+            # Clear the forklift's pallet approaches before handing off the zone.
+            self.move("park above conveyor", 0.75, 0.0, 0.92, math.pi / 2, front_pick=True)
+            response.success = True
+        except RuntimeError as error:
+            response.message = str(error)
+        finally:
+            self.operation_lock.release()
+        return response
+
     def pick(self, _, response, preview=False, goal=None):
         if not self.operation_lock.acquire(blocking=False):
             response.message = "The arm is already working."
@@ -718,7 +786,7 @@ class VacuumPick(Node):
         if self.fault:
             response.message = "Pick paused after a fault. Restart the bench to reset."
             return response
-        if not all(self.states.get(slot) == "detached" for slot in CARTON_SLOTS):
+        if not self.factory_mode and not all(self.states.get(slot) == "detached" for slot in CARTON_SLOTS):
             response.message = "Waiting for the initial Gazebo vacuum release."
             return response
         if not (self.scene.service_is_ready() and self.plan.service_is_ready()
@@ -728,7 +796,11 @@ class VacuumPick(Node):
             return response
         try:
             slot, (x, y, z, yaw) = self.target()
+            if self.states.get(slot) != "detached":
+                raise RuntimeError("Waiting for the selected carton to detach in Gazebo.")
             color, layer, column = CARTON_SLOTS[slot]
+            if self.factory_mode and goal is not None:
+                layer, column = divmod(goal.request.slot_index, 6)
             support_number = column + 1
             support_slot = color if support_number == 1 else f"{color}_{support_number}"
             if layer:
@@ -752,9 +824,9 @@ class VacuumPick(Node):
         self.busy = True
         self.publish_inventory()
         self.arm_clear.publish(Bool(data=False))
-        px, py, place_yaw = pallet_slot_pose(color, column)
+        px, py, place_yaw = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
         started = monotonic()
-        rear_pallet = PALLETS[color][0] < 0.0
+        rear_pallet = self.pallets[color][0] < 0.0
         # The extended deck has farther slots. The collision-checked
         # transfer at 0.90 m keeps clearance while leaving more arm reach.
         transfer_z = TRANSFER_TCP_Z if rear_pallet and abs(px) <= 0.85 else SIDE_TRANSFER_TCP_Z
