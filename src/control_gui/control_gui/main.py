@@ -459,17 +459,26 @@ class ControlWindow(QMainWindow):
         self.btn_sim_restart.setEnabled(self.sim.running)
 
     # ================= 상태 표시 =================
+    @staticmethod
+    def _set_text(label, text):
+        if label.text() != text:          # 같은 글자면 다시 그리지 않음 (위치는 10 Hz로 옴)
+            label.setText(text)
+
+    def _set_loc(self, text, ok):
+        self._set_text(self.lbl_loc, text)
+        if getattr(self, '_loc_ok', None) != ok:   # setStyleSheet는 비쌈(스타일 다시 계산·다시 그림) → 상태가 바뀔 때만
+            self._loc_ok = ok
+            self.lbl_loc.setStyleSheet(f"color: {'#2e7d32' if ok else '#c62828'}; font-weight: bold;")
+
     def _on_pose(self, x, y, yaw):
         self._pose = (x, y, yaw)
-        self.lbl_pos.setText(f'({x:+.2f}, {y:+.2f})')
-        self.lbl_yaw.setText(f'{math.degrees(yaw):+.0f}°')
-        self.lbl_loc.setText('정상')
-        self.lbl_loc.setStyleSheet('color: #2e7d32; font-weight: bold;')
+        self._set_text(self.lbl_pos, f'({x:+.2f}, {y:+.2f})')
+        self._set_text(self.lbl_yaw, f'{math.degrees(yaw):+.0f}°')
+        self._set_loc('정상', True)
 
     def _on_pose_lost(self, reason):
         # 글꼴에 이모지가 없어 네모로 보이므로 색 글자로 표시
-        self.lbl_loc.setText(f'위치 없음 ({reason})')
-        self.lbl_loc.setStyleSheet('color: #c62828; font-weight: bold;')
+        self._set_loc(f'위치 없음 ({reason})', False)
 
     def _on_inventory(self, inv):
         for (key, _, _), n in zip(COLORS, inv.counts):

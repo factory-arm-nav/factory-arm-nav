@@ -79,14 +79,37 @@ class MapView(QWidget):
         self.update()
 
     def set_pose(self, x, y, yaw):
+        # 다시 그리기를 줄인다 (2026-12-03 측정): WSL은 창 화면을 CPU로 합성해서 바뀐 넓이만큼 비용이 든다.
+        # 위치마다 지도 전체를 다시 그리면 시뮬레이션 RTF가 0.79 → 0.65로 떨어짐
+        # → 거의 안 움직였으면(AMCL 흔들림) 그리지 않고, 움직이면 지게차 주변만 다시 그린다.
+        old, was_ok = self._pose, self._pose_ok
+        if was_ok and old is not None and math.hypot(x - old[0], y - old[1]) < 0.005 \
+                and abs(math.remainder(yaw - old[2], math.tau)) < 0.005:
+            return
         self._pose, self._pose_ok = (x, y, yaw), True
         if not self._trail or math.hypot(x - self._trail[-1][0], y - self._trail[-1][1]) > 0.1:
             self._trail = (self._trail + [(x, y)])[-600:]
-        self.update()
+        if old is None:
+            self.update()
+        else:
+            self.update(self._robot_rect(old).united(self._robot_rect(self._pose)))
 
     def set_pose_lost(self, _reason):
+        if not self._pose_ok:
+            return
         self._pose_ok = False
-        self.update()
+        self.update() if self._pose is None else self.update(self._robot_rect(self._pose))
+
+    def _robot_rect(self, pose):
+        """지게차 몸체·방향선·이름표가 들어가는 화면 사각형 (paintEvent의 '지게차' 부분과 맞출 것)."""
+        x, y, _ = pose
+        sc = self._scale()
+        c = self._px(x, y)
+        r = 1.2 * sc + 4                                  # 몸체 끝(포크 1.1 m) + 선 두께
+        body = QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)
+        lc = self._px(x + 0.2, y - 0.6)                   # _label 상자: 가운데 기준 180 × 24
+        label = QRectF(lc.x() - 92, lc.y() - 14, 184, 28)
+        return body.united(label).toAlignedRect()
 
     def set_sim_time(self, t: float):
         self._sim_t = t

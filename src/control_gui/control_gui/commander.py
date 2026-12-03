@@ -76,7 +76,7 @@ class ForkliftCommander(QObject):
         goal = NavigateToPose.Goal()
         ps = PoseStamped()
         ps.header.frame_id = 'map'
-        ps.header.stamp = self._node.get_clock().now().to_msg()
+        ps.header.stamp = self._bridge.sim_stamp()   # 시뮬레이션 시각 (노드 시계는 벽시계)
         ps.pose.position.x, ps.pose.position.y = float(x), float(y)
         ps.pose.orientation.z, ps.pose.orientation.w = _quat(yaw)
         goal.pose = ps
@@ -156,7 +156,7 @@ class ForkliftCommander(QObject):
     def set_initial_pose(self, x, y, yaw):
         m = PoseWithCovarianceStamped()
         m.header.frame_id = 'map'
-        m.header.stamp = self._node.get_clock().now().to_msg()
+        m.header.stamp = self._bridge.sim_stamp()   # 시뮬레이션 시각 (노드 시계는 벽시계)
         m.pose.pose.position.x, m.pose.pose.position.y = float(x), float(y)
         m.pose.pose.orientation.z, m.pose.pose.orientation.w = _quat(yaw)
         m.pose.covariance[0] = m.pose.covariance[7] = 0.25

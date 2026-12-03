@@ -13,6 +13,12 @@
 - Qt 화면은 메인 스레드에서만 그릴 수 있고, rclpy는 spin()이 계속 돌아야 메시지를 받는다.
 - 그래서 rclpy는 별도 스레드에서 돌리고, 받은 데이터는 Qt 시그널로 보낸다.
   시그널은 다른 스레드에서 보내도 Qt가 메인 스레드 큐에 넣어 안전하게 전달한다.
+
+시뮬레이션 시간을 /clock으로 받지 않는 이유 (2026-12-03 측정)
+- use_sim_time을 켜면 rclpy가 /clock을 전부 받는다. Gazebo는 /clock을 약 690 Hz로 보내서
+  아무 일도 안 하는 Python 노드도 CPU 한 코어의 95 %를 쓴다 → 시뮬레이션 RTF 0.92 → 0.68.
+- 대신 Gazebo가 보내는 odom → base_footprint TF(10 Hz)의 시각 도장을 시뮬레이션 시간으로 쓴다.
+  노드 시계·타이머는 벽시계. ROS 메시지에 넣을 시각은 sim_stamp()를 쓴다.
 """
 import math
 import threading
@@ -25,10 +31,10 @@ from nav_msgs.msg import OccupancyGrid, Path
 from sensor_msgs.msg import Image
 from PySide6.QtCore import QObject, Signal
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
-from rclpy.clock import JumpThreshold
-from rclpy.duration import Duration
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from builtin_interfaces.msg import Time as TimeMsg
 from std_msgs.msg import Bool
+from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformListener
 
 
@@ -55,12 +61,14 @@ class RosQtBridge(QObject):
     pose_image = Signal(object)              # /safety/pose_image: np.ndarray (행, 열, 3) BGR — 자세추정 그림
 
     def __init__(self, node_name: str, robot_frame: str = 'base_link', map_frame: str = 'map',
-                 pose_rate_hz: float = 10.0):
+                 pose_rate_hz: float = 10.0, odom_frame: str = 'odom'):
         super().__init__()
         self._node_name = node_name
         self._robot_frame = robot_frame
         self._map_frame = map_frame
         self._pose_period = 1.0 / pose_rate_hz
+        self._odom_frame = odom_frame
+        self._sim_stamp = None           # 마지막으로 받은 시뮬레이션 시각 (builtin_interfaces/Time)
         self._thread = None
         self._executor = None
         self.node = None
@@ -69,9 +77,7 @@ class RosQtBridge(QObject):
     def start(self):
         if not rclpy.ok():
             rclpy.init()
-        self.node = rclpy.create_node(self._node_name)
-        # 시뮬레이션에서는 sim time을 써야 TF 조회 시각이 맞는다
-        self.node.set_parameters([rclpy.parameter.Parameter('use_sim_time', value=True)])
+        self.node = rclpy.create_node(self._node_name)     # use_sim_time 끔 (위 설명: /clock 690 Hz)
         self._setup_ros()
         self._executor = MultiThreadedExecutor(num_threads=2)
         self._executor.add_node(self.node)
@@ -110,15 +116,26 @@ class RosQtBridge(QObject):
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, n)
         n.create_timer(self._pose_period, self._poll_pose)
-        # 시뮬레이션을 다시 시작하면 시간이 0으로 돌아간다. 그대로 두면 TF 버퍼가 새 데이터를
-        # '과거 데이터(TF_OLD_DATA)'로 보고 버려서 로봇 위치가 멈춘다 → 시간이 1초 이상 뒤로 가면 버퍼를 비운다.
-        self._jump_handle = n.get_clock().create_jump_callback(
-            JumpThreshold(min_forward=None, min_backward=Duration(seconds=-1.0), on_clock_change=True),
-            post_callback=self._on_time_jump)
+        # 시뮬레이션 시간: odom → 로봇 TF의 시각 도장 (Gazebo가 보냄, 앞당긴 시각을 쓰는 AMCL map → odom은 안 씀)
+        n.create_subscription(TFMessage, '/tf', self._on_tf_stamp, QoSProfile(depth=100))
 
-    def _on_time_jump(self, _jump):
-        self._tf_buffer.clear()
-        self.time_reset.emit()
+    def _on_tf_stamp(self, msg: TFMessage):
+        for t in msg.transforms:
+            if t.header.frame_id != self._odom_frame:
+                continue
+            st = t.header.stamp
+            last = self._sim_stamp
+            self._sim_stamp = st
+            # 시뮬레이션을 다시 시작하면 시간이 0으로 돌아간다. 그대로 두면 TF 버퍼가 새 데이터를
+            # '과거 데이터(TF_OLD_DATA)'로 보고 버려서 로봇 위치가 멈춘다 → 1초 넘게 뒤로 가면 버퍼를 비운다.
+            if last is not None and (st.sec + st.nanosec * 1e-9) < (last.sec + last.nanosec * 1e-9) - 1.0:
+                self._tf_buffer.clear()
+                self.time_reset.emit()
+            return
+
+    def sim_stamp(self) -> TimeMsg:
+        """ROS 메시지 header.stamp에 넣을 시뮬레이션 시각. 아직 모르면 0 (= '가장 최근'으로 해석됨)."""
+        return self._sim_stamp if self._sim_stamp is not None else TimeMsg()
 
     def set_e_stop(self, on: bool):
         """비상정지 걸기(True)·풀기(False). 지게차는 cmd_vel_gate가 바로 세운다 (DECISION D-119)."""
@@ -142,7 +159,8 @@ class RosQtBridge(QObject):
         self.path_received.emit([(p.pose.position.x, p.pose.position.y) for p in msg.poses])
 
     def _poll_pose(self):
-        self.sim_time.emit(self.node.get_clock().now().nanoseconds * 1e-9)   # 10 Hz (사람 위치 계산에도 씀)
+        if self._sim_stamp is not None:     # 10 Hz (사람 위치 계산에도 씀)
+            self.sim_time.emit(self._sim_stamp.sec + self._sim_stamp.nanosec * 1e-9)
         try:
             t = self._tf_buffer.lookup_transform(self._map_frame, self._robot_frame, rclpy.time.Time())
         except Exception as e:  # 아직 위치 추정 전이거나 TF 끊김
