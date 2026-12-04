@@ -44,6 +44,7 @@ CARTON_SLOTS = {
     for index in range(8)
 }
 STACK_SLOT_INDICES = ((0, 1, 2, 3), (6, 7, 8, 9))
+GREEN_FIRST_TRANSFER_LIMIT = 2.10
 
 
 def pallet_slot_pose(color, column, pallets=PALLETS, spacing=0.155):
@@ -355,7 +356,7 @@ class VacuumPick(Node):
         return tool_yaw + math.remainder(math.copysign(math.pi / 2, side_y) - start_angle, math.tau)
 
     def move(self, stage, x, y, z, yaw, keep_above=False, front_pick=False, descent_z=None,
-             prefer_nearby_ik=False):
+             prefer_nearby_ik=False, stop_on_tracking_error=False):
         self.get_logger().info(stage)
         preferred = self.front_pick_goal(x, y, z, yaw) if front_pick else None
         goals = [preferred] if preferred is not None else [
@@ -369,6 +370,8 @@ class VacuumPick(Node):
                 except MotionPlanningError:
                     continue
                 except TrajectoryTrackingError:
+                    if stop_on_tracking_error:
+                        raise
                     # The controller stopped. Replan from current feedback.
                     break
                 self.get_logger().info(f"{stage}: used nearby joint goal")
@@ -376,6 +379,8 @@ class VacuumPick(Node):
         try:
             self.plan_and_move(stage, goals, self.arm_speed, keep_above, descent_z)
         except TrajectoryTrackingError:
+            if stop_on_tracking_error:
+                raise
             # Replan from the measured pose at a lower speed after a controller abort.
             self.get_logger().warning(f"{stage}: replanning at lower speed.")
             self.plan_and_move(stage, goals, min(0.13, self.arm_speed), keep_above, descent_z)
@@ -478,7 +483,8 @@ class VacuumPick(Node):
             waypoint.position.y = tcp_xy[1] - 0.070 * axis[1]
         self.run_trajectory(stage, self.cartesian_plan(stage, waypoint))
 
-    def straight_transfer(self, stage, x, y, z, yaw, allow_half_turn=True):
+    def straight_transfer(self, stage, x, y, z, yaw, allow_half_turn=True,
+                          descent_z=None, max_travel=None):
         # Keep the clearance height and evaluate both equivalent cup
         # directions by joint travel, even if one turns the tool farther.
         try:
@@ -492,19 +498,27 @@ class VacuumPick(Node):
             goal = goal_constraints(x, y, z, direction)
             waypoint = goal.position_constraints[0].constraint_region.primitive_poses[0]
             try:
-                paths.append(self.cartesian_plan(stage, waypoint))
+                path = self.cartesian_plan(stage, waypoint)
             except CartesianPlanningError as error:
                 self.get_logger().info(str(error))
+                continue
+            if max_travel is not None and self.joint_travel(path) > max_travel:
+                continue
+            if descent_z is not None and not self.can_descend(path, descent_z):
+                continue
+            paths.append(path)
         if not paths:
             return False
-        trajectory = min(paths, key=self.wrist_travel)
+        trajectory = min(paths, key=self.joint_travel if max_travel is not None else self.wrist_travel)
+        if max_travel is not None:
+            self.get_logger().info(f"{stage}: selected path travel {self.joint_travel(trajectory):.2f} rad")
         self.get_logger().info(f"{stage}: executing straight path at clearance height")
         try:
             self.run_trajectory(stage, trajectory)
         except TrajectoryTrackingError as error:
             # Replan from the measured pose if the controller aborted the
             # straight move while the carton is still attached.
-            self.get_logger().warning(f"{error} Using the joint-space transfer.")
+            self.get_logger().warning(str(error))
             return False
         return True
 
@@ -839,7 +853,8 @@ class VacuumPick(Node):
         try:
             self.update_collision_scene(slot)
             self.feedback(goal, "WAIT_INTERCEPT")
-            self.move("approach", x, y, z + 0.12, yaw, front_pick=True)
+            self.move("approach", x, y, z + 0.12, yaw, front_pick=True,
+                      stop_on_tracking_error=True)
             if preview:
                 # Leave the arm above the selected carton for visual inspection.
                 response.success = True
@@ -849,71 +864,45 @@ class VacuumPick(Node):
             if observed_slot != slot:
                 raise RuntimeError("The carton at the pick station changed during approach.")
             self.feedback(goal, "SYNC_DESCEND")
-            try:
-                self.vertical("descend", z + SUCTION_GAP, (x, y))
-            except CartesianPlanningError:
-                # Try a collision-checked intermediate pose instead of
-                # executing a partially planned descent.
-                self.move("align above carton", x, y, z + 0.06, yaw, front_pick=True)
-                self.vertical("descend", z + SUCTION_GAP, (x, y))
+            self.vertical("descend", z + SUCTION_GAP, (x, y))
             self.verify_contact(x, y, z)
             self.feedback(goal, "CLOSE")
             self.set_vacuum(slot, True)
             self.update_collision_scene(slot, attached=True)
             self.feedback(goal, "LIFT")
-            # One vertical stroke replaces the stop between two lift stages.
-            # Side pallets use the lower clearance height; rear pallets keep
-            # the full-height detour and all transfers keep the height constraint.
-            try:
-                self.vertical("lift clear of queue", transfer_z)
-            except CartesianPlanningError:
-                self.vertical("lift", z + 0.15)
-                self.vertical("raise above queue", transfer_z)
+            self.vertical("lift clear of queue", transfer_z)
             self.feedback(goal, "MOVE")
+            max_travel = {"red_5": 3.0, "green": GREEN_FIRST_TRANSFER_LIMIT}.get(slot)
             if rear_pallet:
-                # Reach the rear pallets around the arm's left/right side.
-                # Splitting the sweep lets each plan choose a valid wrist
-                # configuration without dropping below the transfer height.
-                side_y = math.copysign(0.58, PALLETS[color][1])
+                # Preserve the assigned side and clearance on the way behind the arm.
+                side_y = math.copysign(0.58, self.pallets[color][1])
                 side_yaw = self.rear_waypoint_yaw(side_y, place_yaw)
-                # The green-side diagonal keeps the same clearance and
-                # avoids sampling a large joint sweep merely to reach the side.
-                if color != "green" or not self.straight_transfer(
-                    "green side transfer", 0.0, side_y, transfer_z, side_yaw,
-                    allow_half_turn=False,
+                if color == "green":
+                    if not self.straight_transfer(
+                        "green side transfer", 0.0, side_y, transfer_z, side_yaw,
+                        allow_half_turn=False,
+                    ):
+                        raise RuntimeError(f"{slot}: approved straight side transfer unavailable.")
+                else:
+                    self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
+                              side_yaw, keep_above=True, prefer_nearby_ik=True,
+                              stop_on_tracking_error=True)
+            if max_travel is not None:
+                # These two cartons require the approved straight transfer.
+                # Abort with the carton attached if its checks fail.
+                if not self.straight_transfer(
+                    f"{color} short transfer", px, py, transfer_z - 0.03, place_yaw,
+                    descent_z=pallet_approach_z, max_travel=max_travel,
                 ):
-                    try:
-                        self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
-                                  side_yaw, keep_above=True, prefer_nearby_ik=True)
-                    except MotionPlanningError:
-                        self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
-                                  place_yaw, keep_above=True)
-            try:
-                if color != "yellow" or not self.straight_transfer(
-                    "yellow transfer", px, py, transfer_z, place_yaw,
-                ):
-                    # Red's first upper carton uses the same rear route.
-                    # Filter only its endpoint so the following descent stays vertical.
-                    check_descent = color == "green" or slot == "red_5"
-                    self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True,
-                              descent_z=pallet_approach_z if check_descent else None,
-                              prefer_nearby_ik=True)
-            except MotionPlanningError as error:
-                # Use a lower waypoint above the extended deck when the
-                # fixed-height corridor cannot reach its far slot. All carton
-                # and pallet collisions still apply to the full new trajectory.
-                self.get_logger().warning(f"{error} Replanning to the extended deck.")
-                self.move("transfer to extended deck", px, py, 0.82, place_yaw, prefer_nearby_ik=True)
-            try:
-                self.vertical("lower above pallet", pallet_approach_z)
-            except CartesianPlanningError as error:
-                # A high transfer can finish on a wrist configuration that
-                # cannot follow the full vertical path to the rear pallets.
-                # Plan to a new pose above the deck with the carton attached
-                # and the collision scene still active.
-                self.get_logger().warning(f"{error} Replanning above the {color} pallet.")
-                self.move("realign above pallet", px, py, pallet_approach_z, place_yaw,
-                          prefer_nearby_ik=True)
+                    raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
+            elif color == "yellow":
+                if not self.straight_transfer("yellow transfer", px, py, transfer_z, place_yaw):
+                    raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
+            else:
+                self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True,
+                          descent_z=pallet_approach_z if color == "green" else None,
+                          prefer_nearby_ik=True, stop_on_tracking_error=True)
+            self.vertical("lower above pallet", pallet_approach_z)
             self.feedback(goal, "PLACE")
             self.vertical("place", place_z)
             self.feedback(goal, "OPEN")
@@ -924,11 +913,7 @@ class VacuumPick(Node):
             # exceed the wrist's available range. The next approach is
             # planned independently against the now-placed carton.
             self.feedback(goal, "RETURN")
-            try:
-                self.vertical("retreat", pallet_approach_z)
-            except CartesianPlanningError as error:
-                self.get_logger().warning(f"{error} Replanning retreat from the {color} pallet.")
-                self.move("realign for retreat", px, py, pallet_approach_z, place_yaw)
+            self.vertical("retreat", pallet_approach_z)
             self.update_collision_scene(None)
             self.completed.add(slot)
             response.success = True
