@@ -77,7 +77,7 @@ def goal_constraints(x, y, z, yaw):
 
 def bench_collision_scene(pallets=PALLETS, factory=False):
     scene = ApplyPlanningScene.Request()
-    belt_y, length = (0.50, 4.0) if factory else (3.75, 10.5)
+    belt_y, length = (0.50, 4.0) if factory else (4.125, 11.25)
     objects = [collision_box("conveyor", (0.75, belt_y, 0.50), (0.4, length, 0.1))]
     stands = (-1.25, 0.5, 2.25, 4.15, 6.20)
     for y in stands[:3] if factory else (*stands, 8.35):

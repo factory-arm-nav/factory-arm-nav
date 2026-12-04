@@ -29,13 +29,13 @@
     <!-- TrackController drives the belt in its local +x direction, aligned with world -y. -->
     <model name="conveyor">
       <static>true</static>
-      <pose>0.75 3.75 0.50 0 0 -1.57079632679</pose>
+      <pose>0.75 4.125 0.50 0 0 -1.57079632679</pose>
       <link name="belt">
         <collision name="surface">
-          <geometry><box><size>10.5 0.4 0.1</size></box></geometry>
+          <geometry><box><size>11.25 0.4 0.1</size></box></geometry>
         </collision>
         <visual name="surface_visual">
-          <geometry><box><size>10.5 0.4 0.1</size></box></geometry>
+          <geometry><box><size>11.25 0.4 0.1</size></box></geometry>
           <material><ambient>0.19 0.19 0.19 1</ambient><diffuse>0.19 0.19 0.19 1</diffuse></material>
         </visual>
       </link>
@@ -196,7 +196,7 @@
       </link>
     </model>
     <model name="box_blue">
-      <pose>0.75 0.54 0.611 0 0 1.45</pose>
+      <pose>0.75 0.540 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -210,7 +210,7 @@
       </link>
     </model>
     <model name="box_blue_2">
-      <pose>0.75 0.80 0.611 0 0 1.45</pose>
+      <pose>0.75 0.830 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -224,7 +224,7 @@
       </link>
     </model>
     <model name="box_blue_3">
-      <pose>0.75 1.06 0.611 0 0 1.45</pose>
+      <pose>0.75 1.120 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -238,7 +238,7 @@
       </link>
     </model>
     <model name="box_blue_4">
-      <pose>0.75 1.32 0.611 0 0 1.45</pose>
+      <pose>0.75 1.410 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -252,7 +252,7 @@
       </link>
     </model>
     <model name="box_blue_5">
-      <pose>0.75 1.58 0.611 0 0 1.45</pose>
+      <pose>0.75 1.700 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -266,7 +266,7 @@
       </link>
     </model>
     <model name="box_blue_6">
-      <pose>0.75 1.84 0.611 0 0 1.45</pose>
+      <pose>0.75 1.990 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -280,7 +280,7 @@
       </link>
     </model>
     <model name="box_blue_7">
-      <pose>0.75 2.10 0.611 0 0 1.45</pose>
+      <pose>0.75 2.280 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -294,7 +294,7 @@
       </link>
     </model>
     <model name="box_blue_8">
-      <pose>0.75 2.36 0.611 0 0 1.45</pose>
+      <pose>0.75 2.570 0.611 0 0 1.45</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -308,7 +308,7 @@
       </link>
     </model>
     <model name="box_red">
-      <pose>0.75 2.62 0.611 0 0 1.65</pose>
+      <pose>0.75 2.860 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -322,7 +322,7 @@
       </link>
     </model>
     <model name="box_red_2">
-      <pose>0.75 2.88 0.611 0 0 1.65</pose>
+      <pose>0.75 3.150 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -336,7 +336,7 @@
       </link>
     </model>
     <model name="box_red_3">
-      <pose>0.75 3.14 0.611 0 0 1.65</pose>
+      <pose>0.75 3.440 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -350,7 +350,7 @@
       </link>
     </model>
     <model name="box_red_4">
-      <pose>0.75 3.40 0.611 0 0 1.65</pose>
+      <pose>0.75 3.730 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -364,7 +364,7 @@
       </link>
     </model>
     <model name="box_red_5">
-      <pose>0.75 3.66 0.611 0 0 1.65</pose>
+      <pose>0.75 4.020 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -378,7 +378,7 @@
       </link>
     </model>
     <model name="box_red_6">
-      <pose>0.75 3.92 0.611 0 0 1.65</pose>
+      <pose>0.75 4.310 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -392,7 +392,7 @@
       </link>
     </model>
     <model name="box_red_7">
-      <pose>0.75 4.18 0.611 0 0 1.65</pose>
+      <pose>0.75 4.600 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -406,7 +406,7 @@
       </link>
     </model>
     <model name="box_red_8">
-      <pose>0.75 4.44 0.611 0 0 1.65</pose>
+      <pose>0.75 4.890 0.611 0 0 1.65</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -420,7 +420,7 @@
       </link>
     </model>
     <model name="box_green">
-      <pose>0.75 4.70 0.611 0 0 1.42</pose>
+      <pose>0.75 5.180 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -434,7 +434,7 @@
       </link>
     </model>
     <model name="box_green_2">
-      <pose>0.75 4.96 0.611 0 0 1.42</pose>
+      <pose>0.75 5.470 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -448,7 +448,7 @@
       </link>
     </model>
     <model name="box_green_3">
-      <pose>0.75 5.22 0.611 0 0 1.42</pose>
+      <pose>0.75 5.760 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -462,7 +462,7 @@
       </link>
     </model>
     <model name="box_green_4">
-      <pose>0.75 5.48 0.611 0 0 1.42</pose>
+      <pose>0.75 6.050 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -476,7 +476,7 @@
       </link>
     </model>
     <model name="box_green_5">
-      <pose>0.75 5.74 0.611 0 0 1.42</pose>
+      <pose>0.75 6.340 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -490,7 +490,7 @@
       </link>
     </model>
     <model name="box_green_6">
-      <pose>0.75 6.00 0.611 0 0 1.42</pose>
+      <pose>0.75 6.630 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -504,7 +504,7 @@
       </link>
     </model>
     <model name="box_green_7">
-      <pose>0.75 6.26 0.611 0 0 1.42</pose>
+      <pose>0.75 6.920 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -518,7 +518,7 @@
       </link>
     </model>
     <model name="box_green_8">
-      <pose>0.75 6.52 0.611 0 0 1.42</pose>
+      <pose>0.75 7.210 0.611 0 0 1.42</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -532,7 +532,7 @@
       </link>
     </model>
     <model name="box_yellow">
-      <pose>0.75 6.78 0.611 0 0 1.71</pose>
+      <pose>0.75 7.500 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -546,7 +546,7 @@
       </link>
     </model>
     <model name="box_yellow_2">
-      <pose>0.75 7.04 0.611 0 0 1.71</pose>
+      <pose>0.75 7.790 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -560,7 +560,7 @@
       </link>
     </model>
     <model name="box_yellow_3">
-      <pose>0.75 7.30 0.611 0 0 1.71</pose>
+      <pose>0.75 8.080 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -574,7 +574,7 @@
       </link>
     </model>
     <model name="box_yellow_4">
-      <pose>0.75 7.56 0.611 0 0 1.71</pose>
+      <pose>0.75 8.370 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -588,7 +588,7 @@
       </link>
     </model>
     <model name="box_yellow_5">
-      <pose>0.75 7.82 0.611 0 0 1.71</pose>
+      <pose>0.75 8.660 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -602,7 +602,7 @@
       </link>
     </model>
     <model name="box_yellow_6">
-      <pose>0.75 8.08 0.611 0 0 1.71</pose>
+      <pose>0.75 8.950 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -616,7 +616,7 @@
       </link>
     </model>
     <model name="box_yellow_7">
-      <pose>0.75 8.34 0.611 0 0 1.71</pose>
+      <pose>0.75 9.240 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
@@ -630,7 +630,7 @@
       </link>
     </model>
     <model name="box_yellow_8">
-      <pose>0.75 8.60 0.611 0 0 1.71</pose>
+      <pose>0.75 9.530 0.611 0 0 1.71</pose>
       <link name="carton">
         <inertial>
           <mass>1</mass>
