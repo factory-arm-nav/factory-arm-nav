@@ -67,6 +67,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("factory_mode", default_value="false"),
         DeclareLaunchArgument("world_name", default_value="sorting_bench"),
+        DeclareLaunchArgument("world_file", default_value=str(share / "worlds/sorting_bench.sdf")),
         DeclareLaunchArgument("gui", default_value="false"),
         DeclareLaunchArgument("rviz", default_value="false", description="Open RViz MotionPlanning"),
         DeclareLaunchArgument("arm_speed", default_value="0.42"),
@@ -78,6 +79,7 @@ def generate_launch_description():
             condition=UnlessCondition(LaunchConfiguration("factory_mode")),
             launch_arguments={
                 "gui": LaunchConfiguration("gui"),
+                "world_file": LaunchConfiguration("world_file"),
                 "belt_speed": LaunchConfiguration("belt_speed"),
                 "auto_conveyor": LaunchConfiguration("auto_conveyor"),
                 "wait_for_arm": LaunchConfiguration("vacuum_pick"),
@@ -115,7 +117,7 @@ def generate_launch_description():
         Node(
             package="sorting_vision", executable="bench_markers.py", output="screen",
             condition=IfCondition(rviz),
-            parameters=[{"world_file": str(share / "worlds/sorting_bench.sdf")}],
+            parameters=[{"world_file": LaunchConfiguration("world_file")}],
         ),
         Node(
             package="ros_gz_bridge", executable="parameter_bridge",

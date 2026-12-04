@@ -185,8 +185,38 @@ ros2 run sorting_vision verify_week1.py --resume
 ros2 service call /sorting_vacuum_pick/check_belt_sync std_srvs/srv/Trigger '{}'
 ```
 
-현재 정지 픽은 Gazebo 논리 카메라의 상자 자세를 사용한다. RGB 비전 좌표를 바로 사용하는 정지 픽과
-HSV·YOLO-OBB·YOLO+HSV 동일 데이터 비교는 별도 검증이 필요하다.
+이 서비스 기반 시험의 정지 픽은 Gazebo 논리 카메라의 상자 자세를 사용한다.
+RGB 검출을 픽 요청에 쓰는 시험은 아래 절차로 실행한다.
+
+### RGB 검출로 정지 픽 요청 검증
+
+분리된 Gazebo 벤치에서 회전된 파랑·빨강·초록·노랑 상자를 한 개씩 픽 스테이션에 보낸다.
+시험 월드는 원본 벤치 파일을 복사해 상자 간격을 벌리고, 다른 상자들은 작업 구역 밖에 둔다.
+팔 동작은 기존 `/arm/pick_place` 액션을 통해 실행한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-up-to sorting_vision
+source install/setup.bash
+mkdir -p experiments/rgb_pick
+ros2 run sorting_vision verify_rgb_pick.py --make-world \
+  src/sorting_vision/worlds/sorting_bench.sdf experiments/rgb_pick/four_cartons.sdf
+export ROS_DOMAIN_ID=176 GZ_PARTITION=sorting_rgb_trial
+ros2 launch sorting_vision sorting_arm_bench.launch.py \
+  world_file:="$PWD/experiments/rgb_pick/four_cartons.sdf" belt_speed:=0.10
+```
+
+두 번째 터미널에서 같은 ROS 환경과 두 환경 변수를 설정한다. 벤치가 시작하자마자 검증 노드를 실행해 첫 상자 관측을 놓치지 않는다. 출력 파일은 새 경로를 사용한다.
+
+```bash
+ros2 run sorting_vision verify_rgb_pick.py --report experiments/rgb_pick/trial.jsonl
+```
+
+픽 요청에는 RGB의 색·ID·x·z·yaw를 사용한다. 카메라 시야 밖의 정지 지점은 기존 정지 센서의 작동 경계에 대응하는 고정 `y=0.10 m`로 투영한다. Gazebo 실제 위치와 yaw는 오차 기록과 최종 적재 검증에 사용한다. 팔 서버는 기존 방식으로 최종 흡착 정렬을 수행한다. 검증기는 색별 첫 칸의 중심과 단 높이를 확인한다.
+
+한 색만 분리해 원인을 확인하려면 월드 생성과 검증 명령에 모두 `--color red`처럼 색을 지정한다. 새 월드와 보고서 경로를 사용하고, 이전 벤치를 종료한 뒤 새 벤치를 띄운다.
+
+Gazebo 검증에서 네 색 각각의 첫 칸 적재를 확인했다. RGB 요청의 위치 오차는 9.52~14.97 mm, 각도 오차는 최대 0.013°였다. 첫 연속 시험에서 파랑 적재 후 빨강은 팔레트 위 하강 경로 계산이 중단됐으며, 새 벤치에서 빨강 단독 적재는 통과했다. 상세 결과는 로컬 `experiments/rgb_pick/RESULTS.md`에 있다.
 
 ### 팀 ROS 인터페이스 연동
 

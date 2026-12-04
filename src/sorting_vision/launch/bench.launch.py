@@ -13,19 +13,20 @@ def generate_launch_description():
     gui = LaunchConfiguration("gui")
     auto = LaunchConfiguration("auto_conveyor")
     return LaunchDescription([
+        DeclareLaunchArgument("world_file", default_value=world),
         DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("wait_for_arm", default_value="false"),
         DeclareLaunchArgument("auto_conveyor", default_value="false"),
         DeclareLaunchArgument("gui", default_value="false", description="Open the Gazebo 3D window"),
         ExecuteProcess(
-            cmd=["gz", "sim", "-r", world],
+            cmd=["gz", "sim", "-r", LaunchConfiguration("world_file")],
             condition=IfCondition(gui),
             additional_env={"QT_QPA_PLATFORM": "xcb", "LIBGL_ALWAYS_SOFTWARE": "1"},
             output="screen",
         ),
         DeclareLaunchArgument("render_flag", default_value="--headless-rendering"),
         ExecuteProcess(
-            cmd=["gz", "sim", "-s", "-r", LaunchConfiguration("render_flag"), world],
+            cmd=["gz", "sim", "-s", "-r", LaunchConfiguration("render_flag"), LaunchConfiguration("world_file")],
             condition=UnlessCondition(gui),
             output="screen",
         ),
