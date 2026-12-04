@@ -40,7 +40,47 @@ ros2 topic pub --once /conveyor/cmd_vel std_msgs/msg/Float64 '{data: 0.0}'
 1. UR10e·MoveIt의 추적 구간 양 끝과 뒤 팔레트 최원거리 칸 도달을 확인한다. 빈 손으로 −y 방향 0.1 m/s 동기 궤적도 측정한다.
 2. 4컵 진공 그리퍼로 1 kg 상자를 윗면에서 집어 0.5 m 운반하고 놓는 동작을 20회 반복한다. 성공 횟수와 운반 중 낙하·위치 변화를 기록한다.
 3. 수동 좌표로 정지 픽 한 번을 완주한 뒤 비전 좌표를 사용해 회전된 4색 상자를 각 팔레트에 배치한다.
-4. Gazebo 촬영 자료와 실제 위치·yaw를 저장한다. HSV, 4색 YOLO-OBB, 상자 검출 YOLO+HSV를 같은 테스트셋에서 평가하고 D-106 결과를 기록한다.
+4. 아래 D-106 비교에서 조명 외의 강건성 조건과 연속 추적·ROS 발행 지연을 검증하고 최종 결과를 기록한다.
+
+## D-106 비전 모델 비교
+
+상단 카메라의 원본 RGB와 Gazebo 상자 모델의 실제 위치·yaw를 함께 저장한다. 상자 윗면 네 모서리가 화면에 들어온 경우만 정답으로 저장하고, 카메라 중앙 구간의 상자에 대해 색·위치·각도 오차를 비교한다. 세 후보 모두 같은 PNG와 정답을 사용한다.
+
+1. 별도 ROS 도메인과 Gazebo 파티션에서 위의 `bench.launch.py`를 켠다. 자동 컨베이어는 기본값인 `false`로 둔다.
+2. 같은 환경을 설정한 두 번째 터미널에서 아래 명령을 실행한다. 캡처가 RGB와 Gazebo 자세를 수신하면 벨트를 0.10 m/s로 움직인다. `capture`의 대상 폴더는 새 경로여야 한다. 다음 촬영 전 벤치를 다시 띄워 상자의 초기 위치를 복원한다.
+
+   ```bash
+   ros2 run sorting_vision compare_vision.py capture experiments/d106/test --duration 95 --interval 0.9
+   ros2 run sorting_vision compare_vision.py hsv experiments/d106/test
+   ros2 run sorting_vision compare_vision.py hsv-belt experiments/d106/test
+   ```
+
+3. 조건을 나눠 별도로 촬영한 `train`, `val`, `robust` 폴더를 같은 루트에 두고 `prepare`를 실행한다. `obb`에는 색 클래스와 회전 박스, `hybrid`에는 상자 한 클래스의 축 정렬 박스 라벨을 생성한다. 학습은 `train`, 체크포인트 선택은 `val`을 사용한다. 최종 평가에는 `test`와 `robust`를 사용한다.
+
+   ```bash
+   ros2 run sorting_vision compare_vision.py prepare experiments/d106
+   ```
+
+4. YOLO 평가에는 ROS Python 패키지를 볼 수 있는 별도 가상환경과 Ultralytics CPU 환경이 필요하다. 아래는 가중치를 `experiments/d106/training` 아래에 저장하고 320 입력으로 학습한 경우다. 다른 입력 크기로 학습했다면 `--imgsz`에 그 크기를 지정한다.
+
+   ```bash
+   python src/sorting_vision/scripts/compare_vision.py hybrid experiments/d106/test \
+     --weights experiments/d106/training/hybrid/weights/best.pt
+   python src/sorting_vision/scripts/compare_vision.py obb experiments/d106/test \
+     --weights experiments/d106/training/obb/weights/best.pt
+   ```
+
+각 촬영 폴더의 `*_metrics.json`에서 검출 누락, 색 혼동, 평균·최대 위치 및 각도 오차, CPU 검출 시간을 확인한다. 정확도 분모는 해당 구간의 전체 정답 상자 관측 건수이며, 누락은 오답으로 계산한다. 검출 시간은 이미지를 메모리에 읽어 둔 상태에서 측정한다. D-106의 ROS 촬영→발행 지연과 추적 ID는 온라인 시험에서 별도로 측정한다.
+
+2026-12-04 Gazebo 1차 비교는 학습 263장, 검증 60장, 기본 시험 96장, 어두운 조명 시험 94장으로 수행했다. 아래 쌍은 기본 조명 / 어두운 조명 순서다.
+
+| 후보 | 색 정확도 | 평균 위치 오차 | 평균 각도 오차 | 오검출 |
+|---|---:|---:|---:|---:|
+| HSV | 100% / 100% | 5.11 / 5.21 mm | 0.01 / 0.01° | 96 / 94 |
+| YOLO+HSV | 100% / 100% | 4.81 / 4.91 mm | 0.01 / 0.06° | 0 / 0 |
+| YOLO-OBB | 91.33% / 95.41% | 8.51 / 6.48 mm | 11.51 / 14.02° | 4 / 13 |
+
+HSV의 오검출 190건은 모두 벨트 밖의 같은 파란 팔레트였다. 분석용 `hsv-belt`에서 검출 중심을 벨트 폭(x=0.55~0.95 m)으로 제한하니 두 시험 모두 196/196, 오검출 0건이었다. 이 구성을 우선 검증 후보로, YOLO+HSV를 대안으로 둔다. 최종 채택을 위해 가림·새 방해물·광원 방향 변경과 연속 추적, ROS 발행 지연을 검증한다. 원본 영상과 상세 결과는 로컬 `experiments/d106`에 저장했다.
 
 ## UR10e 4컵 진공 그리퍼 미리보기
 
