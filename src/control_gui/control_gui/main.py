@@ -24,12 +24,12 @@ from factory_gui_common.ros_qt_bridge import RosQtBridge
 from PySide6.QtCore import QElapsedTimer, Qt, QTimer
 from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QGridLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QListWidget, QMainWindow, QPushButton, QRadioButton, QTabWidget,
-                               QVBoxLayout, QWidget)
+                               QLabel, QListWidget, QMainWindow, QMessageBox, QPushButton, QRadioButton,
+                               QTabWidget, QVBoxLayout, QWidget)
 
 from control_gui.commander import ForkliftCommander
 from control_gui.map_view import MapView
-from control_gui.sim_process import LOG_DIR, SimProcess
+from control_gui.sim_process import LOG_DIR, SimProcess, find_external, stop_external
 
 COLORS = [('BLUE', '파랑', '#1f5fd1'), ('RED', '빨강', '#d62b2b'), ('GREEN', '초록', '#2e9b3c'),
           ('YELLOW', '노랑', '#e0b400')]   # Inventory.counts 순서와 같음
@@ -84,6 +84,8 @@ class ControlWindow(QMainWindow):
         self.dest = destinations(self.zone)
         self.cmd = ForkliftCommander(bridge)
         self.sim = SimProcess()
+        self._external = []            # 다른 곳(터미널 등)에서 띄운 우리 시뮬레이션 [(pid, pgid, 설명)]
+        self._ext_stopping = False     # 그것을 끄는 중
         self._pose = None
         shapes, walkers = load_layout()
         self.map_view = MapView(self.zone, shapes, walkers, room_bounds(shapes), load_photo())
@@ -303,7 +305,7 @@ class ControlWindow(QMainWindow):
         self.btn_sim_stop = QPushButton('종료')
         self.btn_sim_start.clicked.connect(lambda: self._sim_start())
         self.btn_sim_restart.clicked.connect(self._sim_restart)
-        self.btn_sim_stop.clicked.connect(lambda: self._sim_stop())
+        self.btn_sim_stop.clicked.connect(self._on_sim_stop_clicked)
         g.addWidget(self.btn_sim_start, 2, 0)
         g.addWidget(self.btn_sim_restart, 2, 1)
         g.addWidget(self.btn_sim_stop, 2, 2)
@@ -314,8 +316,8 @@ class ControlWindow(QMainWindow):
         v.addWidget(box)
 
         note = QLabel('• 사람 포함·Gazebo 창 설정은 시작할 때 정해집니다. 바꾸면 [다시 시작]을 누르세요.\n'
-                      '• 터미널 등 다른 곳에서 띄운 시뮬레이션도 화면에는 그대로 나오지만,\n'
-                      '  [종료]로는 끌 수 없습니다(띄운 곳에서 끄세요).\n'
+                      '• 터미널 등 다른 곳에서 띄운 시뮬레이션도 [종료]로 끌 수 있습니다.\n'
+                      '  관제 GUI가 그 실행 안에서 떠 있었다면 GUI 창도 같이 닫힙니다.\n'
                       f'• 실행 기록: {LOG_DIR}/sim.log')
         note.setWordWrap(True)
         note.setStyleSheet('color: #555;')
@@ -395,6 +397,34 @@ class ControlWindow(QMainWindow):
         self._set_drive_enabled(False)
         self._refresh_sim_state()
 
+    def _on_sim_stop_clicked(self):
+        """[종료]: GUI가 켠 시뮬레이션이면 바로 끄고, 다른 곳에서 띄운 것이면 확인한 뒤 그 실행 전체를 끈다."""
+        if self.sim.running:
+            self._sim_stop()
+            return
+        ext = find_external(exclude_pgids=self._own_pgids())
+        if not ext:
+            self._refresh_sim_state()
+            return
+        with_gui = os.getpgid(0) in {pgid for _, pgid, _ in ext}
+        msg = ('다른 곳(터미널 등)에서 띄운 시뮬레이션을 끕니다.\n\n'
+               + '\n'.join(f'• {desc} (PID {pid})' for pid, _, desc in ext)
+               + ('\n\n관제 GUI도 이 실행 안에서 떠 있어서 같이 닫힙니다.' if with_gui else ''))
+        if QMessageBox.question(self, '시뮬레이션 종료', msg) != QMessageBox.Yes:
+            return
+        self.cmd.cancel()
+        for pgid in {pgid for _, pgid, _ in ext}:
+            stop_external(pgid)
+        self._ext_stopping = True
+        self._nav_ready = False
+        self._set_drive_enabled(False)
+        self._clear_robot_display()
+        self._refresh_sim_state()
+
+    def _own_pgids(self):
+        """GUI가 직접 켠 시뮬레이션의 프로세스 그룹 (외부 목록에서 뺌)."""
+        return {self.sim._proc.pid} if self.sim._proc is not None else set()
+
     def _sim_stop(self, then=None):
         """백그라운드에서 끄고(10초 남짓), 다 꺼지면 then()을 화면 스레드에서 실행."""
         self.cmd.cancel()
@@ -446,16 +476,28 @@ class ControlWindow(QMainWindow):
         if then is not None:
             then()          # 다시 시작: 다 꺼진 뒤 시작
             return
+        # 다른 곳에서 띄운 시뮬레이션 찾기 (/proc 읽기, 1초에 한 번이라 부담 작음)
+        self._external = [] if self.sim.running else find_external(exclude_pgids=self._own_pgids())
+        if self._ext_stopping:
+            if self._external:
+                self.lbl_sim.setText('상태: 다른 곳에서 띄운 시뮬레이션을 끄는 중… (10초쯤 걸림)')
+                for b in (self.btn_sim_start, self.btn_sim_stop, self.btn_sim_restart):
+                    b.setEnabled(False)
+                return
+            self._ext_stopping = False
         if self.sim.running:
             opts = ', '.join(t for t, on in (('사람 3명', self.sim.with_person), ('Gazebo 창', self.sim.gazebo_window)) if on)
             state = '준비됨 (Nav2 연결)' if self._nav_ready else '켜는 중… (10초쯤 걸림)'
             self.lbl_sim.setText(f"상태: {state}{' — ' + opts if opts else ''}")
+        elif self._external:
+            self.lbl_sim.setText('상태: 다른 곳(터미널 등)에서 띄운 시뮬레이션에 연결됨 — '
+                                 + ', '.join(desc for _, _, desc in self._external))
         elif self._nav_ready:
             self.lbl_sim.setText('상태: 다른 곳(터미널 등)에서 띄운 시뮬레이션에 연결됨')
         else:
             self.lbl_sim.setText('상태: 꺼짐')
-        self.btn_sim_start.setEnabled(not self.sim.running)
-        self.btn_sim_stop.setEnabled(self.sim.running)
+        self.btn_sim_start.setEnabled(not self.sim.running and not self._external)
+        self.btn_sim_stop.setEnabled(self.sim.running or bool(self._external))
         self.btn_sim_restart.setEnabled(self.sim.running)
 
     # ================= 상태 표시 =================
