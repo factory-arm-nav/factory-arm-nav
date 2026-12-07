@@ -26,9 +26,10 @@ pallets:
     aisle: back
 
 # 팔레트 모델 이름 규칙 (DECISION D-107 규칙 4): pallet_<색 소문자>_<세대>
-# 세대 0은 world에 처음부터 있고, 반출 후 스폰되는 새 팔레트가 세대 1.
+# 세대 0은 world에 처음부터 있고, 반출 후 스폰되는 새 팔레트가 세대 1, 2, 3 → 색마다 3번까지 반출 가능.
+# 지게차 URDF의 DetachableJoint 플러그인 수(색 4 × 세대)와 맞출 것 (2 → 4로 늘림, D-121)
 pallet_name_format: "pallet_{color}_{gen}"
-max_generations: 2
+max_generations: 4
 
 outbound:
   # 출고장 4칸: 서쪽 벽(x = −10) 앞. 팔레트를 내려놓을 중심, 지게차는 −x 방향으로 들어감

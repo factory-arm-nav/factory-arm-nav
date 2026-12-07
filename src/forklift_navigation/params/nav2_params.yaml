@@ -1,6 +1,6 @@
 # Nav2 설정: nav2_bringup 기본값(Jazzy)을 복사한 뒤 지게차용으로 바꾼 줄에 '# [지게차]' 표시
 # 원본: /opt/ros/jazzy/share/nav2_bringup/params/nav2_params.yaml
-# 다음 단계에서 바꿀 것: 지역 제어기 MPPI → Regulated Pure Pursuit (DECISION D-107)
+# 지역 제어기는 MPPI → Regulated Pure Pursuit로 바꿨음 (DECISION D-107, 2026-12-01)
 
 amcl:
   ros__parameters:
@@ -20,7 +20,7 @@ amcl:
     laser_max_range: 100.0
     laser_min_range: -1.0
     laser_model_type: "likelihood_field"
-    max_beams: 60
+    max_beams: 90                   # [지게차] 60 → 90: 진행 방향 오차 줄이기 (D-121, 2026-12-07 측정)
     max_particles: 2000
     min_particles: 500
     odom_frame_id: "odom"
@@ -34,8 +34,8 @@ amcl:
     sigma_hit: 0.2
     tf_broadcast: true
     transform_tolerance: 1.0
-    update_min_a: 0.2
-    update_min_d: 0.25
+    update_min_a: 0.1               # [지게차] 0.2 → 0.1 rad
+    update_min_d: 0.1               # [지게차] 0.25 → 0.1 m: 1.0 m/s에서 0.25초마다 갱신 (전에는 0.25 m마다)
     z_hit: 0.5
     z_max: 0.05
     z_rand: 0.5
@@ -125,7 +125,7 @@ controller_server:
       # 회전: 경로 방향과 45° 넘게 어긋나면 먼저 제자리 회전, 도착하면 목표 방향으로 회전
       use_rotate_to_heading: true
       rotate_to_heading_min_angle: 0.785
-      rotate_to_heading_angular_vel: 0.8   # [지게차] 0.6 → 0.8. 포크 끝(반경 1.14 m) 속도 약 0.9 m/s (D-117)
+      rotate_to_heading_angular_vel: 0.8   # [지게차] 0.6 → 0.8. 외곽 모서리(반경 1.14 m) 속도 약 0.9 m/s (D-117)
       max_angular_accel: 1.5                # [지게차]
       allow_reversing: false                # use_rotate_to_heading과 같이 쓸 수 없음
       # 충돌 예측: 앞으로 1.5초 동안 갈 길에 장애물이 있으면 멈춤 (외곽 전체로 확인)
@@ -148,12 +148,12 @@ local_costmap:
       width: 5  # [지게차] 외곽이 길어져 3 m → 5 m
       height: 5  # [지게차] 외곽이 길어져 3 m → 5 m
       resolution: 0.05
-      footprint: "[[1.1, 0.3], [1.1, -0.3], [-0.5, -0.3], [-0.5, 0.3]]"  # [지게차] 차체 1.0 × 0.6 m + 포크 0.6 m (뒤 0.5, 앞 1.1)
+      footprint: "[[1.1, 0.3], [1.1, -0.3], [-0.5, -0.3], [-0.5, 0.3]]"  # [지게차] 차체 0.85 × 0.6 m + 포크 0.6 m (뒤 −0.5, 앞 +1.1)
       plugins: ["voxel_layer", "inflation_layer"]
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 1.2  # [지게차] 외곽 외접 반경 1.15 m보다 크게
+        inflation_radius: 1.2  # [지게차] 외곽 외접 반경 1.14 m(모서리 (1.1, ±0.3))보다 크게
       voxel_layer:
         plugin: "nav2_costmap_2d::VoxelLayer"
         enabled: True
@@ -186,7 +186,7 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_link
-      footprint: "[[1.1, 0.3], [1.1, -0.3], [-0.5, -0.3], [-0.5, 0.3]]"  # [지게차] 차체 1.0 × 0.6 m + 포크 0.6 m (뒤 0.5, 앞 1.1)
+      footprint: "[[1.1, 0.3], [1.1, -0.3], [-0.5, -0.3], [-0.5, 0.3]]"  # [지게차] 차체 0.85 × 0.6 m + 포크 0.6 m (뒤 −0.5, 앞 +1.1)
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
@@ -210,7 +210,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 1.2  # [지게차] 외곽 외접 반경 1.15 m보다 크게
+        inflation_radius: 1.2  # [지게차] 외곽 외접 반경 1.14 m(모서리 (1.1, ±0.3))보다 크게
       always_send_full_costmap: True
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.

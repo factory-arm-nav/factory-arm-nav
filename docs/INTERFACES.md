@@ -38,7 +38,7 @@ uint8 LEVEL_INFO=0
 uint8 LEVEL_CAUTION=1
 uint8 LEVEL_DANGER=2
 uint8 level
-string type                     # PERSON_NEAR | PERSON_ON_PATH | PERSON_FALLEN | ESTOP
+string type                     # PERSON_NEAR | PERSON_ON_PATH | PERSON_FALLEN | ESTOP | CAMERA_LOST | MONITOR_LOST
 float32 distance                # [m], 모르면 -1
 string message                  # 화면 표시용 한국어 문장
 ```
@@ -81,12 +81,12 @@ string error                    # PLAN_FAILED | MISSED_WINDOW | GRASP_FAILED | S
 ---
 string stage                    # WAIT_INTERCEPT | SYNC_DESCEND | CLOSE | LIFT | MOVE | PLACE | OPEN | RETURN
 
-# FetchZone.action — 에이전트(업무 화면) → 지게차
+# FetchZone.action — 에이전트(업무 화면)·관제 GUI → 지게차
 string color
 ---
 bool success
-uint32 delivered_count
-string error
+uint32 delivered_count         # /inventory의 그 색 개수. 분류 관리자(/inventory) 연결 전에는 항상 0
+string error                    # 실패 이유 (한국어). 팔레트를 든 뒤 실패하면 "… 이 자리에 내려놓음"이 덧붙음 (D-121)
 ---
 string stage                    # TO_ZONE | ALIGN | LIFT | LEAVE_ZONE | TO_OUTBOUND | DROP | RETURN | PAUSED_SAFETY
 float32 progress                # 0~1
@@ -113,6 +113,8 @@ float32 progress                # 0~1
 | `/world/factory/create` | `ros_gz_interfaces/SpawnEntity` (서비스) | 팔레트 스포너 → Gazebo (ros_gz_bridge) |
 | `/e_stop` | `std_msgs/Bool` (TRANSIENT_LOCAL) | 관제 GUI → twist_mux 잠금·cmd_vel_gate·반출 미션·안전 모니터 (D-119) |
 | `/safety/stop` | `std_msgs/Bool` (TRANSIENT_LOCAL) | 안전 모니터 → cmd_vel_gate(0 보냄)·반출 미션(일시 정지) |
+| `/safety/heartbeat` | `std_msgs/Bool` | 안전 모니터 → cmd_vel_gate. 5 Hz, 1초 끊기면 관문이 정지 (D-121) |
+| `/cmd_vel_gate/blocked` | `std_msgs/Bool` (TRANSIENT_LOCAL) | cmd_vel_gate → 반출 미션(일시 정지). 비상정지·안전 정지·안전 모니터 신호 끊김 중 하나라도 |
 | `/speed_limit` | `nav2_msgs/SpeedLimit` | 안전 모니터 → Nav2 controller (사람 4 m 안 30 %, 0 = 제한 없음) |
 | `cmd_vel_drive` / `cmd_vel_mission` / `cmd_vel_mux` | `geometry_msgs/Twist` | Nav2(collision_monitor) / 반출 미션 → twist_mux → cmd_vel_gate (지게차 내부) |
 | `/cmd_vel` | `geometry_msgs/Twist` | cmd_vel_gate → Gazebo (지게차는 이 노드만 보냄) |

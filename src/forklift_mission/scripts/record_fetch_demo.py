@@ -11,9 +11,17 @@
   python3 src/forklift_mission/scripts/record_fetch_demo.py RED BLUE YELLOW GREEN
   → 4색을 차례로 반출하며 한 편으로 이어 찍음: docs/videos/fetch_all.mp4
     (가까이 카메라는 색마다 그 구역으로 바꿔 넣음)
+
+끝낼 때 (D-121 점검 후 수정)
+  - 반출 서버가 없으면 카메라를 넣기 전에 끝냄 (예전엔 위쪽 카메라가 world에 남았음)
+  - Ctrl+C·오류·kill(SIGTERM)이어도 영상을 닫고(MP4가 깨지지 않게), 진행 중 반출을 취소하고, 넣은 카메라를 지움
+  - 저장 뒤 H.264로 바꿈: OpenCV 기본 mp4v는 PowerPoint·브라우저에서 안 열릴 수 있음.
+    ffmpeg가 필요함 (sudo apt install ffmpeg, 또는 가상환경에 pip install imageio-ffmpeg). 없으면 mp4v 그대로 둠
 """
 import math
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +37,7 @@ from sensor_msgs.msg import Image as RosImage
 from gz.msgs10.image_pb2 import Image
 from gz.transport13 import Node as GzNode
 from rclpy.action import ActionClient
+from rclpy.signals import SignalHandlerOptions
 
 COLORS = [c.upper() for c in sys.argv[1:]] or ['RED']
 WS = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
@@ -74,6 +83,35 @@ def korean_font():
     return None
 
 
+def find_ffmpeg():
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def to_h264(path):
+    """mp4v → H.264(yuv420p). 성공하면 같은 이름으로 바꿔 놓음. ffmpeg가 없거나 실패하면 원본 유지."""
+    exe = find_ffmpeg()
+    if exe is None:
+        print('H.264 변환 건너뜀: ffmpeg 없음 (sudo apt install ffmpeg). 지금 파일은 mp4v라 PowerPoint에서 안 열릴 수 있음')
+        return False
+    tmp = path[:-4] + '_h264.mp4'
+    r = subprocess.run([exe, '-y', '-loglevel', 'error', '-i', path, '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-movflags', '+faststart', tmp],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(tmp):
+        print('H.264 변환 실패 (mp4v 그대로 둠):', r.stderr.strip()[-300:])
+        return False
+    os.replace(tmp, path)
+    print('H.264로 변환함')
+    return True
+
+
 def spawn_close(color):
     (cx, cy, cz), (tx, ty, tz) = CLOSE[color]
     yaw = math.atan2(ty - cy, tx - cx)
@@ -81,7 +119,53 @@ def spawn_close(color):
     spawn('demo_close', cam_sdf('demo_close', '/demo_close', 760, 760, 1.0), cx, cy, cz, pitch, yaw)
 
 
+def spin_until_shutdown(node):
+    try:
+        rclpy.spin(node)
+    except Exception:          # 끝낼 때 rclpy.try_shutdown()이 spin을 깨움
+        pass
+
+
 def main():
+    # kill(SIGTERM)도 Ctrl+C처럼 처리 → 아래 finally에서 정리
+    def on_term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
+    # rclpy가 신호를 가로채 먼저 종료하면 Ctrl+C 뒤 반출 취소를 못 보냄 → 신호는 파이썬이 처리
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node = rclpy.create_node('record_fetch_demo')
+    cli = ActionClient(node, FetchZone, '/forklift/fetch_zone')
+    spin = threading.Thread(target=spin_until_shutdown, args=(node,), daemon=True)
+    spin.start()
+    # 카메라를 넣기 전에 서버부터 확인 (없으면 world에 아무것도 남기지 않고 끝냄)
+    if not cli.wait_for_server(timeout_sec=20):
+        print('반출 미션 서버가 없음')
+        rclpy.try_shutdown()
+        spin.join(2.0)
+        return 1
+
+    run = {'writer': None, 'handle': None, 'spawned': []}
+    try:
+        return record(node, cli, run)
+    except KeyboardInterrupt:
+        print('\n중단됨 (Ctrl+C) → 정리', flush=True)
+        if run['handle'] is not None:
+            run['handle'].cancel_goal_async()          # 지게차는 미션 서버가 그 자리에서 세움(팔레트를 들었으면 내려놓음)
+            time.sleep(0.5)
+        return 130
+    finally:
+        if run['writer'] is not None:
+            run['writer'].release()                    # 이걸 안 하면 MP4 끝부분(목차)이 없어 안 열림
+            print(f'저장: {OUT}', flush=True)
+            to_h264(OUT)
+        for name in run['spawned']:
+            remove(name)
+        # ROS 스레드가 끝난 뒤에 파이썬을 끝냄 (돌던 채로 끝나면 C++ 쪽이 "terminate called"로 죽음, 2026-12-07)
+        rclpy.try_shutdown()
+        spin.join(2.0)
+
+
+def record(node, cli, run):
     from PIL import Image as PILImage, ImageDraw, ImageFont
     font_path = korean_font()
     font = ImageFont.truetype(font_path, 26) if font_path else ImageFont.load_default()
@@ -91,14 +175,8 @@ def main():
     gz = GzNode()
     gz.subscribe(Image, '/demo_top', lambda m: latest.__setitem__('top', m))
     gz.subscribe(Image, '/demo_close', lambda m: latest.__setitem__('close', m))
+    run['spawned'].append('demo_top')
     spawn('demo_top', cam_sdf('demo_top', '/demo_top', 880, 760, 0.9), -2, 0, 21, 1.5708, 0)
-
-    rclpy.init()
-    node = rclpy.create_node('record_fetch_demo')
-    cli = ActionClient(node, FetchZone, '/forklift/fetch_zone')
-    if not cli.wait_for_server(timeout_sec=20):
-        print('반출 미션 서버가 없음')
-        return 1
     safety = {'img': None, 'alerts': []}
 
     def on_pose_img(m):
@@ -111,7 +189,6 @@ def main():
         del safety['alerts'][8:]
     node.create_subscription(RosImage, '/safety/pose_image', on_pose_img, 2)
     node.create_subscription(SafetyAlert, '/safety/alert', on_alert, 10)
-    threading.Thread(target=lambda: rclpy.spin(node), daemon=True).start()
     t0 = time.time()
     while safety['img'] is None and time.time() - t0 < 10:     # 안전 모니터가 있으면 10초 안에 그림이 옴
         time.sleep(0.2)
@@ -119,22 +196,27 @@ def main():
     print('안전 화면:', '켬' if safety_on else '없음 (안전 모니터가 꺼져 있음)', flush=True)
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    writer = None              # 크기는 첫 장을 보고 정함 (위에서 본 사진은 돌리면 가로가 바뀜)
+    writer = None              # 크기는 첫 장을 보고 정함 (위에서 본 사진은 돌리면 가로가 바뀜) → run['writer']에도 둠
     start = time.time()
     frames = 0
     summary = []
     for n, color in enumerate(COLORS, 1):
         latest.pop('close', None)
+        run['spawned'].append('demo_close')
         spawn_close(color)
         t0 = time.time()
         while ('top' not in latest or 'close' not in latest) and time.time() - t0 < 30:
             time.sleep(0.1)
+        if 'top' not in latest or 'close' not in latest:
+            print('카메라 영상이 30초 안에 안 옴 (Gazebo 렌더링 확인)')
+            return 1
         state = {'stage': '준비', 'done': False, 'result': None}
         send = cli.send_goal_async(FetchZone.Goal(color=color),
                                    feedback_callback=lambda m: state.__setitem__('stage', m.feedback.stage))
         while not send.done():
             time.sleep(0.05)
         handle = send.result()
+        run['handle'] = handle if handle.accepted else None
         if not handle.accepted:
             state.update(done=True, result=None)
         else:
@@ -174,8 +256,8 @@ def main():
                        font=font, fill=(120, 230, 120) if r and r.success else (240, 90, 90))
             frame = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
             if writer is None:
-                writer = cv2.VideoWriter(OUT, cv2.VideoWriter_fourcc(*'mp4v'), CAM_HZ * SPEEDUP,
-                                         (frame.shape[1], frame.shape[0]))
+                writer = run['writer'] = cv2.VideoWriter(OUT, cv2.VideoWriter_fourcc(*'mp4v'), CAM_HZ * SPEEDUP,
+                                                         (frame.shape[1], frame.shape[0]))
             writer.write(frame)
             frames += 1
             if state['done']:
@@ -185,18 +267,17 @@ def main():
             if time.time() - m_start > 900:
                 break
             time.sleep(max(0.0, 1.0 / CAM_HZ - (time.time() - tick)))
+        run['handle'] = None
         r = state['result']
         ok = bool(r and r.success)
         summary.append((color, ok, time.time() - m_start - 3.0, '' if ok else (r.error if r else '거절')))
         print(f"  {KR[color]}: {'성공' if ok else '실패 ' + summary[-1][3]}  {summary[-1][2]:.0f}초", flush=True)
         remove('demo_close')
+        run['spawned'].remove('demo_close')
         if not ok:
             break
-    writer.release()
-    remove('demo_top')
-    print(f"저장: {OUT}  ({frames}장, 실제 {time.time() - start:.0f}초 → 영상 {frames / (CAM_HZ * SPEEDUP):.0f}초)")
+    print(f"{frames}장, 실제 {time.time() - start:.0f}초 → 영상 {frames / (CAM_HZ * SPEEDUP):.0f}초")
     print('결과: ' + ', '.join(f"{KR[c]} {'✅' if ok else '❌'} {t:.0f}초" for c, ok, t, _ in summary))
-    rclpy.shutdown()
     return 0 if all(ok for _, ok, _, _ in summary) and len(summary) == len(COLORS) else 1
 
 

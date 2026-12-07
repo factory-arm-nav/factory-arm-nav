@@ -3,7 +3,8 @@
 왼쪽: 공장 지도 (배경: 도면 / 라이다 지도 / Gazebo 사진). 지도를 두 번 누르면 지게차가 그곳으로 간다.
 오른쪽 탭
   상태       : 지게차 위치·위치 추정·미션, 색별 재고, 경보 이력
-  조종       : 목적지 버튼(팔레트 4·출고장 4·대기점), 7곳 순회, 멈춤, 진행 표시, 위치 다시 잡기
+  조종       : 반출 미션(색 4개 버튼·단계·진행률·취소), 목적지 버튼(팔레트 4·출고장 4·대기점), 7곳 순회, 멈춤,
+               진행 표시, 위치 다시 잡기. 반출 미션 중에는(에이전트·터미널이 시작한 것 포함) 목적지 버튼·지도 클릭을 막음
   시뮬레이션 : 시뮬레이션 켜기·끄기 (사람 3명 포함, Gazebo 3D 창)
 아래: 비상정지 — 누르면 /e_stop 잠금(지게차 즉시 정지, 반출 미션은 일시 정지), 다시 누르면 해제 (D-119)
 
@@ -24,7 +25,7 @@ from factory_gui_common.ros_qt_bridge import RosQtBridge
 from PySide6.QtCore import QElapsedTimer, Qt, QTimer
 from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QGridLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QListWidget, QMainWindow, QMessageBox, QPushButton, QRadioButton,
+                               QLabel, QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton,
                                QTabWidget, QVBoxLayout, QWidget)
 
 from control_gui.commander import ForkliftCommander
@@ -35,6 +36,9 @@ COLORS = [('BLUE', '파랑', '#1f5fd1'), ('RED', '빨강', '#d62b2b'), ('GREEN',
           ('YELLOW', '노랑', '#e0b400')]   # Inventory.counts 순서와 같음
 PALLET_BUTTONS = [('BLUE', '파랑'), ('YELLOW', '노랑'), ('RED', '빨강'), ('GREEN', '초록')]
 LEVEL_NAME = {0: '정보', 1: '주의', 2: '위험'}
+STAGE_NAME = {'TO_ZONE': '구역으로 이동', 'ALIGN': '정렬·포크 넣기', 'LIFT': '들기',
+              'LEAVE_ZONE': '구역 빠져나오기·빈 팔레트 스폰', 'TO_OUTBOUND': '출고장으로 이동', 'DROP': '내려놓기',
+              'RETURN': '대기점으로 복귀', 'PAUSED_SAFETY': '안전 정지 — 기다리는 중'}
 PHOTO_DIR = os.path.expanduser('~/.cache/factory_amr_nav')
 BACKGROUNDS = [('plan', '도면'), ('map', '라이다 지도'), ('photo', 'Gazebo 사진')]
 
@@ -87,6 +91,8 @@ class ControlWindow(QMainWindow):
         self._external = []            # 다른 곳(터미널 등)에서 띄운 우리 시뮬레이션 [(pid, pgid, 설명)]
         self._ext_stopping = False     # 그것을 끄는 중
         self._pose = None
+        self._fetch_active = False      # 반출 미션 진행 중 (누가 시작했든)
+        self._fetch_ready = False       # 반출 미션 서버가 떠 있음
         shapes, walkers = load_layout()
         self.map_view = MapView(self.zone, shapes, walkers, room_bounds(shapes), load_photo())
 
@@ -168,6 +174,10 @@ class ControlWindow(QMainWindow):
         self.cmd.nav_finished.connect(self._on_nav_finished)
         self.cmd.nav_server.connect(self._on_nav_server)
         self.cmd.tour_progress.connect(lambda i, n: self.lbl_tour.setText(f'순회 {i}/{n}' if n else ''))
+        self.cmd.fetch_server.connect(self._on_fetch_server)
+        self.cmd.fetch_active.connect(self._on_fetch_active)
+        self.cmd.fetch_feedback.connect(self._on_fetch_feedback)
+        self.cmd.fetch_finished.connect(self._on_fetch_finished)
         self.map_view.goal_clicked.connect(self._on_map_click)
 
         self._sim_timer = QTimer(self)
@@ -236,6 +246,31 @@ class ControlWindow(QMainWindow):
         self.lbl_nav.setStyleSheet('font-weight: bold; color: #c62828;')
         v.addWidget(self.lbl_nav)
 
+        box = QGroupBox('반출 미션 (팔레트 → 출고장 → 대기점)')
+        g = QGridLayout(box)
+        self.fetch_buttons = {}    # 색 키 → 버튼
+        for c, (key, kr) in enumerate(PALLET_BUTTONS):
+            b = QPushButton(f'{kr} 반출')
+            self.fetch_buttons[key] = b
+            b.setStyleSheet(f"color: {dict((k, h) for k, _, h in COLORS)[key]}; font-weight: bold;")
+            b.clicked.connect(lambda _=False, k=key: self.cmd.fetch(k))
+            g.addWidget(b, 0, c)
+        self.lbl_fetch = QLabel('—')
+        self.lbl_fetch.setWordWrap(True)
+        self.bar_fetch = QProgressBar()
+        self.bar_fetch.setRange(0, 100)
+        self.bar_fetch.setValue(0)
+        self.btn_fetch_cancel = QPushButton('반출 취소')
+        self.btn_fetch_cancel.setToolTip('진행 중인 반출 미션을 취소합니다 (에이전트·터미널에서 시작한 것도).\n'
+                                         '팔레트를 들고 있었다면 그 자리에 내려놓습니다.')
+        self.btn_fetch_cancel.clicked.connect(self.cmd.cancel_fetch)
+        self.btn_fetch_cancel.setEnabled(False)
+        g.addWidget(QLabel('단계'), 1, 0)
+        g.addWidget(self.lbl_fetch, 1, 1, 1, 3)
+        g.addWidget(self.bar_fetch, 2, 0, 1, 3)
+        g.addWidget(self.btn_fetch_cancel, 2, 3)
+        v.addWidget(box)
+
         box = QGroupBox('지게차 보내기 (Nav2)')
         g = QGridLayout(box)
         self.dest_buttons = {}     # 목적지 이름 → 버튼 (자동 확인 스크립트가 누를 때도 씀)
@@ -260,9 +295,9 @@ class ControlWindow(QMainWindow):
         b.setToolTip(' → '.join(TOUR))
         b.clicked.connect(lambda: self.cmd.start_tour([(n, *self.dest[n]) for n in TOUR]))
         g.addWidget(b, 2, 3, 1, 2)
-        stop = self.btn_nav_stop = QPushButton('멈춤 (주행 취소)')
+        stop = self.btn_nav_stop = QPushButton('멈춤 (주행·반출 취소)')
         stop.setStyleSheet('font-weight: bold; color: #c62828;')
-        stop.clicked.connect(self.cmd.cancel)
+        stop.clicked.connect(self._on_stop_clicked)
         g.addWidget(stop, 3, 0, 1, 5)
         v.addWidget(box)
 
@@ -340,11 +375,21 @@ class ControlWindow(QMainWindow):
             self.lbl_result.setText(f'{name}: 응답 없음 (Nav2가 준비됐는지 확인)')
             self.lbl_result.setStyleSheet('color: #c62828; font-weight: bold;')
 
+    def _on_stop_clicked(self):
+        """[멈춤]: 반출 미션 중이면 미션을 취소(Nav2 목표는 미션 서버가 냄), 아니면 GUI가 보낸 주행을 취소."""
+        if self._fetch_active:
+            self.cmd.cancel_fetch()
+        self.cmd.cancel()
+
     def _on_map_click(self, x, y):
         # 방향: 지금 위치에서 누른 곳을 바라보게
         yaw = math.atan2(y - self._pose[1], x - self._pose[0]) if self._pose else 0.0
         if not self._nav_ready:
             self.statusBar().showMessage('Nav2가 준비되지 않아 지도 클릭 주행을 할 수 없습니다', 4000)
+            return
+        if self._fetch_active:
+            # 미션 중에 다른 목표를 보내면 미션 서버의 Nav2 목표가 바뀌어 미션이 실패함
+            self.statusBar().showMessage('반출 미션 중이라 지도 클릭 주행을 막았습니다 (먼저 [반출 취소])', 4000)
             return
         self.cmd.clear_tour()
         self._send(f'지도 지점 ({x:.1f}, {y:.1f})', x, y, yaw)
@@ -384,6 +429,37 @@ class ControlWindow(QMainWindow):
         self.lbl_mission.setText('대기' if ok else f'{result}')
         if ok:
             self.lbl_remain.setText('0 m')
+
+    # ================= 반출 미션 =================
+    def _on_fetch_server(self, up):
+        if up != self._fetch_ready:
+            self._fetch_ready = up
+            self._set_drive_enabled(self._nav_ready)
+
+    def _on_fetch_active(self, active):
+        self._fetch_active = active
+        self.btn_fetch_cancel.setEnabled(active)
+        if active:
+            self.cmd.clear_tour()
+            self.lbl_fetch.setStyleSheet('')
+            self.bar_fetch.setValue(0)
+            self.lbl_mission.setText('반출 미션 중')
+        self._set_drive_enabled(self._nav_ready)
+
+    def _on_fetch_feedback(self, stage, progress):
+        name = STAGE_NAME.get(stage, stage)
+        self._set_text(self.lbl_fetch, name)
+        self.lbl_fetch.setStyleSheet('color: #c62828; font-weight: bold;' if stage == 'PAUSED_SAFETY' else '')
+        self.bar_fetch.setValue(int(progress * 100))
+        self.lbl_mission.setText(f'반출: {name}')
+
+    def _on_fetch_finished(self, color, ok, text):
+        kr = dict((k, n) for k, n, _ in COLORS).get(color, '')
+        self.lbl_fetch.setText(f"{kr + ' ' if kr else ''}반출 {text}")
+        self.lbl_fetch.setStyleSheet(f"color: {'#2e7d32' if ok else '#c62828'}; font-weight: bold;")
+        if ok:
+            self.bar_fetch.setValue(100)
+        self.lbl_mission.setText('대기' if ok else f'반출 {text}'[:40])
 
     # ================= 시뮬레이션 =================
     def _sim_start(self, restarting: bool = False):
@@ -454,9 +530,15 @@ class ControlWindow(QMainWindow):
         self._set_drive_enabled(ready)
 
     def _set_drive_enabled(self, ready):
+        # 반출 미션 중에는 목적지·순회·위치 다시 잡기를 막음 (미션의 Nav2 목표·위치 추정을 흔들지 않게)
         for b in list(self.dest_buttons.values()) + [self.btn_tour, self.btn_reloc]:
-            b.setEnabled(ready)
-        if ready:
+            b.setEnabled(ready and not self._fetch_active)
+        for b in self.fetch_buttons.values():
+            b.setEnabled(ready and self._fetch_ready and not self._fetch_active)
+        if ready and self._fetch_active:
+            self.lbl_nav.setText('반출 미션 중 — 목적지 버튼·지도 클릭은 막힘 ([멈춤]이나 [반출 취소]로 취소)')
+            self.lbl_nav.setStyleSheet('font-weight: bold; color: #1565c0;')
+        elif ready:
             self.lbl_nav.setText('Nav2: 준비됨 — 목적지를 누르거나 지도를 두 번 누르세요')
             self.lbl_nav.setStyleSheet('font-weight: bold; color: #2e7d32;')
         elif self.sim.running or self.sim.stopping:

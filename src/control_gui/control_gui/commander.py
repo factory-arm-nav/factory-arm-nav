@@ -1,4 +1,7 @@
-"""지게차 명령: Nav2 목적지 보내기·취소, 순회, 초기 위치 다시 잡기.
+"""지게차 명령: Nav2 목적지 보내기·취소, 순회, 초기 위치 다시 잡기, 반출 미션(FetchZone) 보내기·취소.
+
+반출 미션은 관제 GUI 말고도 에이전트·터미널에서 시작될 수 있다. 그래서 GUI가 보낸 목표만 보지 않고
+액션의 상태·피드백 토픽(/forklift/fetch_zone/_action/status, feedback)을 구독해 누가 시작했든 진행을 보여 준다.
 
 RosQtBridge가 만든 ROS 노드(백그라운드 스레드에서 돎)를 같이 쓴다.
 결과·진행 상황은 Qt 시그널로 화면에 보낸다.
@@ -6,16 +9,23 @@ RosQtBridge가 만든 ROS 노드(백그라운드 스레드에서 돎)를 같이 
 import math
 import time
 
-from action_msgs.msg import GoalStatus
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from action_msgs.srv import CancelGoal
+from factory_interfaces.action import FetchZone
 from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
 from PySide6.QtCore import QObject, Signal
 from rclpy.action import ActionClient
+from rclpy.qos import qos_profile_action_status_default
 
 STATUS_NAME = {GoalStatus.STATUS_SUCCEEDED: '도착', GoalStatus.STATUS_ABORTED: '실패(중단됨)',
                GoalStatus.STATUS_CANCELED: '취소됨'}
+FETCH_ACTION = '/forklift/fetch_zone'
+FETCH_ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING)
+FETCH_END_NAME = {GoalStatus.STATUS_SUCCEEDED: '완료', GoalStatus.STATUS_ABORTED: '실패',
+                  GoalStatus.STATUS_CANCELED: '취소됨'}
 
 
 def _quat(yaw):
@@ -28,6 +38,10 @@ class ForkliftCommander(QObject):
     nav_finished = Signal(str, str)               # 목적지 이름, 결과
     nav_server = Signal(bool)                     # Nav2 주행 준비 여부 (bt_navigator가 '활성' 상태일 때만 True)
     tour_progress = Signal(int, int)              # 현재 번째, 전체
+    fetch_server = Signal(bool)                   # 반출 미션 서버가 떠 있는지
+    fetch_active = Signal(bool)                   # 반출 미션이 진행 중인지 (누가 시작했든)
+    fetch_feedback = Signal(str, float)           # 단계(TO_ZONE …), 진행률 0~1
+    fetch_finished = Signal(str, bool, str)       # 색(GUI가 보낸 것만, 아니면 ''), 성공 여부, 결과 글
 
     def __init__(self, bridge):
         super().__init__()
@@ -38,6 +52,9 @@ class ForkliftCommander(QObject):
         self._goal_name = ''
         self._tour = []
         self._tour_total = 0
+        self._fetch_active = False
+        self._fetch_seen = {}          # goal_id → 마지막 상태 (끝난 것을 한 번만 알리려고)
+        self._fetch_own = {}           # GUI가 보낸 goal_id → 색
 
     def start(self):
         """bridge.start() 다음에 부른다 (노드가 있어야 함)."""
@@ -48,15 +65,27 @@ class ForkliftCommander(QObject):
         # 액션 서버가 '보이기만' 하는 건 준비가 아님(설정 중에도 보임) → bt_navigator 상태가 '활성'인지 물어본다
         self._state_client = n.create_client(GetState, 'bt_navigator/get_state')
         self._state_pending = False
+        self._state_sent = 0.0
         n.create_timer(1.0, self._check_ready)
+        # 반출 미션
+        self._fetch = ActionClient(n, FetchZone, FETCH_ACTION)
+        self._fetch_cancel = n.create_client(CancelGoal, FETCH_ACTION + '/_action/cancel_goal')
+        n.create_subscription(GoalStatusArray, FETCH_ACTION + '/_action/status', self._on_fetch_status,
+                              qos_profile_action_status_default)
+        n.create_subscription(FetchZone.Impl.FeedbackMessage, FETCH_ACTION + '/_action/feedback',
+                              lambda m: self.fetch_feedback.emit(m.feedback.stage, float(m.feedback.progress)), 10)
 
     def _check_ready(self):
+        self.fetch_server.emit(self._fetch.server_is_ready())
         if not (self._client.server_is_ready() and self._state_client.service_is_ready()):
             self.nav_server.emit(False)
             return
-        if self._state_pending:
+        # 답을 기다리는 중이면 건너뛰되, 3초 넘게 답이 없으면 다시 묻는다: 시뮬레이션을 끄는 순간 보낸 질문은
+        # 답이 영영 오지 않아, 그대로 두면 [다시 시작] 뒤 Nav2가 준비돼도 계속 '켜는 중'으로 남음 (2026-12-07 자동 점검)
+        if self._state_pending and time.time() - self._state_sent < 3.0:
             return
         self._state_pending = True
+        self._state_sent = time.time()
         fut = self._state_client.call_async(GetState.Request())
 
         def done(f):
@@ -151,6 +180,52 @@ class ForkliftCommander(QObject):
         name, x, y, yaw = self._tour.pop(0)
         self.tour_progress.emit(self._tour_total - len(self._tour), self._tour_total)
         self.go_to(name, x, y, yaw)
+
+    # ---- 반출 미션 (FetchZone) ----
+    def fetch(self, color: str):
+        """color: BLUE / RED / GREEN / YELLOW. 결과는 fetch_finished로 알림."""
+        if not self._fetch.server_is_ready():
+            self.fetch_finished.emit(color, False, '반출 미션 서버가 없음')
+            return
+        self.cancel()                          # GUI가 보낸 주행·순회가 있으면 먼저 멈춤
+        fut = self._fetch.send_goal_async(FetchZone.Goal(color=color))
+
+        def accepted(f):
+            gh = f.result()
+            if not gh.accepted:
+                self.fetch_finished.emit(color, False, '거절됨 (다른 반출 미션 진행 중이거나 모르는 색)')
+                return
+            self._fetch_own[bytes(gh.goal_id.uuid)] = color
+
+            def done(rf):
+                r = rf.result()
+                ok = r.status == GoalStatus.STATUS_SUCCEEDED and r.result.success
+                text = FETCH_END_NAME.get(r.status, f'상태 {r.status}')
+                if r.result.error:
+                    text += f' — {r.result.error}'
+                self.fetch_finished.emit(color, ok, text)
+            gh.get_result_async().add_done_callback(done)
+        fut.add_done_callback(accepted)
+
+    def cancel_fetch(self):
+        """진행 중인 반출 미션을 모두 취소 (에이전트·터미널이 시작한 것도). goal_id·시각이 0이면 '전부 취소'."""
+        if self._fetch_cancel.service_is_ready():
+            self._fetch_cancel.call_async(CancelGoal.Request())
+
+    def _on_fetch_status(self, msg):
+        active = False
+        for st in msg.status_list:
+            gid = bytes(st.goal_info.goal_id.uuid)
+            if st.status in FETCH_ACTIVE:
+                active = True
+            elif gid not in self._fetch_own and self._fetch_seen.get(gid) in FETCH_ACTIVE:
+                # GUI가 보내지 않은 미션이 끝남 → 결과 글은 모르므로 상태만 알림
+                self.fetch_finished.emit('', st.status == GoalStatus.STATUS_SUCCEEDED,
+                                         FETCH_END_NAME.get(st.status, f'상태 {st.status}'))
+            self._fetch_seen[gid] = st.status
+        if active != self._fetch_active:
+            self._fetch_active = active
+            self.fetch_active.emit(active)
 
     # ---- 위치 다시 잡기 ----
     def set_initial_pose(self, x, y, yaw):

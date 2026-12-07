@@ -19,7 +19,7 @@ ROS 인터페이스
                                                                      모델 이름이 빠져서 gz.transport로 직접 구독
   지게차가 멈췄는지는 Gazebo 실제 위치 변화로 계산 (/odom을 구독하지 않음: 30 Hz마다 Python 실행기가 깨어나 CPU를 씀)
 
-  성능 메모 (2026-12-02 측정): use_sim_time:=true면 /clock(1000 Hz)마다 실행기가 깨어나 CPU 116 %.
+  성능 메모 (2026-12-02 측정): use_sim_time:=true면 /clock(물리 스텝마다, 벽시계로 약 690 Hz = 1000 Hz × 실시간 비율)마다 실행기가 깨어나 CPU 116 %.
   이 노드는 컴퓨터 시계(time.monotonic)만 쓰므로 sim time을 켜지 않는다.
 
 직접 불러 보기

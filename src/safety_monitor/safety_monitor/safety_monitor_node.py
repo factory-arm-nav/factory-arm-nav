@@ -4,7 +4,9 @@
   /scan_filtered (라이다)     ─┼─▶ [이 노드] ─┬─▶ /safety/stop (Bool)        → cmd_vel_gate가 0을 보냄 (정지)
   /e_stop (비상정지 상태)     ─┘              ├─▶ /speed_limit (SpeedLimit)  → Nav2 controller 감속
                                               ├─▶ /safety/alert (SafetyAlert) → 관제 GUI·업무 화면 경보
-                                              └─▶ /safety/pose_image (Image) → 관제 GUI 전방 카메라 (뼈대 그림)
+                                              ├─▶ /safety/pose_image (Image) → 관제 GUI 전방 카메라 (뼈대 그림)
+                                              └─▶ /safety/heartbeat (Bool)   → cmd_vel_gate: 판단할 때마다(5 Hz) 보냄.
+                                                  1초 넘게 끊기면 관문이 지게차를 세움 (이 노드가 죽거나 멈춘 경우, D-121)
 
 판단 (거리는 라이다 기준, 라이다 = 지게차 중심에서 앞 0.37 m)
   정지  DANGER : 경로 위(지게차 폭 ±0.3 m + 여유 0.5 m 안, 앞쪽) 사람이 2.0 m 안, 또는 어디든 1.2 m 안
@@ -17,6 +19,9 @@
                  이미 들어선 뒤에는 이 규칙으로 멈추지 않음(빨리 빠져나감). 걷는 방향을 모르면 지게차 쪽으로 1 m/s로 가정
                  → 첫 시험에서 옆으로 걸어 들어온 사람과 접촉(−25 cm) 2번이 모두 횡단보도였음
   해제: 조건이 1.0초 동안 없으면 (깜빡임 방지)
+  카메라 끊김 CAMERA_LOST (D-121): 영상이 끊기면 사람을 볼 수 없으므로 정지 ("센서가 없으면 멈춤")
+                 기준은 시뮬레이션 시간: 라이다 시각 − 마지막 영상 시각 > 1.0초. 벽시계로 재면 PC가 바빠 시뮬레이션이
+                 느려질 때(실시간 비율 0.34에서 영상 1.6 Hz) 헛정지함 (2026-12-07 시험). 라이다까지 멈추면 벽시계 5초로 판단
 
 거리 재기 (2026-12-02 수정: 처음엔 그 방향 라이다 최솟값 → 오탐 정지 11/12건)
   1) 카메라: 발끝 화소 + 카메라 높이 1.40 m·기울기 0.30 rad → 바닥까지 거리 (약 1.5 m보다 가까우면 발이 화면 밖)
@@ -84,6 +89,8 @@ class SafetyMonitor(Node):
         dp('slow_distance', 4.0)           # [m] → 감속
         dp('slow_percent', 30.0)           # [%] 감속할 때 Nav2 최고 속도 비율
         dp('clear_time', 1.0)              # [s] 조건이 이만큼 없으면 해제
+        dp('camera_timeout', 1.0)          # [s, 시뮬레이션 시간] 라이다는 오는데 영상이 이만큼 늦으면 정지 (카메라 10 Hz)
+        dp('camera_timeout_wall', 5.0)     # [s, 벽시계] 영상이 아예 이만큼 안 오면 정지 (라이다도 멈춘 경우 대비)
         dp('fallen_angle', 60.0)           # [°] 몸통이 세로에서 이만큼 넘게 기울면 쓰러짐
         dp('scan_topic', '/scan_filtered')  # 자기 몸·실은 팔레트를 지운 라이다 (원본 /scan이면 실은 팔레트가 0.3 m로 보임)
         dp('match_tolerance', 0.7)         # [m] 라이다–카메라 거리 차이 허용 (거리의 35 %와 큰 쪽)
@@ -117,6 +124,10 @@ class SafetyMonitor(Node):
         self.bridge = CvBridge()
         self.lock = threading.Lock()
         self.image = None
+        self.last_image_t = 0.0             # 마지막 영상을 받은 시각 (time.monotonic)
+        self.last_image_stamp = None        # 마지막 영상의 시뮬레이션 시각 [s]
+        self.last_scan_stamp = None         # 마지막 라이다의 시뮬레이션 시각 [s]
+        self.cam_lost_active = False
         self.scan = None
         self.e_stop = False
         self.stop_active = False
@@ -129,8 +140,9 @@ class SafetyMonitor(Node):
         self.limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 10)
         self.alert_pub = self.create_publisher(SafetyAlert, '/safety/alert', 10)
         self.img_pub = self.create_publisher(Image, '/safety/pose_image', 2)
+        self.hb_pub = self.create_publisher(Bool, '/safety/heartbeat', 10)
         self.create_subscription(Image, '/forklift/camera/image_raw', self.on_image, qos_profile_sensor_data)
-        self.create_subscription(LaserScan, p('scan_topic'), lambda m: setattr(self, 'scan', m), qos_profile_sensor_data)
+        self.create_subscription(LaserScan, p('scan_topic'), self.on_scan, qos_profile_sensor_data)
         self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
         self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
         self.stop_pub.publish(Bool(data=False))
@@ -142,6 +154,20 @@ class SafetyMonitor(Node):
     def on_image(self, msg):
         with self.lock:
             self.image = msg
+            self.last_image_t = time.monotonic()
+            self.last_image_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def on_scan(self, msg):
+        self.scan = msg
+        self.last_scan_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def camera_lost(self):
+        """영상이 끊겼는지. 시뮬레이션 시간으로 비교하고, 라이다도 안 오면 벽시계로."""
+        if self.last_image_stamp is None:
+            return True                                     # 아직 한 장도 못 받음
+        if self.last_scan_stamp is not None and self.last_scan_stamp - self.last_image_stamp > self.p('camera_timeout'):
+            return True
+        return time.monotonic() - self.last_image_t > self.p('camera_timeout_wall')
 
     def on_estop(self, msg):
         if msg.data == self.e_stop:
@@ -204,11 +230,17 @@ class SafetyMonitor(Node):
 
     # ------------------------------------------------------------------ 한 번 판단
     def step(self):
+        self._step()
+        # 판단을 끝까지 마쳤을 때만 보냄: 추론이 멈추거나 예외로 노드가 죽으면 끊겨 관문이 지게차를 세움
+        self.hb_pub.publish(Bool(data=True))
+
+    def _step(self):
         with self.lock:
             msg, self.image = self.image, None
+            cam_lost = self.camera_lost()
         if msg is None:
             yld = self.crosswalk(self.robot_pose(), [])
-            self.update(yld, yld, [], crosswalk=yld)
+            self.update(yld or cam_lost, yld or cam_lost, [], crosswalk=yld, cam_lost=cam_lost)
             return
         img = self.bridge.imgmsg_to_cv2(msg, 'rgb8')
         h, w = img.shape[:2]
@@ -347,7 +379,7 @@ class SafetyMonitor(Node):
         return bw > bh * 1.3
 
     # ------------------------------------------------------------------ 내보내기
-    def update(self, stop_cond, slow_cond, people, worst=None, crosswalk=False):
+    def update(self, stop_cond, slow_cond, people, worst=None, crosswalk=False, cam_lost=False):
         now = time.monotonic()
         if stop_cond:
             self.last_stop_cond = now
@@ -359,7 +391,8 @@ class SafetyMonitor(Node):
         if stop != self.stop_active:
             self.stop_active = stop
             self.stop_pub.publish(Bool(data=stop))
-            self.get_logger().warn('사람 가까움 → 정지' if stop else '정지 해제')
+            why = '카메라 끊김' if cam_lost else '횡단보도에 사람' if crosswalk else '사람 가까움'
+            self.get_logger().warn(f'{why} → 정지' if stop else '정지 해제')
         if slow != self.slow_active:
             self.slow_active = slow
             lim = SpeedLimit()
@@ -368,6 +401,15 @@ class SafetyMonitor(Node):
             self.limit_pub.publish(lim)
             self.get_logger().info(f'감속 {self.p("slow_percent"):.0f} %' if slow else '감속 해제')
 
+        if cam_lost != self.cam_lost_active:
+            self.cam_lost_active = cam_lost
+            if cam_lost:
+                self.get_logger().error(f'전방 카메라 영상이 끊김 (시뮬레이션 시간 {self.p("camera_timeout"):.1f}초 넘게) → 정지')
+            else:
+                self.get_logger().info('전방 카메라 영상 다시 옴')
+        if cam_lost:
+            self.alert(SafetyAlert.LEVEL_DANGER, 'CAMERA_LOST', -1.0, '전방 카메라 영상 끊김 — 사람을 볼 수 없어 정지')
+            return
         if crosswalk != self.yield_active:
             self.yield_active = crosswalk
             self.get_logger().warn('횡단보도에 사람 → 앞에서 대기' if crosswalk else '횡단보도 비었음 → 진행')

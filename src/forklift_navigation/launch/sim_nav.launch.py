@@ -40,7 +40,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 # 로봇 크기별 코스트맵 설정
-#   forklift : 차체 1.0 × 0.6 m + 포크 0.6 m (뒤 0.5, 앞 1.1). 외접 반경 1.15 m → 팽창 반경 1.2 m
+#   forklift : 차체 0.85 × 0.6 m + 포크 0.6 m (뒤 −0.5, 앞 +1.1). 외접 반경 1.14 m(모서리 (1.1, ±0.3)) → 팽창 반경 1.2 m
 #   turtlebot: TurtleBot3 Waffle 실제 크기(반경 0.22 m). 지도 만들 때 좁은 곳에서도 돌 수 있게
 ROBOT_SIZES = {
     'forklift': {'footprint': '[[1.1, 0.3], [1.1, -0.3], [-0.5, -0.3], [-0.5, 0.3]]',
@@ -189,7 +189,7 @@ def forklift_actions(context, params_file, standby):
                               'use_composition': 'True', 'use_respawn': 'False'}.items()),
         # 팔레트 스포너: 시작하면 지게차에 자동으로 붙은 세대 0 팔레트를 모두 떼고(D-107 규칙 2),
         # /forklift/spawn_pallet 서비스로 빈 팔레트를 만든다. 지게차 모델에 붙이기 플러그인이 있어 항상 필요
-        # use_sim_time은 켜지 않음: /clock(1000 Hz)마다 Python 실행기가 깨어나 CPU 1코어를 씀 (2026-12-02 측정)
+        # use_sim_time은 켜지 않음: /clock(물리 스텝마다: 시뮬레이션 1000 Hz, 벽시계로는 1000 × 실시간 비율, 측정 약 690 Hz)마다 Python 실행기가 깨어나 CPU 1코어를 씀 (2026-12-02 측정)
         Node(package='forklift_mission', executable='pallet_spawner', output='screen'),
         # 라이다 자기 제거: 외곽 안 점을 지운 /scan_filtered → collision_monitor (sim time 안 씀)
         Node(package='forklift_mission', executable='scan_self_filter', output='screen'),
@@ -200,11 +200,13 @@ def forklift_actions(context, params_file, standby):
         Node(package='twist_mux', executable='twist_mux', output='screen',
              parameters=[os.path.join(get_package_share_directory('safety_monitor'), 'config', 'twist_mux.yaml')],
              remappings=[('cmd_vel_out', 'cmd_vel_mux')]),
-        # 마지막 관문: Gazebo로 가는 cmd_vel은 여기서만. 비상정지·안전 정지·입력 끊김이면 0 (sim time 안 씀)
-        Node(package='safety_monitor', executable='cmd_vel_gate', output='screen'),
     ]
+    py = venv_python() if lc('safety').lower() == 'true' else None
+    # 마지막 관문: Gazebo로 가는 cmd_vel은 여기서만. 비상정지·안전 정지·입력 끊김이면 0 (sim time 안 씀)
+    # 안전 모니터를 띄울 때만 그 신호(/safety/heartbeat)를 확인: 1초 끊기면 0 (D-121)
+    actions.append(Node(package='safety_monitor', executable='cmd_vel_gate', output='screen',
+                        parameters=[{'require_heartbeat': py is not None}]))
     if lc('safety').lower() == 'true':
-        py = venv_python()
         if py is None:
             print('[sim_nav] 경고: .venv를 못 찾아 안전 모니터(자세추정)를 띄우지 않음. '
                   '비상정지·collision_monitor(라이다)는 동작함')
