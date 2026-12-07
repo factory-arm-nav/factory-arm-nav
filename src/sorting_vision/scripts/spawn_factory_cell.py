@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from control_msgs.action import FollowJointTrajectory
+from controller_manager_msgs.srv import ListControllers
 import rclpy
 from rclpy.action import ActionClient
 from std_srvs.srv import Trigger
@@ -17,6 +18,31 @@ from gz.msgs10.entity_factory_v_pb2 import EntityFactory_V
 from gz.msgs10.pose_v_pb2 import Pose_V
 from gz.transport13 import Node
 import yaml
+
+
+def wait_for_active_controller(node, controller_name, timeout):
+    client = node.create_client(ListControllers, "/controller_manager/list_controllers")
+    deadline = monotonic() + timeout
+    last_state = "list service unavailable"
+    while rclpy.ok() and monotonic() < deadline:
+        if not client.wait_for_service(timeout_sec=min(0.5, max(0.0, deadline - monotonic()))):
+            continue
+        future = client.call_async(ListControllers.Request())
+        rclpy.spin_until_future_complete(
+            node, future, timeout_sec=min(1.0, max(0.0, deadline - monotonic()))
+        )
+        if future.done():
+            last_state = next(
+                (item.state for item in future.result().controller if item.name == controller_name),
+                "not listed",
+            )
+            if last_state == "active":
+                return
+        else:
+            future.cancel()
+            last_state = "list request timed out"
+        sleep(min(0.1, max(0.0, deadline - monotonic())))
+    raise SystemExit(f"UR10e controller {controller_name} did not become active (last state: {last_state}).")
 
 
 def main():
@@ -38,17 +64,21 @@ def main():
     # Physical equipment is added after Gazebo's initial joint hold.
     rclpy.init(args=[])
     node = rclpy.create_node("sorting_equipment_loader")
-    controller = ActionClient(node, FollowJointTrajectory,
-                              "/joint_trajectory_controller/follow_joint_trajectory")
-    ready = controller.wait_for_server(timeout_sec=75)
-    park = node.create_client(Trigger, "/sorting_vacuum_pick/initialize")
-    if not ready or not park.wait_for_service(timeout_sec=15):
-        raise SystemExit("UR10e controller or initialization service is not ready.")
-    future = park.call_async(Trigger.Request())
-    rclpy.spin_until_future_complete(node, future, timeout_sec=80)
-    response = future.result() if future.done() else None
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        controller_name = "joint_trajectory_controller"
+        controller = ActionClient(node, FollowJointTrajectory, f"/{controller_name}/follow_joint_trajectory")
+        park = node.create_client(Trigger, "/sorting_vacuum_pick/initialize")
+        if not controller.wait_for_server(timeout_sec=75) or not park.wait_for_service(timeout_sec=15):
+            raise SystemExit("UR10e action server or initialization service is not ready.")
+        # An advertised action can reject goals until ros2_control activates the controller.
+        wait_for_active_controller(node, controller_name, timeout=60)
+        node.get_logger().info(f"{controller_name} is active; requesting the UR10e startup pose.")
+        future = park.call_async(Trigger.Request())
+        rclpy.spin_until_future_complete(node, future, timeout_sec=80)
+        response = future.result() if future.done() else None
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
     if response is None or not response.success:
         raise SystemExit("UR10e could not reach its startup pose: "
                          + (response.message if response else "timeout"))

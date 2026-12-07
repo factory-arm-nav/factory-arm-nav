@@ -350,6 +350,20 @@ ros2 topic echo /inventory --qos-durability transient_local
 
 ## 공용 월드에서 지게차와 연동
 
+### 공용 월드 파랑 이동 픽 선택 시험
+
+`integrated_factory.launch.py`의 `moving_mode` 기본값은 `off`다. `shadow`에서는 공용 월드에서 실제 상자와 팔레트를 확인하고 RGB ID, 목표 칸, 좌표를 기록한다. 팔에 픽 액션은 보내지 않는다. `moving`에서는 파랑 한 개에 한해 기존 `/arm/pick_place`에 이동 요청을 보낸다. 분류 관리자와 팔이 동시에 구동을 허가하는 동안에만 기존 컨베이어 노드가 0.10 m/s를 발행한다. 팔레트 실측을 확인한 뒤 기존 재고 갱신을 실행한다.
+
+지게차를 제외하고 분류 체인만 검증할 때는 아래처럼 실행한다. 이 경우 생성된 시험 월드 복사본에서 UR 베이스와 겹치는 임시 받침대의 충돌 형상을 제외하고 외형은 유지한다.
+
+```bash
+mkdir -p experiments/factory_moving
+ros2 launch sorting_vision integrated_factory.launch.py start_forklift:=false \
+  headless:=true moving_mode:=shadow
+```
+
+동일한 ROS 도메인의 다른 터미널에서 `/sort_manager/start`에 `target_count: 1`을 호출한다. 실제 동작 시험은 새 월드에서 `moving_mode:=moving`과 새 `moving_report` 경로를 지정한다. 이 선택 시험은 N=1로 제한되며 지게차 반출을 검증하지 않는다.
+
 현재 통합 런치는 시험용입니다. 독립 벤치의 32개 적재 검증과 별도로,
 공용 월드에서 적재·반출·재적재까지 이어지는 물리 시험을 통과해야 합니다.
 
@@ -364,6 +378,11 @@ source install/setup.bash
 export ROS_DOMAIN_ID=81 GZ_PARTITION=factory_integration
 ros2 launch sorting_vision integrated_factory.launch.py headless:=false with_person:=false
 ```
+
+분류 셀을 실행하면 실제 UR10e 베이스와 같은 위치에 있는 공용 월드의 임시 받침대가 겹친다.
+기본값인 `pedestal_collision:=false`는 런치 중 생성되는 월드 복사본에서 해당 받침대의 충돌 형상만 제외한다.
+지게차를 포함해 실행하며 원래 충돌 상태를 재현하려면 같은 명령에 `pedestal_collision:=true`를 추가한다.
+
 
 통합 런치는 팀의 월드 파일과 지게차 런치를 재사용하고 분류용 런치를 포함합니다.
 시뮬레이션 실행에만 적용되는 충돌 엔진 설정은 임시 월드에 기록합니다.

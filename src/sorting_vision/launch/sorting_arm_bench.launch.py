@@ -1,9 +1,10 @@
 """Start the UR10e and MoveIt inside the standalone sorting bench."""
 
+import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -17,6 +18,8 @@ from moveit_configs_utils import MoveItConfigsBuilder
 
 def generate_launch_description():
     share = Path(get_package_share_directory("sorting_vision"))
+    projection_guard = Path(get_package_prefix("sorting_vision")) / "lib/libsorting_ompl_optional_projection.so"
+    move_group_preload = ":".join(filter(None, (str(projection_guard), os.environ.get("LD_PRELOAD"))))
     rviz = LaunchConfiguration("rviz")
     vacuum_pick = LaunchConfiguration("vacuum_pick")
     world = ET.parse(share / "worlds/sorting_bench.sdf")
@@ -79,7 +82,7 @@ def generate_launch_description():
                               choices=["vacuum_pick.py", "verify_arm_week1.py", "verify_moving_pick.py"]),
         DeclareLaunchArgument("trial_mode", default_value="carry",
                               choices=["reach", "carry", "moving_preview", "moving_pick",
-                                       "moving_auto", "moving_fallback", "moving_continuous"]),
+                                       "moving_auto", "moving_fallback", "moving_continuous", "factory_moving"]),
         DeclareLaunchArgument("trial_count", default_value="20"),
         DeclareLaunchArgument("trial_color", default_value="blue"),
         DeclareLaunchArgument("trial_report", default_value="/tmp/sorting_arm_week1.jsonl"),
@@ -113,6 +116,14 @@ def generate_launch_description():
         Node(
             package="moveit_ros_move_group", executable="move_group", output="screen",
             parameters=[moveit, {"use_sim_time": True}],
+            # This RGB-only cell supplies collision objects through Planning Scene.
+            # Jazzy starts the OctoMap monitor even without an input sensor.
+            arguments=[
+                "--ros-args", "--log-level",
+                "move_group.moveit.moveit.ros.occupancy_map_monitor:=fatal",
+            ],
+            # Load the OMPL 1.7 compatibility guard only in the sorting planner.
+            additional_env={"LD_PRELOAD": move_group_preload},
             remappings=[("/robot_description", description_topic), *tf_remaps],
         ),
         Node(

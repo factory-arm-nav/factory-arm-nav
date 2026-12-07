@@ -7,10 +7,10 @@ import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
+from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
                             OpaqueFunction, RegisterEventHandler, TimerAction)
 from launch.event_handlers import OnShutdown
-from launch.conditions import UnlessCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -21,6 +21,8 @@ def launch_factory(context):
     share = Path(get_package_share_directory("factory_gazebo"))
     headless = LaunchConfiguration("headless").perform(context)
     person = LaunchConfiguration("with_person").perform(context)
+    with_forklift = LaunchConfiguration("start_forklift").perform(context) == "true"
+    pedestal_collision = LaunchConfiguration("pedestal_collision").perform(context) == "true"
     files = TemporaryDirectory(prefix="sorting_factory_")
     # Keep the generated world and bridge config alive for the launch.
     directory = Path(files.name)
@@ -30,6 +32,12 @@ def launch_factory(context):
     )
     root = ET.fromstring(xml)
     world = root.find("world")
+    if not pedestal_collision:
+        # The shared world's placeholder pedestal overlaps the real UR base
+        # spawned at the origin. Keep its visual in this test world copy.
+        for link in world.findall("model[@name='arm_pedestal']/link"):
+            for collision in link.findall("collision"):
+                link.remove(collision)
     physics = world.find("physics")
     if physics is None:
         physics = ET.SubElement(world, "physics", {"name": "sorting_integration", "type": "ignored"})
@@ -49,6 +57,7 @@ def launch_factory(context):
     own_launch = Path(get_package_share_directory("sorting_vision")) / "launch"
     forklift_launch = Path(get_package_share_directory("forklift_navigation")) / "launch"
     return [
+        AppendEnvironmentVariable("GZ_SIM_RESOURCE_PATH", str(share / "models")),
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: files.cleanup())])),
         ExecuteProcess(cmd=["gz", "sim", "-r", "-s", "--headless-rendering", str(world_path)], output="screen"),
         ExecuteProcess(cmd=["gz", "sim", "-g"],
@@ -57,11 +66,15 @@ def launch_factory(context):
              parameters=[{"config_file": str(bridge_file)}]),
         # Let the existing forklift detach and settle the four initial
         # pallets before inserting a second articulated model into the world.
-        TimerAction(period=24.0, actions=[
-            IncludeLaunchDescription(PythonLaunchDescriptionSource(str(own_launch / "sorting_vision.launch.py"))),
+        TimerAction(period=24.0 if with_forklift else 2.0, actions=[
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(str(own_launch / "sorting_vision.launch.py")),
+                launch_arguments={"moving_mode": LaunchConfiguration("moving_mode"),
+                                  "moving_report": LaunchConfiguration("moving_report")}.items()),
         ]),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(forklift_launch / "sim_nav.launch.py")),
+            condition=IfCondition(LaunchConfiguration("start_forklift")),
             launch_arguments={"start_world": "false", "headless": headless, "with_person": person}.items(),
         ),
     ]
@@ -71,5 +84,12 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("headless", default_value="true"),
         DeclareLaunchArgument("with_person", default_value="false"),
+        DeclareLaunchArgument("start_forklift", default_value="true"),
+        DeclareLaunchArgument(
+            "pedestal_collision", default_value="false", choices=["true", "false"],
+            description="Enable the placeholder arm pedestal collision for comparison trials.",
+        ),
+        DeclareLaunchArgument("moving_mode", default_value="off", choices=["off", "shadow", "moving"]),
+        DeclareLaunchArgument("moving_report", default_value="/tmp/factory_moving_pick.jsonl"),
         OpaqueFunction(function=launch_factory),
     ])

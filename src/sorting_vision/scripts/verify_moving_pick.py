@@ -14,7 +14,7 @@ from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import GetCartesianPath, GetPositionFK
 from rclpy.clock import Clock, ClockType
 from rclpy.action import ActionServer, GoalResponse
-from std_msgs.msg import Empty, Float64
+from std_msgs.msg import Bool, Empty, Float64
 from std_srvs.srv import Trigger
 from tf2_ros import TransformException
 
@@ -47,14 +47,16 @@ class MovingPickTrial(ArmTrial):
             raise ValueError(f"Unsupported trial color: {self.color}")
         self.box_name = f"box_{self.color}"
         self.preview = self.mode == "moving_preview"
+        self.factory_trial = self.mode == "factory_moving"
         self.continuous = self.mode == "moving_continuous"
-        self.automatic = self.mode in ("moving_auto", "moving_fallback", "moving_continuous")
+        self.automatic = self.mode in ("moving_auto", "moving_fallback", "moving_continuous", "factory_moving")
         self.goal_taken = False
         self.detection = None
         self.detections_by_color = {}
         self.forecast_by_color = {}
         self.belt_command = 0.0
-        self.belt_output = self.create_publisher(Float64, "/conveyor/cmd_vel", 10)
+        self.belt_output = (self.create_publisher(Bool, "/sorting_bench/moving_belt", 10)
+                            if self.factory_trial else self.create_publisher(Float64, "/conveyor/cmd_vel", 10))
         self.create_subscription(BoxDetection, "/vision/detections", self.read_detection, 10)
         self.create_timer(0.10, self.send_belt, clock=Clock(clock_type=ClockType.STEADY_TIME))
         if self.automatic:
@@ -71,7 +73,7 @@ class MovingPickTrial(ArmTrial):
     def accept_moving_goal(self, request):
         color = request.color.lower()
         msg = self.detections_by_color.get(color)
-        if (self.goal_taken or self.factory_mode or self.fault or color not in INVENTORY_COLORS
+        if (self.goal_taken or self.factory_mode != self.factory_trial or self.fault or color not in INVENTORY_COLORS
                 or request.stop_and_pick or (not self.sequence and color != self.color) or request.slot_index != 0
                 or not 0 <= self.now() - seconds(request.stamp) <= 0.75):
             return GoalResponse.REJECT
@@ -114,7 +116,11 @@ class MovingPickTrial(ArmTrial):
                 self.forecast_by_color[color] = (message.track_id, seconds(message.eta))
 
     def send_belt(self):
-        self.belt_output.publish(Float64(data=self.belt_command))
+        if self.factory_trial:
+            # The common-world conveyor retains sole command ownership.
+            self.belt_output.publish(Bool(data=self.belt_command > 0))
+        else:
+            self.belt_output.publish(Float64(data=self.belt_command))
 
     def intercept_offset(self):
         # Green's approved short transfer was validated from the stopped
@@ -211,6 +217,9 @@ class MovingPickTrial(ArmTrial):
         deadline = monotonic() + 18
         try:
             while not future.done() and monotonic() < deadline:
+                if (self.factory_trial and (self.belt is None
+                        or abs(self.belt[1] - BELT_SPEED) > 0.005)):
+                    raise RuntimeError("The conveyor command changed during synchronized pickup.")
                 try:
                     # Gazebo ground truth gates the attachment and measures
                     # accuracy. RGB ETA determines when execution starts.
@@ -259,8 +268,9 @@ class MovingPickTrial(ArmTrial):
             raise RuntimeError("Moving grasp was not retained during the lift.")
 
     def run(self):
-        if self.factory_mode or self.mode not in (
-                "moving_preview", "moving_pick", "moving_auto", "moving_fallback", "moving_continuous"):
+        if self.factory_mode != self.factory_trial or self.mode not in (
+                "moving_preview", "moving_pick", "moving_auto", "moving_fallback", "moving_continuous",
+                "factory_moving"):
             raise RuntimeError("Moving-pick trials require an isolated bench and an explicit trial mode.")
         if self.sequence and not self.continuous:
             raise RuntimeError("The four-color sequence requires continuous conveyor mode.")
@@ -306,7 +316,7 @@ class MovingPickTrial(ArmTrial):
                 # The runner owns the belt during the trial. A second
                 # conveyor publisher would make the intercept unrepeatable.
                 if self.count_publishers("/conveyor/cmd_vel") != 1:
-                    raise RuntimeError("Turn off the automatic conveyor for this trial.")
+                    raise RuntimeError("The trial needs exactly one conveyor command publisher.")
                 camera = self.cartons[1]
                 on_belt = [model.name for model in camera.model if model.name.startswith("box_")
                            and 0.55 <= camera.pose.position.x + model.pose.position.z <= 0.95]
@@ -324,9 +334,15 @@ class MovingPickTrial(ArmTrial):
                 trajectory, start_y = self.make_trajectory(msg.position.z)
                 self.belt_command = BELT_SPEED
                 self.send_belt()
+                if self.factory_trial:
+                    self.wait_for(lambda: self.belt is not None
+                                  and abs(self.belt[1] - BELT_SPEED) <= 0.005,
+                                  "The manager or conveyor did not grant moving permission.", timeout=3)
                 try:
                     eta, start = self.intercept_start(msg.track_id, start_y)
                 except RuntimeError:
+                    if self.factory_trial:
+                        raise
                     if self.continuous and self.states.get(self.color) == "detached":
                         # A pre-descent miss needs no arm recovery. The
                         # isolated belt can carry the unpicked carton past.
@@ -348,7 +364,7 @@ class MovingPickTrial(ArmTrial):
                 report["lift_verified"] = not self.preview
                 if not self.preview:
                     self.update_collision_scene(self.color, attached=True)
-                    x, y, _ = pallet_slot_pose(self.color, 0)
+                    x, y, _ = pallet_slot_pose(self.color, 0, self.pallets, self.slot_spacing)
                     transfer_z = (TRANSFER_TCP_Z if self.pallets[self.color][0] < 0.0 and abs(x) <= 0.85
                                   else SIDE_TRANSFER_TCP_Z)
                     # The moving lift hands off at the existing clearance

@@ -29,6 +29,9 @@ from vacuum_pick import CARTON_SIZE, CARTON_SLOTS, INVENTORY_COLORS, STACK_SLOT_
 class FactorySortManager(Node):
     def __init__(self):
         super().__init__("sort_manager")
+        self.moving_mode = self.declare_parameter("moving_mode", "off").value
+        if self.moving_mode not in ("off", "shadow", "moving"):
+            raise ValueError("moving_mode must be off, shadow, or moving.")
         share = Path(get_package_share_directory("factory_gazebo"))
         config = yaml.safe_load((share / "config/zone_poses.yaml").read_text())
         self.zones = {
@@ -102,6 +105,9 @@ class FactorySortManager(Node):
         if (self.operation or self.fault or self.running
                 or not 0 < request.target_count <= len(CARTON_SLOTS) - len(self.done)):
             response.message = "Busy, faulted, or target is outside the remaining carton supply."
+            return response
+        if self.moving_mode != "off" and (request.target_count != 1 or self.done):
+            response.message = "The common-world moving trial accepts one initial blue carton."
             return response
         self.target = len(self.done) + request.target_count
         self.running = True
@@ -181,8 +187,12 @@ class FactorySortManager(Node):
             poses = {}
         if poses:
             self.publish_camera(poses)
+        # During a moving action the arm supplies a separate heartbeat.
+        # Pause, missing world poses and pallet reservation still remove permission.
+        belt_phase = (not self.operation if self.moving_mode == "off"
+                      else self.moving_mode == "moving" and self.operation == ("moving",))
         self.enable_belt.publish(Bool(data=bool(poses) and self.running and not self.reserved
-                                      and not self.operation and not self.fault))
+                                      and belt_phase and not self.fault))
         if now >= self.next_inventory:
             self.publish_inventory(poses)
             self.next_inventory = now + 1.0
@@ -218,6 +228,10 @@ class FactorySortManager(Node):
                 self.get_logger().info(f"{name}: confirmed on {color} pallet")
             elif now > deadline:
                 self.stop_fault(f"{name}: placement not confirmed on the common pallet.")
+        if self.moving_mode != "off":
+            if not self.operation and self.running and not self.reserved and not self.fault:
+                self.request_moving_trial(poses)
+            return
         if (self.operation or not self.running or self.reserved or self.fault
                 or self.belt_stopped is None or now - self.belt_stopped < 0.6
                 or not self.pick.server_is_ready()):
@@ -230,6 +244,37 @@ class FactorySortManager(Node):
             self.request_pick(name, pose, poses)
             return
 
+    def request_moving_trial(self, poses):
+        name, color = "box_blue", "blue"
+        pose = poses.get(name)
+        if pose is None or not self.pallet(color, poses) or self.counts[color]:
+            return
+        fresh = [(hypot(msg.position.x - pose.position.x, msg.position.y - pose.position.y), msg)
+                 for stamp, msg in self.detections.values()
+                 if monotonic() - stamp < 0.30 and msg.color == "BLUE"
+                 and msg.header.frame_id == "world" and 0.55 <= msg.position.y <= 0.80]
+        if not fresh:
+            return
+        error, msg = min(fresh, key=lambda candidate: candidate[0])
+        if error > 0.04:
+            return
+        # Model poses identify the carton and check placement; the action
+        # carries the timestamp, coordinates and yaw from the RGB detector.
+        if self.moving_mode == "shadow":
+            target = pallet_slot_pose(color, 0, self.zones, 0.14)
+            self.get_logger().info(f"SHADOW: {color} track={msg.track_id} slot=0 target={target} "
+                                   f"rgb_y={msg.position.y:.3f}; no action sent")
+            self.running = False
+            return
+        if not self.pick.server_is_ready():
+            return
+        goal = PickPlace.Goal(color="BLUE", track_id=msg.track_id, stop_and_pick=False,
+                              slot_index=0, pick_position=msg.position, pick_yaw=msg.yaw,
+                              stamp=msg.header.stamp, belt_velocity=msg.velocity)
+        self.operation = ("moving",)
+        self.get_logger().info(f"MOVING: requested {name} track={msg.track_id} slot=0")
+        self.send(self.pick, goal, lambda result: self.finish_pick(result, name, color, 0, 0))
+
     def feed(self):
         name = next((item for item in self.carton_models if item not in self.done), None)
         if name is None:
@@ -238,7 +283,9 @@ class FactorySortManager(Node):
         request = SpawnEntity.Request()
         entity = request.entity_factory
         entity.name, entity.sdf, entity.relative_to = name, self.carton_models[name], "world"
-        entity.pose.position.x, entity.pose.position.y, entity.pose.position.z = 0.75, 0.42, 0.611
+        entity.pose.position.x = 0.75
+        entity.pose.position.y = 0.42 if self.moving_mode == "off" else 0.68
+        entity.pose.position.z = 0.611
         entity.pose.orientation.z, entity.pose.orientation.w = sin(0.725), cos(0.725)
         self.feeding = (name, monotonic() + 12)
         self.spawn.call_async(request).add_done_callback(self.feed_result)

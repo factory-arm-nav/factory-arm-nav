@@ -8,6 +8,7 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
+from launch.substitutions import LaunchConfiguration
 
 
 def generate_launch_description():
@@ -17,20 +18,26 @@ def generate_launch_description():
     equipment = Node(package="sorting_vision", executable="spawn_factory_cell.py",
                      arguments=["equipment"], output="screen")
 
-    def start_sorting(event, _):
+    def start_sorting(event, context):
         if event.returncode != 0:
             return [EmitEvent(event=Shutdown(reason="Factory sorting equipment failed to load"))]
+        moving = context.perform_substitution(LaunchConfiguration("moving_mode")) == "moving"
+        arguments = {"factory_mode": "true", "world_name": "factory"}
+        if moving:
+            arguments.update(pick_executable="verify_moving_pick.py", trial_mode="factory_moving",
+                             trial_report=LaunchConfiguration("moving_report"))
         return [TimerAction(period=1.0, actions=[
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(launch_dir / "sorting_arm_bench.launch.py")),
-                launch_arguments={"factory_mode": "true", "world_name": "factory"}.items(),
+                launch_arguments=arguments.items(),
             ),
             equipment,
         ])]
 
-    def start_conveyor(event, _):
+    def start_conveyor(event, context):
         if event.returncode != 0:
             return [EmitEvent(event=Shutdown(reason="Factory sorting equipment failed to load"))]
+        mode = context.perform_substitution(LaunchConfiguration("moving_mode"))
         return [
             Node(package="ros_gz_bridge", executable="parameter_bridge", arguments=[
                 "/conveyor_cam/image_raw@sensor_msgs/msg/Image[gz.msgs.Image",
@@ -40,13 +47,17 @@ def generate_launch_description():
             Node(package="sorting_vision", executable="overhead_vision.py",
                  parameters=[{"use_sim_time": True}]),
             Node(package="sorting_vision", executable="conveyor_auto.py",
-                 parameters=[{"wait_for_arm": True, "wait_for_manager": True}]),
+                 parameters=[{"wait_for_arm": True, "wait_for_manager": True,
+                              "managed_moving": mode == "moving",
+                              "belt_speed": 0.10 if mode == "moving" else 0.22}]),
             Node(package="sorting_vision", executable="factory_sort_manager.py",
-                 parameters=[{"use_sim_time": True}], output="screen"),
+                 parameters=[{"use_sim_time": True, "moving_mode": mode}], output="screen"),
         ]
 
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="true"),
+        DeclareLaunchArgument("moving_mode", default_value="off", choices=["off", "shadow", "moving"]),
+        DeclareLaunchArgument("moving_report", default_value="/tmp/factory_moving_pick.jsonl"),
         RegisterEventHandler(OnProcessExit(target_action=loader, on_exit=start_sorting)),
         RegisterEventHandler(OnProcessExit(target_action=equipment, on_exit=start_conveyor)),
         loader,

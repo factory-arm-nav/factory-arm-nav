@@ -6,6 +6,7 @@
   <maintainer email="maintainers@example.com">Factory AMR team</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>ompl</depend>
   <exec_depend>cv_bridge</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
@@ -30,6 +31,7 @@
   <exec_depend>factory_gazebo</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>controller_manager</exec_depend>
+  <exec_depend>controller_manager_msgs</exec_depend>
   <exec_depend>control_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>moveit_configs_utils</exec_depend>

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Execute one stationary carton pick-and-place in the Gazebo sorting bench."""
 
+from copy import deepcopy
 import math
+import os
 from pathlib import Path
+from tempfile import mkdtemp
 from threading import Event, Lock
 from time import monotonic, sleep
 
@@ -11,14 +14,15 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory
-from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, MotionPlanRequest, PositionConstraint
-from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPositionFK, GetPositionIK
+from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, MotionPlanRequest, PlanningSceneComponents, PositionConstraint
+from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPlanningScene, GetPositionFK, GetPositionIK
 from rclpy.action import ActionClient, ActionServer, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.serialization import serialize_message
 from ros_gz_interfaces.msg import LogicalCameraImage
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
@@ -153,6 +157,11 @@ class VacuumPick(Node):
                                  qos_profile_sensor_data)
         self.scene = self.create_client(ApplyPlanningScene, "/apply_planning_scene")
         self.plan = self.create_client(GetMotionPlan, "/plan_kinematic_path")
+        audit_dir = os.environ.get("SORTING_TRANSFER_AUDIT_DIR")
+        self.audit_dir = Path(audit_dir) if audit_dir else None
+        self.audit_scene = (
+            self.create_client(GetPlanningScene, "/get_planning_scene") if self.audit_dir else None
+        )
         self.ik = self.create_client(GetPositionIK, "/compute_ik")
         self.fk = self.create_client(GetPositionFK, "/compute_fk")
         self.cartesian = self.create_client(GetCartesianPath, "/compute_cartesian_path")
@@ -418,18 +427,55 @@ class VacuumPick(Node):
                 if descent_z is not None and not self.can_descend(plan.trajectory, descent_z):
                     self.get_logger().info(f"{stage}: skipping endpoint without a straight descent")
                     continue
-                candidates.append(plan.trajectory)
+                candidates.append(plan)
                 if len(candidates) == 2:
                     break
         if not candidates:
             if descent_z is not None:
                 raise MotionPlanningError(f"{stage}: no transfer endpoint supports straight descent.")
             raise MotionPlanningError(f"{stage}: MoveIt planning code {plan.error_code.val}")
-        trajectory = min(candidates, key=self.joint_travel)
+        selected = min(candidates, key=lambda candidate: self.joint_travel(candidate.trajectory))
         if len(candidates) == 2:
-            scores = ", ".join(f"{self.joint_travel(item):.2f}" for item in candidates)
+            scores = ", ".join(f"{self.joint_travel(item.trajectory):.2f}" for item in candidates)
             self.get_logger().info(f"{stage}: candidate joint travel [{scores}] rad")
-        self.run_trajectory(stage, trajectory)
+        snapshot = self.capture_transfer_plan(stage, request, selected)
+        self.run_trajectory(stage, selected.trajectory)
+        if snapshot is not None:
+            try:
+                # An accepted plan is a reference only after execution finishes successfully.
+                (snapshot / "executed").touch()
+            except OSError as error:
+                self.get_logger().warning(f"Could not mark transfer audit as executed: {error}")
+
+    def capture_transfer_plan(self, stage, request, selected):
+        if self.audit_scene is None or "transfer" not in stage:
+            return None
+        try:
+            # Record the selected start state and collision scene so an offline replay
+            # never relies on the arm's current pose or the next box on the belt.
+            query = GetPlanningScene.Request()
+            components = PlanningSceneComponents
+            query.components.components = (
+                components.SCENE_SETTINGS | components.ROBOT_STATE | components.ROBOT_STATE_ATTACHED_OBJECTS
+                | components.WORLD_OBJECT_GEOMETRY | components.TRANSFORMS
+                | components.ALLOWED_COLLISION_MATRIX | components.LINK_PADDING_AND_SCALING
+            )
+            scene = await_result(self.audit_scene.call_async(query), 2.0).scene
+            # Copy the request before replacing its relative start state with the planner's measured start.
+            replay = deepcopy(request)
+            replay.motion_plan_request.start_state = selected.trajectory_start
+            replay.motion_plan_request.start_state.is_diff = False
+            self.audit_dir.mkdir(parents=True, exist_ok=True)
+            snapshot = Path(mkdtemp(prefix="transfer-", dir=self.audit_dir))
+            (snapshot / "stage.txt").write_text(stage + "\n")
+            (snapshot / "request.cdr").write_bytes(serialize_message(replay))
+            (snapshot / "scene.cdr").write_bytes(serialize_message(scene))
+            (snapshot / "trajectory.cdr").write_bytes(serialize_message(selected.trajectory))
+            self.get_logger().info(f"Recorded transfer for plan-only audit: {snapshot}")
+            return snapshot
+        except (OSError, RuntimeError) as error:
+            self.get_logger().warning(f"Could not record transfer audit: {error}")
+            return None
 
     def can_descend(self, trajectory, tcp_z):
         joints = trajectory.joint_trajectory
