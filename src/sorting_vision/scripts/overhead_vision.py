@@ -3,6 +3,7 @@
 
 import json
 import math
+from statistics import median
 
 import cv2
 import numpy as np
@@ -27,6 +28,34 @@ COLOR_RANGES = {
     "GREEN": ((36, 90),),
     "YELLOW": ((17, 35),),
 }
+BELT_X_MIN, BELT_X_MAX = 0.55, 0.95
+ETA_LINE_Y = 0.35
+ETA_CALIBRATION_MIN_Y, ETA_CALIBRATION_MAX_Y = 0.50, 0.75
+ETA_Y_SCALE, ETA_Y_OFFSET = 1.06224, -0.05045
+
+
+def recent_y_speed(samples):
+    # Median slopes suppress a single contour-center jump. Ignore short
+    # baselines so pixel jitter does not dominate the speed estimate.
+    if len(samples) < 3:
+        return None
+    slopes = [(y1 - y0) / (t1 - t0) for i, (t1, y1) in enumerate(samples)
+              for t0, y0 in samples[:i] if t1 - t0 >= 0.19]
+    return median(slopes) if slopes else None
+
+
+def arrival_time(stamp, raw_y, raw_speed, calibrate):
+    if raw_speed is None:
+        return None
+    y, speed = raw_y, raw_speed
+    if calibrate and ETA_CALIBRATION_MIN_Y <= raw_y <= ETA_CALIBRATION_MAX_Y:
+        # Fit on independent Gazebo pose data near the forecast horizon.
+        # Only ETA uses the correction. The published pick pose stays raw.
+        y = ETA_Y_SCALE * raw_y + ETA_Y_OFFSET
+        speed = ETA_Y_SCALE * raw_speed
+    if speed < -0.01 and y >= ETA_LINE_Y:
+        return stamp + (ETA_LINE_Y - y) / speed
+    return None
 
 
 def pixel_to_world(pixel, intrinsics):
@@ -70,8 +99,16 @@ class OverheadVision(Node):
         self.bridge = CvBridge()
         self.intrinsics = None
         self.tracks = {}
+        self.y_history = {}
         self.next_id = 1
         self.previous_stamp = None
+        self.belt_only = self.declare_parameter("belt_only", True).value
+        self.calibrate_eta = self.declare_parameter("calibrate_eta", True).value
+        diagnostics = self.declare_parameter("timing_diagnostics", False).value
+        self.timing = (
+            self.create_publisher(String, "/sorting_bench/vision_timing", 10)
+            if diagnostics else None
+        )
         self.create_subscription(CameraInfo, "/conveyor_cam/camera_info",
                                  self.read_intrinsics, qos_profile_sensor_data)
         self.create_subscription(Image, "/conveyor_cam/image_raw",
@@ -90,19 +127,31 @@ class OverheadVision(Node):
     def track(self, detections, stamp):
         if self.previous_stamp is not None and stamp < self.previous_stamp:
             self.tracks.clear()
+            self.y_history.clear()
         self.previous_stamp = stamp
         self.tracks = {
             track_id: entry for track_id, entry in self.tracks.items()
-            if stamp - entry[1] <= 0.5
+            if stamp - entry[1] <= 1.05
         }
+        self.y_history = {track_id: history for track_id, history in self.y_history.items()
+                          if track_id in self.tracks}
         pairs = []
         for index, detection in enumerate(detections):
             point = detection["position"]
-            for track_id, (old_point, _, color) in self.tracks.items():
+            for track_id, (old_point, old_stamp, color, speed) in self.tracks.items():
                 if color != detection["color"]:
                     continue
-                distance = math.hypot(point["x"] - old_point["x"], point["y"] - old_point["y"])
-                if distance <= 0.08:
+                elapsed = stamp - old_stamp
+                predicted_y, limit = old_point["y"], 0.08
+                if elapsed > 0.5:
+                    # Recover a mature moving track after a short gap only
+                    # near its predicted position and in the same direction.
+                    if speed is None or not -0.25 <= speed <= -0.025 or point["y"] > predicted_y:
+                        continue
+                    predicted_y += speed * elapsed
+                    limit = 0.04
+                distance = math.hypot(point["x"] - old_point["x"], point["y"] - predicted_y)
+                if distance <= limit:
                     pairs.append((distance, index, track_id))
         # Match closest detections first and consume each ID at most once per frame.
         matches = {}
@@ -115,19 +164,33 @@ class OverheadVision(Node):
             track_id = matches.get(index)
             point = detection["position"]
             velocity = {"x": 0.0, "y": 0.0, "z": 0.0}
+            previous_speed = None
             if track_id is None:
                 track_id = self.next_id
                 self.next_id += 1
             else:
-                old_point, old_stamp, _ = self.tracks[track_id]
+                old_point, old_stamp, _, previous_speed = self.tracks[track_id]
                 elapsed = stamp - old_stamp
                 if elapsed > 0:
                     velocity = {axis: (point[axis] - old_point[axis]) / elapsed for axis in velocity}
-            self.tracks[track_id] = (point, stamp, detection["color"])
+            history = [(t, y) for t, y in self.y_history.get(track_id, ())
+                       if 0 < stamp - t <= 0.51]
+            history.append((stamp, point["y"]))
+            speed = recent_y_speed(history)
+            self.y_history[track_id] = history
+            # A dropped frame can leave only two samples in the window.
+            # Retain established motion for ID recovery if the newest
+            # displacement corroborates it. ETA still requires a fresh fit.
+            track_speed = speed
+            if (track_speed is None and previous_speed is not None
+                    and abs(velocity["y"] - previous_speed) <= 0.025):
+                track_speed = previous_speed
+            self.tracks[track_id] = (point, stamp, detection["color"], track_speed)
+            detection["eta"] = arrival_time(stamp, point["y"], speed, self.calibrate_eta)
             detection["track_id"] = track_id
             detection["velocity"] = velocity
 
-    def publish_shared_detections(self, detections, timestamp, stamp):
+    def publish_shared_detections(self, detections, timestamp):
         for detection in detections:
             message = BoxDetection()
             message.header.stamp = timestamp
@@ -140,10 +203,17 @@ class OverheadVision(Node):
             for axis in ("x", "y", "z"):
                 setattr(message.position, axis, detection["position"][axis])
                 setattr(message.velocity, axis, detection["velocity"][axis])
-            if message.velocity.y < -0.01 and message.position.y >= 0.35:
-                eta_ns = round((stamp + (0.35 - message.position.y) / message.velocity.y) * 1e9)
+            if detection["eta"] is not None:
+                eta_ns = round(detection["eta"] * 1e9)
                 message.eta.sec, message.eta.nanosec = divmod(eta_ns, 1_000_000_000)
+            if self.timing is not None:
+                published_ns = self.get_clock().now().nanoseconds
             self.shared_output.publish(message)
+            if self.timing is not None:
+                self.timing.publish(String(data=json.dumps({
+                    "capture_ns": timestamp.sec * 1_000_000_000 + timestamp.nanosec,
+                    "publish_ns": published_ns, "track_id": message.track_id,
+                })))
 
     def process_image(self, message):
         if self.intrinsics is None:
@@ -152,6 +222,10 @@ class OverheadVision(Node):
         timestamp = message.header.stamp
         stamp = timestamp.sec + timestamp.nanosec / 1e9
         results = list(detect(image, self.intrinsics))
+        if self.belt_only:
+            # Drop off-belt contours before creating or updating track IDs.
+            results = [(detection, corners) for detection, corners in results
+                       if BELT_X_MIN <= detection["position"]["x"] <= BELT_X_MAX]
         detections = [detection for detection, _ in results]
         self.track(detections, stamp)
         for detection, corners in results:
@@ -160,7 +234,7 @@ class OverheadVision(Node):
             label = f"{detection['color']} #{detection['track_id']}"
             cv2.putText(image, label, center, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
         if self.shared_output is not None:
-            self.publish_shared_detections(detections, timestamp, stamp)
+            self.publish_shared_detections(detections, timestamp)
         # Preserve the original bench topic for local inspection and scripts.
         self.output.publish(String(data=json.dumps({
             "frame_id": "world",

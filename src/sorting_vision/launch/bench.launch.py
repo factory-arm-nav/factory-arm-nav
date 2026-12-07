@@ -14,6 +14,8 @@ def generate_launch_description():
     auto = LaunchConfiguration("auto_conveyor")
     return LaunchDescription([
         DeclareLaunchArgument("world_file", default_value=world),
+        DeclareLaunchArgument("belt_only", default_value="true"),
+        DeclareLaunchArgument("timing_diagnostics", default_value="false"),
         DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("wait_for_arm", default_value="false"),
         DeclareLaunchArgument("auto_conveyor", default_value="false"),
@@ -60,7 +62,8 @@ def generate_launch_description():
         Node(
             package="sorting_vision",
             executable="overhead_vision.py",
-            parameters=[{"use_sim_time": True}],
+            parameters=[{"use_sim_time": True, "belt_only": LaunchConfiguration("belt_only"),
+                         "timing_diagnostics": LaunchConfiguration("timing_diagnostics")}],
             output="screen",
         ),
     ])

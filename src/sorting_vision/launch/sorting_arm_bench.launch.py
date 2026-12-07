@@ -74,6 +74,11 @@ def generate_launch_description():
         DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("auto_conveyor", default_value="true"),
         DeclareLaunchArgument("vacuum_pick", default_value="true"),
+        DeclareLaunchArgument("pick_executable", default_value="vacuum_pick.py",
+                              choices=["vacuum_pick.py", "verify_arm_week1.py"]),
+        DeclareLaunchArgument("trial_mode", default_value="carry", choices=["reach", "carry"]),
+        DeclareLaunchArgument("trial_count", default_value="20"),
+        DeclareLaunchArgument("trial_report", default_value="/tmp/sorting_arm_week1.jsonl"),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(share / "launch/bench.launch.py")),
             condition=UnlessCondition(LaunchConfiguration("factory_mode")),
@@ -140,11 +145,14 @@ def generate_launch_description():
             ],
         ),
         Node(
-            package="sorting_vision", executable="vacuum_pick.py", output="screen",
+            package="sorting_vision", executable=LaunchConfiguration("pick_executable"), output="screen",
             condition=IfCondition(LaunchConfiguration("vacuum_pick")),
             remappings=tf_remaps,
             parameters=[{"use_sim_time": True, "arm_speed": LaunchConfiguration("arm_speed"),
-                         "factory_mode": LaunchConfiguration("factory_mode")}],
+                         "factory_mode": LaunchConfiguration("factory_mode"),
+                         "trial_mode": LaunchConfiguration("trial_mode"),
+                         "trial_count": LaunchConfiguration("trial_count"),
+                         "report": LaunchConfiguration("trial_report")}],
         ),
         Node(
             package="sorting_vision", executable="reach_check.py", output="screen",

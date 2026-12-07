@@ -82,6 +82,35 @@ ros2 topic pub --once /conveyor/cmd_vel std_msgs/msg/Float64 '{data: 0.0}'
 
 HSV의 오검출 190건은 모두 벨트 밖의 같은 파란 팔레트였다. 분석용 `hsv-belt`에서 검출 중심을 벨트 폭(x=0.55~0.95 m)으로 제한하니 두 시험 모두 196/196, 오검출 0건이었다. 이 구성을 우선 검증 후보로, YOLO+HSV를 대안으로 둔다. 최종 채택을 위해 가림·새 방해물·광원 방향 변경과 연속 추적, ROS 발행 지연을 검증한다. 원본 영상과 상세 결과는 로컬 `experiments/d106`에 저장했다.
 
+### D-106 ROS 실시간 검증
+
+비전 노드의 `belt_only` 기본값은 `true`다. 벨트 밖 검출을 추적에 넣기 전에 걸러내며, 비교 시험에서만 `belt_only:=false`를 사용한다. `timing_diagnostics:=true`는 `/sorting_bench/vision_timing`에 촬영 시각과 발행 직전 시각을 같은 ROS 시계로 기록한다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+export ROS_DOMAIN_ID=178 GZ_PARTITION=d106_live_baseline
+ros2 launch sorting_vision bench.launch.py timing_diagnostics:=true
+```
+
+같은 ROS 환경과 두 환경 변수를 설정한 두 번째 터미널에서 아래를 실행한다. 녹화기가 준비되면 벨트에 0.10 m/s를 명령한다. `--duration`은 시뮬레이션 초이며, 출력 파일은 새 경로를 사용한다.
+
+```bash
+mkdir -p experiments/d106/live
+ros2 run sorting_vision verify_vision_live.py capture experiments/d106/live/trial.json --duration 110
+ros2 run sorting_vision verify_vision_live.py score experiments/d106/live/trial.json
+```
+
+채점은 카메라 중앙 구간의 정답 관측을 대상으로 한다. 도착 예측은 상자별로 기준선 `y=0.35 m` 약 25 cm 앞에서 발행한 메시지를 선택하고, 예상 시각의 Gazebo 실제 위치를 보간해 오차를 계산한다. 조명·가림·방해물 월드는 같은 런치에 `world_file:=절대경로`로 지정한다. 이번 실험용 월드와 결과는 로컬 `experiments/d106/live`에 있다.
+
+2026-12-07 기본 단독 시험에서는 32개가 평가 구간에 들어오기 전부터 나갈 때까지 기록했다. 색 정확도 100%, 오검출과 ID 변경 각각 0회, 촬영→발행 최대 지연 38 ms를 기록했다. 도착 위치 오차는 평균 29.34 mm, 최대 29.82 mm로 10 mm 기준을 초과했다. 이전 병렬 기본 시험과 조명 조건에서도 ID 변경이 관측됐다. D-106 최종 채택은 보류하며, 조건별 수치는 `experiments/d106/live/RESULTS.md`에서 확인할 수 있다.
+
+ETA 보정은 조명 시험의 RGB·Gazebo 자세를 같은 시각 기준으로 맞춰 얻었다. 검출 y가 0.50~0.75 m일 때만 기울기와 절편을 ETA 위치에 적용하고, 같은 기울기를 ETA 속도에 곱한다. 속도는 같은 트랙의 최근 약 0.5초 내 좌표 변화 기울기의 중앙값을 사용한다. `BoxDetection.position`과 `velocity`는 기존 방식의 값이다. 다른 카메라 기하에서 보정을 끄려면 비전 노드의 `calibrate_eta`를 `false`로 지정한다.
+
+0.5초보다 긴 짧은 누락은 기존 트랙의 이동 속도가 확인된 경우에 한해, 같은 색이 예상 위치 40 mm 이내에 돌아오면 연결한다. 최대 연결 시간은 1.05초다. 검증 도구의 `id_switch_events`는 ID 전환 직전과 직후의 촬영 시각과 그 사이 처리 프레임 수를 기록한다.
+
+보정 후 기본·조명 변화·병렬 실행에서 각각 32개가 평가 구간을 통과했다. 네 실행의 ETA 최대 오차는 0.47~0.76 mm였고, 예측 누락·ID 변경·ID 교환은 모두 0회였다. 이전 조명·병렬 기록을 최종 추적 코드로 재생한 비교와 시험별 수치는 로컬 `experiments/d106/eta/RESULTS.md`에 있다.
+
 ## UR10e 4컵 진공 그리퍼 미리보기
 
 ```bash
@@ -184,6 +213,44 @@ ros2 run sorting_vision verify_week1.py --resume
 ```bash
 ros2 service call /sorting_vacuum_pick/check_belt_sync std_srvs/srv/Trigger '{}'
 ```
+
+### 1주차 실제 도달·진공 운반 반복 시험
+
+`verify_arm_week1.py`는 분류 전용 벤치에서 사용하는 시험 실행 파일이다. 기존 런치의 기본 실행 파일은 `vacuum_pick.py`다. 시험용 월드는 상자 하나를 남기고 나머지 상자를 작업 범위 밖에 놓은 복사본을 사용한다. 결과 파일에는 새 경로를 지정한다.
+
+| 시험 | 설정 | 기록 |
+|---|---|---|
+| 실제 도달 | `trial_mode:=reach`, 시험 상자 `y=0.00 m` | 추적 양 끝과 뒤쪽 두 팔레트의 실제 최원거리 칸 목표 및 TCP 오차 |
+| 진공 운반 | `trial_mode:=carry trial_count:=20`, 시험 상자 `y=0.25 m` | 실제 수평 거리, 운반 중 상자와 TCP의 최대 상대 위치 변화, 흡착 상태, 안착 오차 |
+
+시험 월드를 새로 만들 때는 `verify_rgb_pick.py --color blue --make-world`로 복사본을 생성하고 복사본의 `box_blue` 자세를 지정한다.
+
+```bash
+mkdir -p experiments/week1_arm
+ros2 run sorting_vision verify_rgb_pick.py --color blue --make-world \
+  src/sorting_vision/worlds/sorting_bench.sdf experiments/week1_arm/carry.sdf
+python3 - <<'PY'
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+path = Path("experiments/week1_arm/carry.sdf")
+world = ET.parse(path)
+world.find("world/model[@name='box_blue']/pose").text = "0.75 0.25 0.611 0 0 1.45"
+world.write(path, encoding="utf-8", xml_declaration=True)
+PY
+```
+
+```bash
+export ROS_DOMAIN_ID=185 GZ_PARTITION=week1_arm_carry
+ros2 launch sorting_vision sorting_arm_bench.launch.py auto_conveyor:=false \
+  world_file:="$PWD/experiments/week1_arm/carry.sdf" \
+  pick_executable:=verify_arm_week1.py trial_mode:=carry trial_count:=20 \
+  trial_report:="$PWD/experiments/week1_arm/carry_repeat.jsonl"
+```
+
+운반은 기존 하향 흡착 정렬 로직으로 1 kg 상자를 들어 올린 뒤, 자세를 유지한 채 월드 −y 방향으로 0.50 m 이동한다. 벨트에 내려놓고 후퇴한 다음 Gazebo에서 상자를 원래 시작점으로 되돌린다. 이 시험의 상대 위치 변화는 Gazebo 고정 관절의 부착 상태를 측정한다. 실물 진공 압력과 실물 상자 미끄러짐은 별도 검증 대상이다.
+
+2026-12-07 Gazebo 검증에서 지정 지점 네 곳의 실제 TCP 위치 오차는 2.17~7.32 mm였다. 빈 그리퍼 속도는 0.102, 0.101, 0.102 m/s였다. 1 kg 상자 운반은 20/20회 성공했고 관측된 낙하는 0회였다. 운반 중 최대 상대 위치 변화는 0.661 mm였다. 실제 목표 좌표와 회차별 기록은 로컬 `experiments/week1_arm/RESULTS.md`에 있다.
 
 이 서비스 기반 시험의 정지 픽은 Gazebo 논리 카메라의 상자 자세를 사용한다.
 RGB 검출을 픽 요청에 쓰는 시험은 아래 절차로 실행한다.
