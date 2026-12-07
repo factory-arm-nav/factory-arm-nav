@@ -1,7 +1,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, OrSubstitution, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
@@ -19,6 +19,7 @@ def generate_launch_description():
         DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("wait_for_arm", default_value="false"),
         DeclareLaunchArgument("auto_conveyor", default_value="false"),
+        DeclareLaunchArgument("pick_station_bridge", default_value="false"),
         DeclareLaunchArgument("gui", default_value="false", description="Open the Gazebo 3D window"),
         ExecuteProcess(
             cmd=["gz", "sim", "-r", LaunchConfiguration("world_file")],
@@ -48,7 +49,7 @@ def generate_launch_description():
         Node(
             package="ros_gz_bridge",
             executable="parameter_bridge",
-            condition=IfCondition(auto),
+            condition=IfCondition(OrSubstitution(auto, LaunchConfiguration("pick_station_bridge"))),
             arguments=["/sorting_bench/pick_presence@ros_gz_interfaces/msg/LogicalCameraImage[gz.msgs.LogicalCameraImage"],
         ),
         Node(

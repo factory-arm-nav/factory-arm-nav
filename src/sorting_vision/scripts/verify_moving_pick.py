@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Exercise one RGB-guided moving pickup in an isolated Gazebo bench."""
+
+import json
+import math
+from time import monotonic, sleep
+
+import rclpy
+from builtin_interfaces.msg import Duration
+from factory_interfaces.action import PickPlace
+from factory_interfaces.msg import BoxDetection
+from geometry_msgs.msg import Pose
+from moveit_msgs.action import ExecuteTrajectory
+from moveit_msgs.srv import GetCartesianPath, GetPositionFK
+from rclpy.clock import Clock, ClockType
+from rclpy.action import ActionServer, GoalResponse
+from std_msgs.msg import Empty, Float64
+from std_srvs.srv import Trigger
+from tf2_ros import TransformException
+
+from overhead_vision import ETA_CALIBRATION_MAX_Y, ETA_CALIBRATION_MIN_Y, ETA_LINE_Y
+from vacuum_pick import (
+    CARTON_SIZE, INVENTORY_COLORS, SIDE_TRANSFER_TCP_Z, TRANSFER_TCP_Z,
+    SUCTION_GAP, await_result, pallet_slot_pose,
+)
+from verify_arm_week1 import ArmTrial, main
+
+BELT_SPEED = 0.10
+START_Y = 0.24
+CONTACT_Y = 0.12
+LIFT_START_Y = 0.062
+END_Y = -0.14
+
+
+def seconds(stamp):
+    return stamp.sec + stamp.nanosec / 1e9
+
+
+class MovingPickTrial(ArmTrial):
+    def __init__(self):
+        super().__init__()
+        self.color = self.declare_parameter("trial_color", "blue").value
+        self.sequence = self.color == "all"
+        if self.sequence:
+            self.color = "blue"
+        if self.color not in INVENTORY_COLORS:
+            raise ValueError(f"Unsupported trial color: {self.color}")
+        self.box_name = f"box_{self.color}"
+        self.preview = self.mode == "moving_preview"
+        self.continuous = self.mode == "moving_continuous"
+        self.automatic = self.mode in ("moving_auto", "moving_fallback", "moving_continuous")
+        self.goal_taken = False
+        self.detection = None
+        self.detections_by_color = {}
+        self.forecast_by_color = {}
+        self.belt_command = 0.0
+        self.belt_output = self.create_publisher(Float64, "/conveyor/cmd_vel", 10)
+        self.create_subscription(BoxDetection, "/vision/detections", self.read_detection, 10)
+        self.create_timer(0.10, self.send_belt, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        if self.automatic:
+            self.shared_pick.destroy()
+            self.shared_pick = ActionServer(
+                self, PickPlace, "/arm/pick_place", self.execute_moving_goal,
+                goal_callback=self.accept_moving_goal, callback_group=self.pick_group,
+            )
+
+    def publish_inventory(self):
+        # The bench sort manager owns /inventory and counts verified placements.
+        pass
+
+    def accept_moving_goal(self, request):
+        color = request.color.lower()
+        msg = self.detections_by_color.get(color)
+        if (self.goal_taken or self.factory_mode or self.fault or color not in INVENTORY_COLORS
+                or request.stop_and_pick or (not self.sequence and color != self.color) or request.slot_index != 0
+                or not 0 <= self.now() - seconds(request.stamp) <= 0.75):
+            return GoalResponse.REJECT
+        self.color, self.box_name, self.detection = color, f"box_{color}", msg
+        self.goal_taken = True
+        return GoalResponse.ACCEPT
+
+    def execute_moving_goal(self, goal):
+        response = PickPlace.Result()
+        if not self.operation_lock.acquire(blocking=False):
+            response.error = "The arm is already working."
+            goal.abort()
+            return response
+        try:
+            self.feedback(goal, "WAIT_INTERCEPT")
+            self.run_trial(goal)
+            response.success = True
+            goal.succeed()
+        except (RuntimeError, TransformException, OSError) as error:
+            self.fault = True
+            response.error = str(error)
+            goal.abort()
+        finally:
+            if self.sequence and response.success:
+                self.goal_taken = False
+            self.operation_lock.release()
+        return response
+
+    def read_detection(self, message):
+        p = message.position
+        color = message.color.lower()
+        if color in INVENTORY_COLORS and message.header.frame_id == "world" and 0.55 <= p.x <= 0.95:
+            self.detections_by_color[color] = message
+            if color == self.color:
+                self.detection = message
+            # During later approaches the belt is already moving, so retain
+            # valid estimates even while MoveIt is preparing the trajectory.
+            if (seconds(message.eta) > 0 and ETA_CALIBRATION_MIN_Y <= p.y <= ETA_CALIBRATION_MAX_Y
+                    and 0 <= self.now() - seconds(message.header.stamp) < 0.25):
+                self.forecast_by_color[color] = (message.track_id, seconds(message.eta))
+
+    def send_belt(self):
+        self.belt_output.publish(Float64(data=self.belt_command))
+
+    def intercept_offset(self):
+        # Green's approved short transfer was validated from the stopped
+        # pickup area. End the synchronized lift near that same handoff.
+        return 0.21 if self.color == "green" else 0.0
+
+    def now(self):
+        return self.get_clock().now().nanoseconds / 1e9
+
+    def make_trajectory(self, top):
+        tool = self.tf.lookup_transform("world", "tool0", rclpy.time.Time()).transform
+        tcp = self.tcp().translation
+        contact_height = top + SUCTION_GAP
+        req = GetCartesianPath.Request(group_name="ur_manipulator", link_name="tool0",
+                                       max_step=0.006, avoid_collisions=True,
+                                       max_velocity_scaling_factor=0.20,
+                                       max_acceleration_scaling_factor=0.20)
+        req.header.frame_id = "world"
+        req.start_state.is_diff = True
+        for y, z in ((CONTACT_Y, contact_height), (LIFT_START_Y, contact_height),
+                     (END_Y, SIDE_TRANSFER_TCP_Z)):
+            waypoint = Pose()
+            waypoint.orientation = tool.rotation
+            waypoint.position.x = tool.translation.x
+            waypoint.position.y = tool.translation.y + y + self.intercept_offset() - tcp.y
+            waypoint.position.z = tool.translation.z + z - tcp.z
+            req.waypoints.append(waypoint)
+        # MoveIt's time parameterization is joint-speed based. Recover the
+        # world y of each point, then assign time from belt displacement.
+        solution = await_result(self.cartesian.call_async(req), 9)
+        if solution.error_code.val != 1 or solution.fraction < 0.999:
+            raise RuntimeError(f"Moving Cartesian path planned only {solution.fraction:.1%}.")
+        trajectory = solution.solution
+        joint_path = trajectory.joint_trajectory
+        retained = []
+        for point in joint_path.points:
+            fk = GetPositionFK.Request()
+            fk.header.frame_id = "world"
+            fk.fk_link_names = ["tool0"]
+            fk.robot_state.is_diff = True
+            fk.robot_state.joint_state.name = list(joint_path.joint_names)
+            fk.robot_state.joint_state.position = list(point.positions)
+            result = await_result(self.fk.call_async(fk), 4)
+            if result.error_code.val != 1 or not result.pose_stamped:
+                raise RuntimeError("No FK for trajectory point.")
+            y = result.pose_stamped[0].pose.position.y
+            t = (tool.translation.y - y) / BELT_SPEED
+            if not retained or t - retained[-1][0] >= 0.003:
+                retained.append((max(0.0, t), point))
+        if len(retained) < 3 or retained[-1][0] < 3.7:
+            raise RuntimeError("Incomplete retimed trajectory.")
+        for i, (t, point) in enumerate(retained):
+            ns = round(t * 1e9)
+            point.time_from_start = Duration(sec=ns // 10**9, nanosec=ns % 10**9)
+            point.accelerations = []
+            if 0 < i < len(retained) - 1:
+                ta, a = retained[i - 1]
+                tb, b = retained[i + 1]
+                point.velocities = [(q1 - q0) / (tb - ta) for q0, q1 in zip(a.positions, b.positions)]
+            else:
+                point.velocities = [0.0] * len(point.positions)
+        joint_path.points = [point for _, point in retained]
+        return trajectory, tcp.y
+
+    def intercept_start(self, track, start_y):
+        deadline = monotonic() + 20
+        while rclpy.ok() and monotonic() < deadline:
+            msg = self.detection
+            if msg.track_id != track:
+                raise RuntimeError("RGB track changed on the way to interception.")
+            forecast = self.forecast_by_color.get(self.color)
+            if forecast is not None and forecast[0] == track:
+                # ETA references y=+0.35 m. Use the remaining travel to
+                # schedule the start of the belt-synchronized trajectory.
+                latest_eta = forecast[1]
+                start = latest_eta + (ETA_LINE_Y - start_y) / BELT_SPEED
+                if self.now() >= start:
+                    if self.now() - start > 0.10:
+                        raise RuntimeError("The planned intersection window was missed.")
+                    return latest_eta, start
+            sleep(0.01)
+        raise RuntimeError("No valid RGB arrival forecast.")
+
+    def follow(self, trajectory, top, report):
+        start = self.now()
+        handle = await_result(self.execute.send_goal_async(
+            ExecuteTrajectory.Goal(trajectory=trajectory)), 5)
+        if not handle.accepted:
+            raise RuntimeError("MoveIt rejected synchronized execution.")
+        future = handle.get_result_async()
+        issued = False
+        best = None
+        samples = []
+        deadline = monotonic() + 18
+        try:
+            while not future.done() and monotonic() < deadline:
+                try:
+                    # Gazebo ground truth gates the attachment and measures
+                    # accuracy. RGB ETA determines when execution starts.
+                    pose = self.tcp()
+                    p, q = pose.translation, pose.rotation
+                    x, y, z, _ = self.carton(self.box_name)
+                except (RuntimeError, TransformException):
+                    sleep(0.01)
+                    continue
+                stamp = self.now()
+                samples.append((stamp, p.y, y))
+                offset = self.intercept_offset()
+                if LIFT_START_Y + offset + 0.01 <= p.y <= CONTACT_Y + offset + 0.005:
+                    xy = math.hypot(p.x - x, p.y - y)
+                    height_gap = p.z - (z + CARTON_SIZE[2] / 2)
+                    if best is None or xy < best:
+                        best = xy
+                    previous = next((sample for sample in reversed(samples)
+                                     if stamp - sample[0] >= 0.20), None)
+                    relative_speed = math.inf
+                    if previous is not None:
+                        relative_speed = ((p.y - previous[1]) - (y - previous[2])) / (stamp - previous[0])
+                    if (not self.preview and self.states.get(self.color) != "attached"
+                            and xy <= 0.012 and abs(height_gap - SUCTION_GAP) <= 0.006
+                            and abs(relative_speed) <= 0.04
+                            and 1 - 2 * (q.x*q.x + q.y*q.y) <= -0.995):
+                        self.attach[self.color].publish(Empty())
+                        if not issued:
+                            report.update(contact_sim_time=stamp, contact_xy_error_mm=xy * 1000,
+                                          contact_gap_mm=height_gap * 1000,
+                                          contact_relative_speed_mps=relative_speed,
+                                          belt_command_at_contact_mps=self.belt_command)
+                            issued = True
+                sleep(0.018)
+            if not future.done() or future.result().result.error_code.val != 1:
+                raise RuntimeError("Synchronized trajectory did not finish.")
+        finally:
+            if not future.done():
+                handle.cancel_goal_async()
+            report.update(execution_start_sim_time=start, best_contact_xy_mm=None if best is None else best * 1000,
+                          tracking_samples=samples)
+        if best is None or best > 0.012:
+            raise RuntimeError("The TCP did not enter the moving contact tolerance.")
+        if not self.preview and (not issued or self.states.get(self.color) != "attached"
+                                 or self.carton(self.box_name)[2] < top + 0.05):
+            raise RuntimeError("Moving grasp was not retained during the lift.")
+
+    def run(self):
+        if self.factory_mode or self.mode not in (
+                "moving_preview", "moving_pick", "moving_auto", "moving_fallback", "moving_continuous"):
+            raise RuntimeError("Moving-pick trials require an isolated bench and an explicit trial mode.")
+        if self.sequence and not self.continuous:
+            raise RuntimeError("The four-color sequence requires continuous conveyor mode.")
+        if self.automatic:
+            # Keep the action server available until the isolated launch exits.
+            while rclpy.ok():
+                sleep(0.1)
+            return
+        self.run_trial()
+
+    def stopped_fallback(self, report, goal):
+        # Only a pre-descent miss may use the existing stopped picker.
+        # Wait for the same carton to reach the normal station before braking.
+        if self.states.get(self.color) != "detached" or self.carton(self.box_name)[1] < 0.06:
+            raise RuntimeError("Fallback unavailable: carton is beyond the safe stopping window.")
+        self.wait_for(lambda: self.carton(self.box_name)[1] <= 0.12,
+                      "Fallback carton never reached the stop station.", timeout=8)
+        if self.carton(self.box_name)[1] < 0.06:
+            raise RuntimeError("Fallback stop window was missed.")
+        self.belt_command = 0.0
+        self.send_belt()
+        report["fallback"] = True
+        self.feedback(goal, "STOPPED_FALLBACK")
+        self.wait_for(lambda: self.belt is not None and self.belt[1] == 0.0
+                      and monotonic() - self.belt[0] > 0.4,
+                      "Fallback belt did not settle.")
+        response = self.run_pick(Trigger.Response(), False, None)
+        if not response.success:
+            raise RuntimeError(response.message)
+        report.update(placed=True, placed_center=self.carton(self.box_name)[:3])
+
+    def run_trial(self, goal=None):
+        report = {"color": self.color, "preview": self.preview, "success": False, "placed": False}
+        with self.report.open("a" if self.sequence else "x") as stream:
+            try:
+                self.wait_for(lambda: self.cartons is not None and self.joint_sample is not None
+                              and self.execute.server_is_ready() and self.fk.service_is_ready()
+                              and self.states.get(self.color) == "detached"
+                              and self.detection is not None
+                              and (goal is None or self.detection.track_id == goal.request.track_id)
+                              and self.belt_output.get_subscription_count() > 0,
+                              "Gazebo bench or RGB detection not ready.", timeout=60)
+                # The runner owns the belt during the trial. A second
+                # conveyor publisher would make the intercept unrepeatable.
+                if self.count_publishers("/conveyor/cmd_vel") != 1:
+                    raise RuntimeError("Turn off the automatic conveyor for this trial.")
+                camera = self.cartons[1]
+                on_belt = [model.name for model in camera.model if model.name.startswith("box_")
+                           and 0.55 <= camera.pose.position.x + model.pose.position.z <= 0.95]
+                if on_belt != [self.box_name]:
+                    raise RuntimeError(f"The isolated moving trial expects only {self.box_name} on the belt.")
+                self.busy = True
+                msg = self.detection
+                if goal is not None and goal.request.track_id != msg.track_id:
+                    raise RuntimeError("RGB track changed after the manager requested the pick.")
+                report["track_id"] = msg.track_id
+                self.update_collision_scene(self.color)
+                self.move("moving pick standby", msg.position.x, START_Y + self.intercept_offset(),
+                          msg.position.z + 0.095,
+                          msg.yaw, front_pick=True)
+                trajectory, start_y = self.make_trajectory(msg.position.z)
+                self.belt_command = BELT_SPEED
+                self.send_belt()
+                try:
+                    eta, start = self.intercept_start(msg.track_id, start_y)
+                except RuntimeError:
+                    if self.continuous and self.states.get(self.color) == "detached":
+                        # A pre-descent miss needs no arm recovery. The
+                        # isolated belt can carry the unpicked carton past.
+                        report["pass_through"] = True
+                        raise
+                    if goal is None:
+                        raise
+                    self.stopped_fallback(report, goal)
+                    report["success"] = True
+                    return
+                report.update(rgb_eta_sim_time=eta, planned_start_sim_time=start)
+                if self.mode == "moving_fallback":
+                    report["injected_miss"] = True
+                    self.stopped_fallback(report, goal)
+                    report["success"] = True
+                    return
+                self.feedback(goal, "SYNC_DESCEND")
+                self.follow(trajectory, msg.position.z, report)
+                report["lift_verified"] = not self.preview
+                if not self.preview:
+                    self.update_collision_scene(self.color, attached=True)
+                    x, y, _ = pallet_slot_pose(self.color, 0)
+                    transfer_z = (TRANSFER_TCP_Z if self.pallets[self.color][0] < 0.0 and abs(x) <= 0.85
+                                  else SIDE_TRANSFER_TCP_Z)
+                    # The moving lift hands off at the existing clearance
+                    # height before running the same color-specific transfer.
+                    if abs(self.tcp().translation.z - transfer_z) > 0.005:
+                        self.vertical("match approved clearance", transfer_z)
+                    self.place_attached_carton(self.color, self.color, 0, 0, transfer_z, goal)
+                    sleep(0.35)
+                    px, py, pz, _ = self.carton(self.box_name)
+                    report["placed_center"] = [px, py, pz]
+                    report["placed"] = math.hypot(px - x, py - y) <= 0.04 and abs(pz - 0.21) <= 0.02
+                    if not report["placed"]:
+                        raise RuntimeError(f"The carton did not settle on {self.color} pallet slot 0.")
+                report["success"] = True
+            except (RuntimeError, TransformException) as error:
+                report["error"] = str(error)
+                raise
+            finally:
+                # Keep the belt running after a completed placement. A
+                # motion or grasp fault still stops the isolated bench.
+                if not (self.continuous and (report["success"] or report.get("pass_through"))):
+                    self.belt_command = 0.0
+                self.send_belt()
+                report["belt_command_at_result_mps"] = self.belt_command
+                self.busy = False
+                self.write_result(stream, report)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(MovingPickTrial))

@@ -838,16 +838,10 @@ class VacuumPick(Node):
         self.busy = True
         self.publish_inventory()
         self.arm_clear.publish(Bool(data=False))
-        px, py, place_yaw = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
+        px, _, _ = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
         started = monotonic()
         rear_pallet = self.pallets[color][0] < 0.0
-        # The extended deck has farther slots. The collision-checked
-        # transfer at 0.90 m keeps clearance while leaving more arm reach.
         transfer_z = TRANSFER_TCP_Z if rear_pallet and abs(px) <= 0.85 else SIDE_TRANSFER_TCP_Z
-        # Only the final placement stroke rises by one carton height for
-        # the second layer. Both layers share the same front-pick posture.
-        place_z = PLACE_TCP_Z + layer * CARTON_SIZE[2]
-        pallet_approach_z = PALLET_APPROACH_Z + layer * CARTON_SIZE[2]
         # Keep the belt stopped for the entire transfer. Each
         # placement is centered on its support surface with release clearance.
         try:
@@ -871,50 +865,7 @@ class VacuumPick(Node):
             self.update_collision_scene(slot, attached=True)
             self.feedback(goal, "LIFT")
             self.vertical("lift clear of queue", transfer_z)
-            self.feedback(goal, "MOVE")
-            max_travel = {"red_5": 3.0, "green": GREEN_FIRST_TRANSFER_LIMIT}.get(slot)
-            if rear_pallet:
-                # Preserve the assigned side and clearance on the way behind the arm.
-                side_y = math.copysign(0.58, self.pallets[color][1])
-                side_yaw = self.rear_waypoint_yaw(side_y, place_yaw)
-                if color == "green":
-                    if not self.straight_transfer(
-                        "green side transfer", 0.0, side_y, transfer_z, side_yaw,
-                        allow_half_turn=False,
-                    ):
-                        raise RuntimeError(f"{slot}: approved straight side transfer unavailable.")
-                else:
-                    self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
-                              side_yaw, keep_above=True, prefer_nearby_ik=True,
-                              stop_on_tracking_error=True)
-            if max_travel is not None:
-                # These two cartons require the approved straight transfer.
-                # Abort with the carton attached if its checks fail.
-                if not self.straight_transfer(
-                    f"{color} short transfer", px, py, transfer_z - 0.03, place_yaw,
-                    descent_z=pallet_approach_z, max_travel=max_travel,
-                ):
-                    raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
-            elif color == "yellow":
-                if not self.straight_transfer("yellow transfer", px, py, transfer_z, place_yaw):
-                    raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
-            else:
-                self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True,
-                          descent_z=pallet_approach_z if color == "green" else None,
-                          prefer_nearby_ik=True, stop_on_tracking_error=True)
-            self.vertical("lower above pallet", pallet_approach_z)
-            self.feedback(goal, "PLACE")
-            self.vertical("place", place_z)
-            self.feedback(goal, "OPEN")
-            self.set_vacuum(slot, False)
-            self.update_collision_scene(slot)
-            # Reverse the short placement stroke to clear the released box.
-            # Driving straight up to transfer height from a rear pallet can
-            # exceed the wrist's available range. The next approach is
-            # planned independently against the now-placed carton.
-            self.feedback(goal, "RETURN")
-            self.vertical("retreat", pallet_approach_z)
-            self.update_collision_scene(None)
+            self.place_attached_carton(slot, color, layer, column, transfer_z, goal)
             self.completed.add(slot)
             response.success = True
             response.message = f"Placed {slot} carton."
@@ -928,6 +879,58 @@ class VacuumPick(Node):
             self.busy = False
             self.publish_inventory()
         return response
+
+
+    def place_attached_carton(self, slot, color, layer, column, transfer_z, goal=None):
+        # Both pickup modes use the same approved transfer and release.
+        px, py, place_yaw = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
+        rear_pallet = self.pallets[color][0] < 0.0
+        place_z = PLACE_TCP_Z + layer * CARTON_SIZE[2]
+        pallet_approach_z = PALLET_APPROACH_Z + layer * CARTON_SIZE[2]
+        self.feedback(goal, "MOVE")
+        max_travel = {"red_5": 3.0, "green": GREEN_FIRST_TRANSFER_LIMIT}.get(slot)
+        if rear_pallet:
+            # Preserve the assigned side and clearance on the way behind the arm.
+            side_y = math.copysign(0.58, self.pallets[color][1])
+            side_yaw = self.rear_waypoint_yaw(side_y, place_yaw)
+            if color == "green":
+                if not self.straight_transfer(
+                    "green side transfer", 0.0, side_y, transfer_z, side_yaw,
+                    allow_half_turn=False,
+                ):
+                    raise RuntimeError(f"{slot}: approved straight side transfer unavailable.")
+            else:
+                self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
+                          side_yaw, keep_above=True, prefer_nearby_ik=True,
+                          stop_on_tracking_error=True)
+        if max_travel is not None:
+            # These two cartons require the approved straight transfer.
+            # Abort with the carton attached if its checks fail.
+            if not self.straight_transfer(
+                f"{color} short transfer", px, py, transfer_z - 0.03, place_yaw,
+                descent_z=pallet_approach_z, max_travel=max_travel,
+            ):
+                raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
+        elif color == "yellow":
+            if not self.straight_transfer("yellow transfer", px, py, transfer_z, place_yaw):
+                raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
+        else:
+            self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True,
+                      descent_z=pallet_approach_z if color == "green" else None,
+                      prefer_nearby_ik=True, stop_on_tracking_error=True)
+        self.vertical("lower above pallet", pallet_approach_z)
+        self.feedback(goal, "PLACE")
+        self.vertical("place", place_z)
+        self.feedback(goal, "OPEN")
+        self.set_vacuum(slot, False)
+        self.update_collision_scene(slot)
+        # Reverse the short placement stroke to clear the released box.
+        # Driving straight up to transfer height from a rear pallet can
+        # exceed the wrist's available range. The next approach is
+        # planned independently against the now-placed carton.
+        self.feedback(goal, "RETURN")
+        self.vertical("retreat", pallet_approach_z)
+        self.update_collision_scene(None)
 
 
 def main():

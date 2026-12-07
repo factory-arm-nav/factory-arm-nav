@@ -303,6 +303,51 @@ Gazebo 검증에서 네 색 각각의 첫 칸 적재를 확인했다. RGB 요청
 `arm_speed`는 접근·운반에서 MoveIt 관절 속도 한계에 곱하는 비율이며, 흡착 직전 수직 접근의 설정은 그대로 사용한다.
 속도를 낮춰 비교하려면 실행 인자로 `belt_speed:=0.15 arm_speed:=0.24`를 지정한다. 운반 TCP 높이는 0.90–0.96 m로 설정하며, 멀리 떨어진 뒤쪽 끝 칸은 팔의 도달 범위를 확보하기 위해 0.90 m를 사용한다. 픽 노드 로그의 `arm cycle`은 접근 계획부터 후퇴 완료까지 벽시계 시간이다.
 
+## 2주차 파란 상자 한 개 이동 픽 시험
+
+분류 전용 Gazebo 시험이다. 원본 월드의 파란 상자 하나를 `x=0.75 m, y=0.68 m`에 두고 나머지 상자는 벨트 밖에 둔 월드 복사본을 사용한다. 기본 분류 런치에는 기존 정지 픽 노드가 사용된다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-select sorting_vision
+source install/setup.bash
+export ROS_DOMAIN_ID=193 GZ_PARTITION=moving_pick_trial
+ros2 launch sorting_vision sorting_arm_bench.launch.py auto_conveyor:=false \
+  world_file:="$PWD/experiments/moving_pick/world.sdf" \
+  pick_executable:=verify_moving_pick.py trial_mode:=moving_preview \
+  trial_report:="$PWD/experiments/moving_pick/preview_repeat.jsonl"
+```
+
+예비 시험은 흡착을 끈 상태에서 실행한다. 실제 시험은 새 월드를 실행해 `trial_mode:=moving_pick`과 새 보고서 경로를 지정한다. 월드 복사본은 `verify_rgb_pick.py --color blue --make-world`로 만든 뒤 `box_blue`의 초기 y를 조정할 수 있다.
+
+RGB의 보정 구간 ETA로 궤적 시작 시각을 계산한다. MoveIt 직선 궤적은 벨트의 이동 거리와 시간에 맞춰 다시 시간표를 매긴다. Gazebo 자세는 접촉 허용 범위와 배치 결과 검증에 사용하며, 흡착 성공 후에는 기존 파랑 팔레트 운반·배치 동작을 사용한다. 검증 대상은 한 개의 파란 상자와 고정 벨트 명령 0.10 m/s다. 오류 시 시험 벨트를 정지한다.
+
+### 파랑 이동 픽 자동 요청 시험
+
+같은 격리 월드에서 위 런치의 `trial_mode`를 `moving_auto`로 지정하고, `pick_station_bridge:=true`를 추가한다. 정지 픽 전환을 검증하려면 새 월드에서 `trial_mode:=moving_fallback`을 사용한다. 이 모드는 동기 하강 직전 실패를 의도적으로 넣어, 같은 상자를 기존 스테이션에 정지시킨 뒤 정지 픽을 실행한다.
+
+같은 ROS 도메인의 다른 터미널에서 아래 명령을 실행한다.
+
+```bash
+ros2 run sorting_vision verify_moving_manager.py --ros-args -p use_sim_time:=true \
+  -p shadow:=false -p report:="$PWD/experiments/moving_pick/manager_repeat.jsonl"
+```
+
+```bash
+ros2 service call /sort_manager/start factory_interfaces/srv/StartSorting '{target_count: 1}'
+ros2 topic echo /inventory --qos-durability transient_local
+```
+
+`shadow:=true`는 RGB에서 생성한 요청 후보만 기록한다. 실제 시험에서는 분류 시작 시 벨트가 정지해 있으므로 요청에는 현재 RGB 자세와 ID를 넣고, 팔 서버가 벨트를 시작한 뒤 다음 RGB 메시지의 유효한 ETA를 사용한다. 분류 관리자는 결과 수신 후 상자 위치까지 확인해 재고를 1회 갱신한다. 이 구성은 파란 상자 한 개를 검증하는 벤치용이며, 공용 월드 분류 관리자와 나머지 색상은 별도 통합 대상이다.
+
+`trial_mode:=moving_continuous`는 팔레트 배치와 재고 확인 이후에도 벨트 명령을 0.10 m/s로 유지한다. 이 모드에서는 하강 전 교차점을 놓치면 정지 픽을 요청하지 않고 상자가 지나가게 둔다. 팔 실행이나 흡착에서 복구가 필요한 오류가 발생하면 벨트를 정지한다. 시험을 종료하면 해당 Gazebo 벤치도 종료한다.
+
+### 네 색 이동 픽 격리 시험
+
+팔 런치와 시험용 분류 관리자에 동일한 `trial_color`를 지정한다. 단독 검증에는 `blue`, `red`, `green`, `yellow` 중 하나를 사용하고 해당 상자 하나만 벨트에 놓는다. 색별 첫 칸의 안착을 확인한 후 해당 색 재고를 한 번 증가시킨다. 동기 상승 뒤에는 정지 픽과 같은 색별 운반·배치 함수를 호출한다. 초록은 승인된 직선 운반의 인계 위치에 가깝도록 동기 하강과 상승의 시작점을 앞당긴다.
+
+한 월드에서 연속 검증할 때는 팔 런치에 `trial_mode:=moving_continuous trial_color:=all`, 시험용 관리자에 `-p trial_color:=all`을 준다. 파랑을 벨트에 두고 나머지 상자는 벨트 밖에 주차한 월드에서 `target_count: 4`로 한 번 시작한다. 관리자가 직전 상자의 팔레트 안착을 확인한 뒤 다음 색을 상류에 공급한다. 컨베이어는 적재 사이에도 구동한다. 이 시험은 순차 투입을 검증한다.
+
 ## 공용 월드에서 지게차와 연동
 
 현재 통합 런치는 시험용입니다. 독립 벤치의 32개 적재 검증과 별도로,

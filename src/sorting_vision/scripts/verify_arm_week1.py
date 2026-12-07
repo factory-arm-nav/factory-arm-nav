@@ -37,14 +37,14 @@ class ArmTrial(VacuumPick):
             sleep(0.05)
         raise RuntimeError(message)
 
-    def carton(self):
+    def carton(self, name="box_blue"):
         if self.cartons is None or monotonic() - self.cartons[0] > 1.5:
             raise RuntimeError("No fresh carton scene.")
         _, sensor = self.cartons
         for item in sensor.model:
-            if item.name == "box_blue":
+            if item.name == name:
                 return carton_pose(item, sensor.pose.position)
-        raise RuntimeError("Blue trial carton is outside the scene.")
+        raise RuntimeError(f"{name} is outside the trial scene.")
 
     def tcp(self, stamp=None):
         return self.tf.lookup_transform("world", "gripper_tcp", stamp or rclpy.time.Time()).transform
@@ -184,9 +184,9 @@ class ArmTrial(VacuumPick):
                 self.carry(stream)
 
 
-def main():
+def main(node_type=ArmTrial):
     rclpy.init()
-    node = ArmTrial()
+    node = node_type()
     executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
     worker = Thread(target=executor.spin)
