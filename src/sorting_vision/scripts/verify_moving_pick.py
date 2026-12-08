@@ -3,6 +3,7 @@
 
 import json
 import math
+import os
 from time import monotonic, sleep
 
 import rclpy
@@ -20,7 +21,7 @@ from tf2_ros import TransformException
 
 from overhead_vision import ETA_CALIBRATION_MAX_Y, ETA_CALIBRATION_MIN_Y, ETA_LINE_Y
 from vacuum_pick import (
-    CARTON_SIZE, INVENTORY_COLORS, SIDE_TRANSFER_TCP_Z, TRANSFER_TCP_Z,
+    CARTON_SIZE, CARTON_SLOTS, INVENTORY_COLORS, SIDE_TRANSFER_TCP_Z, STACK_SLOT_INDICES, TRANSFER_TCP_Z,
     SUCTION_GAP, await_result, pallet_slot_pose,
 )
 from verify_arm_week1 import ArmTrial, main
@@ -34,6 +35,10 @@ END_Y = -0.14
 
 def seconds(stamp):
     return stamp.sec + stamp.nanosec / 1e9
+
+
+class InterceptionMiss(RuntimeError):
+    """No trajectory was sent before the interception window closed."""
 
 
 class MovingPickTrial(ArmTrial):
@@ -54,6 +59,7 @@ class MovingPickTrial(ArmTrial):
         self.detection = None
         self.detections_by_color = {}
         self.forecast_by_color = {}
+        self.eta_diagnostics = os.environ.get("SORTING_ETA_DIAGNOSTICS") == "1"
         self.belt_command = 0.0
         self.belt_output = (self.create_publisher(Bool, "/sorting_bench/moving_belt", 10)
                             if self.factory_trial else self.create_publisher(Float64, "/conveyor/cmd_vel", 10))
@@ -74,7 +80,9 @@ class MovingPickTrial(ArmTrial):
         color = request.color.lower()
         msg = self.detections_by_color.get(color)
         if (self.goal_taken or self.factory_mode != self.factory_trial or self.fault or color not in INVENTORY_COLORS
-                or request.stop_and_pick or (not self.sequence and color != self.color) or request.slot_index != 0
+                or request.stop_and_pick or (not (self.sequence or self.factory_trial) and color != self.color)
+                or not any(request.slot_index in row for row in STACK_SLOT_INDICES)
+                or (not self.factory_trial and request.slot_index != 0)
                 or not 0 <= self.now() - seconds(request.stamp) <= 0.75):
             return GoalResponse.REJECT
         self.color, self.box_name, self.detection = color, f"box_{color}", msg
@@ -97,7 +105,7 @@ class MovingPickTrial(ArmTrial):
             response.error = str(error)
             goal.abort()
         finally:
-            if self.sequence and response.success:
+            if (self.sequence or self.factory_trial) and response.success:
                 self.goal_taken = False
             self.operation_lock.release()
         return response
@@ -111,9 +119,18 @@ class MovingPickTrial(ArmTrial):
                 self.detection = message
             # During later approaches the belt is already moving, so retain
             # valid estimates even while MoveIt is preparing the trajectory.
-            if (seconds(message.eta) > 0 and ETA_CALIBRATION_MIN_Y <= p.y <= ETA_CALIBRATION_MAX_Y
-                    and 0 <= self.now() - seconds(message.header.stamp) < 0.25):
-                self.forecast_by_color[color] = (message.track_id, seconds(message.eta))
+            eta = seconds(message.eta)
+            stamp = seconds(message.header.stamp)
+            sim_now = self.now()
+            accepted = (eta > 0 and ETA_CALIBRATION_MIN_Y <= p.y <= ETA_CALIBRATION_MAX_Y
+                        and 0 <= sim_now - stamp < 0.25)
+            if accepted:
+                self.forecast_by_color[color] = (message.track_id, eta)
+            if self.eta_diagnostics and color == self.color:
+                self.get_logger().info(
+                    f"RGB ETA: track={message.track_id} y={p.y:.4f} stamp={stamp:.3f} "
+                    f"eta={eta:.3f} sim_time={sim_now:.3f} accepted={accepted}"
+                )
 
     def send_belt(self):
         if self.factory_trial:
@@ -129,6 +146,13 @@ class MovingPickTrial(ArmTrial):
 
     def now(self):
         return self.get_clock().now().nanoseconds / 1e9
+
+    def scheduled_intercept(self, eta, start_y):
+        # Green crosses upstream of the common ETA reference. In the factory
+        # trial the carton led the tool by about 14 mm at 0.10 m/s.
+        # Adjust launch time while retaining the approved trajectory.
+        early_start = 0.12 if self.factory_trial and self.color == "green" else 0.0
+        return eta + (ETA_LINE_Y - start_y) / BELT_SPEED - early_start
 
     def make_trajectory(self, top):
         tool = self.tf.lookup_transform("world", "tool0", rclpy.time.Time()).transform
@@ -186,23 +210,48 @@ class MovingPickTrial(ArmTrial):
         return trajectory, tcp.y
 
     def intercept_start(self, track, start_y):
-        deadline = monotonic() + 20
-        while rclpy.ok() and monotonic() < deadline:
+        previous_sim_time = self.now()
+        sim_deadline = previous_sim_time + 20.0
+        last_clock_progress = monotonic()
+        # The ETA and trajectory use simulation time. Wall time only guards
+        # against a paused Gazebo or a disconnected clock.
+        while rclpy.ok():
+            sim_now = self.now()
+            if sim_now < previous_sim_time:
+                raise RuntimeError("Gazebo clock moved backwards while waiting for the RGB interception.")
+            if sim_now > previous_sim_time:
+                previous_sim_time = sim_now
+                last_clock_progress = monotonic()
+            elif monotonic() - last_clock_progress >= 5.0:
+                raise RuntimeError(f"Gazebo clock stopped advancing at {sim_now:.3f} s during RGB interception.")
+            if sim_now >= sim_deadline:
+                break
             msg = self.detection
             if msg.track_id != track:
-                raise RuntimeError("RGB track changed on the way to interception.")
+                raise RuntimeError(
+                    f"RGB track changed on the way to interception: expected={track}, "
+                    f"observed={msg.track_id}, stamp={seconds(msg.header.stamp):.6f}, "
+                    f"y={msg.position.y:.4f}, sim_time={self.now():.6f}."
+                )
             forecast = self.forecast_by_color.get(self.color)
             if forecast is not None and forecast[0] == track:
                 # ETA references y=+0.35 m. Use the remaining travel to
                 # schedule the start of the belt-synchronized trajectory.
                 latest_eta = forecast[1]
-                start = latest_eta + (ETA_LINE_Y - start_y) / BELT_SPEED
-                if self.now() >= start:
-                    if self.now() - start > 0.10:
-                        raise RuntimeError("The planned intersection window was missed.")
+                start = self.scheduled_intercept(latest_eta, start_y)
+                if sim_now >= start:
+                    if sim_now - start > 0.10:
+                        raise InterceptionMiss("The planned intersection window was missed.")
                     return latest_eta, start
             sleep(0.01)
-        raise RuntimeError("No valid RGB arrival forecast.")
+        forecast = self.forecast_by_color.get(self.color)
+        if forecast is not None and forecast[0] == track:
+            start = self.scheduled_intercept(forecast[1], start_y)
+            raise InterceptionMiss(
+                f"RGB interception wait expired: track={track}, eta={forecast[1]:.3f}, "
+                f"scheduled_start={start:.3f}, sim_time={self.now():.3f}."
+            )
+        raise InterceptionMiss(f"No accepted RGB arrival forecast for track {track}; sim_time={self.now():.3f}.")
 
     def follow(self, trajectory, top, report):
         start = self.now()
@@ -242,11 +291,11 @@ class MovingPickTrial(ArmTrial):
                     relative_speed = math.inf
                     if previous is not None:
                         relative_speed = ((p.y - previous[1]) - (y - previous[2])) / (stamp - previous[0])
-                    if (not self.preview and self.states.get(self.color) != "attached"
+                    if (not self.preview and self.states.get(self.box_name.removeprefix("box_")) != "attached"
                             and xy <= 0.012 and abs(height_gap - SUCTION_GAP) <= 0.006
                             and abs(relative_speed) <= 0.04
                             and 1 - 2 * (q.x*q.x + q.y*q.y) <= -0.995):
-                        self.attach[self.color].publish(Empty())
+                        self.attach[self.box_name.removeprefix("box_")].publish(Empty())
                         if not issued:
                             report.update(contact_sim_time=stamp, contact_xy_error_mm=xy * 1000,
                                           contact_gap_mm=height_gap * 1000,
@@ -263,7 +312,7 @@ class MovingPickTrial(ArmTrial):
                           tracking_samples=samples)
         if best is None or best > 0.012:
             raise RuntimeError("The TCP did not enter the moving contact tolerance.")
-        if not self.preview and (not issued or self.states.get(self.color) != "attached"
+        if not self.preview and (not issued or self.states.get(self.box_name.removeprefix("box_")) != "attached"
                                  or self.carton(self.box_name)[2] < top + 0.05):
             raise RuntimeError("Moving grasp was not retained during the lift.")
 
@@ -284,10 +333,10 @@ class MovingPickTrial(ArmTrial):
     def stopped_fallback(self, report, goal):
         # Only a pre-descent miss may use the existing stopped picker.
         # Wait for the same carton to reach the normal station before braking.
-        if self.states.get(self.color) != "detached" or self.carton(self.box_name)[1] < 0.06:
+        if self.states.get(self.box_name.removeprefix("box_")) != "detached" or self.carton(self.box_name)[1] < 0.06:
             raise RuntimeError("Fallback unavailable: carton is beyond the safe stopping window.")
         self.wait_for(lambda: self.carton(self.box_name)[1] <= 0.12,
-                      "Fallback carton never reached the stop station.", timeout=8)
+                      "Fallback carton never reached the stop station.", timeout=60 if self.factory_trial else 8)
         if self.carton(self.box_name)[1] < 0.06:
             raise RuntimeError("Fallback stop window was missed.")
         self.belt_command = 0.0
@@ -297,18 +346,36 @@ class MovingPickTrial(ArmTrial):
         self.wait_for(lambda: self.belt is not None and self.belt[1] == 0.0
                       and monotonic() - self.belt[0] > 0.4,
                       "Fallback belt did not settle.")
-        response = self.run_pick(Trigger.Response(), False, None)
+        placement = None
+        if self.factory_trial:
+            layer, column = divmod(goal.request.slot_index, 6)
+            placement = (self.box_name.removeprefix("box_"), layer, column)
+        response = self.run_pick(Trigger.Response(), False, None, placement=placement)
         if not response.success:
             raise RuntimeError(response.message)
         report.update(placed=True, placed_center=self.carton(self.box_name)[:3])
 
     def run_trial(self, goal=None):
         report = {"color": self.color, "preview": self.preview, "success": False, "placed": False}
-        with self.report.open("a" if self.sequence else "x") as stream:
+        with self.report.open("a" if self.sequence or self.factory_trial else "x") as stream:
             try:
+                layer, column = divmod(goal.request.slot_index, 6) if goal is not None else (0, 0)
+                if self.factory_trial:
+                    # The manager spawns one active carton. Bind it by its belt
+                    # location and color so reused colors use the right vacuum joint.
+                    self.wait_for(lambda: self.cartons is not None, "No common-world carton poses.")
+                    camera = self.cartons[1]
+                    names = [model.name for model in camera.model
+                             if model.name.removeprefix("box_") in CARTON_SLOTS
+                             and CARTON_SLOTS[model.name.removeprefix("box_")][0] == self.color
+                             and 0.55 <= camera.pose.position.x + model.pose.position.z <= 0.95]
+                    if len(names) != 1:
+                        raise RuntimeError("Expected one matching carton on the common belt.")
+                    self.box_name = names[0]
+                report.update(carton=self.box_name, layer=layer, column=column)
                 self.wait_for(lambda: self.cartons is not None and self.joint_sample is not None
                               and self.execute.server_is_ready() and self.fk.service_is_ready()
-                              and self.states.get(self.color) == "detached"
+                              and self.states.get(self.box_name.removeprefix("box_")) == "detached"
                               and self.detection is not None
                               and (goal is None or self.detection.track_id == goal.request.track_id)
                               and self.belt_output.get_subscription_count() > 0,
@@ -327,7 +394,7 @@ class MovingPickTrial(ArmTrial):
                 if goal is not None and goal.request.track_id != msg.track_id:
                     raise RuntimeError("RGB track changed after the manager requested the pick.")
                 report["track_id"] = msg.track_id
-                self.update_collision_scene(self.color)
+                self.update_collision_scene(self.box_name.removeprefix("box_"))
                 self.move("moving pick standby", msg.position.x, START_Y + self.intercept_offset(),
                           msg.position.z + 0.095,
                           msg.yaw, front_pick=True)
@@ -340,10 +407,16 @@ class MovingPickTrial(ArmTrial):
                                   "The manager or conveyor did not grant moving permission.", timeout=3)
                 try:
                     eta, start = self.intercept_start(msg.track_id, start_y)
-                except RuntimeError:
+                except RuntimeError as error:
                     if self.factory_trial:
-                        raise
-                    if self.continuous and self.states.get(self.color) == "detached":
+                        # A recovery is safe only before execution, for the same carton.
+                        if not isinstance(error, InterceptionMiss):
+                            raise
+                        report["interception_miss"] = str(error)
+                        self.stopped_fallback(report, goal)
+                        report["success"] = True
+                        return
+                    if self.continuous and self.states.get(self.box_name.removeprefix("box_")) == "detached":
                         # A pre-descent miss needs no arm recovery. The
                         # isolated belt can carry the unpicked carton past.
                         report["pass_through"] = True
@@ -363,21 +436,21 @@ class MovingPickTrial(ArmTrial):
                 self.follow(trajectory, msg.position.z, report)
                 report["lift_verified"] = not self.preview
                 if not self.preview:
-                    self.update_collision_scene(self.color, attached=True)
-                    x, y, _ = pallet_slot_pose(self.color, 0, self.pallets, self.slot_spacing)
+                    self.update_collision_scene(self.box_name.removeprefix("box_"), attached=True)
+                    x, y, _ = pallet_slot_pose(self.color, column, self.pallets, self.slot_spacing)
                     transfer_z = (TRANSFER_TCP_Z if self.pallets[self.color][0] < 0.0 and abs(x) <= 0.85
                                   else SIDE_TRANSFER_TCP_Z)
                     # The moving lift hands off at the existing clearance
                     # height before running the same color-specific transfer.
                     if abs(self.tcp().translation.z - transfer_z) > 0.005:
                         self.vertical("match approved clearance", transfer_z)
-                    self.place_attached_carton(self.color, self.color, 0, 0, transfer_z, goal)
+                    self.place_attached_carton(self.box_name.removeprefix("box_"), self.color, layer, column, transfer_z, goal)
                     sleep(0.35)
                     px, py, pz, _ = self.carton(self.box_name)
                     report["placed_center"] = [px, py, pz]
-                    report["placed"] = math.hypot(px - x, py - y) <= 0.04 and abs(pz - 0.21) <= 0.02
+                    report["placed"] = math.hypot(px - x, py - y) <= 0.04 and abs(pz - (0.21 + layer * CARTON_SIZE[2])) <= 0.02
                     if not report["placed"]:
-                        raise RuntimeError(f"The carton did not settle on {self.color} pallet slot 0.")
+                        raise RuntimeError(f"The carton did not settle on {self.color} pallet slot {layer}:{column}.")
                 report["success"] = True
             except (RuntimeError, TransformException) as error:
                 report["error"] = str(error)

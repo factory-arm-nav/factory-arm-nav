@@ -350,9 +350,9 @@ ros2 topic echo /inventory --qos-durability transient_local
 
 ## 공용 월드에서 지게차와 연동
 
-### 공용 월드 파랑 이동 픽 선택 시험
+### 공용 월드 이동 픽 시험
 
-`integrated_factory.launch.py`의 `moving_mode` 기본값은 `off`다. `shadow`에서는 공용 월드에서 실제 상자와 팔레트를 확인하고 RGB ID, 목표 칸, 좌표를 기록한다. 팔에 픽 액션은 보내지 않는다. `moving`에서는 파랑 한 개에 한해 기존 `/arm/pick_place`에 이동 요청을 보낸다. 분류 관리자와 팔이 동시에 구동을 허가하는 동안에만 기존 컨베이어 노드가 0.10 m/s를 발행한다. 팔레트 실측을 확인한 뒤 기존 재고 갱신을 실행한다.
+`integrated_factory.launch.py`의 `moving_mode` 기본값은 `off`다. `shadow`에서는 공용 월드에서 실제 상자와 팔레트를 확인하고 RGB ID, 목표 칸, 좌표를 기록한다. 팔에 픽 액션은 보내지 않는다. `moving`에서는 상자를 한 개씩 공급하고, RGB 추적 ID와 색별 다음 빈 칸을 기존 `/arm/pick_place`로 전달한다. 분류 관리자와 팔이 동시에 구동을 허가하는 동안에만 기존 컨베이어 노드가 0.10 m/s를 발행한다. 팔레트 실측을 확인한 뒤 기존 재고 갱신을 실행한다.
 
 지게차를 제외하고 분류 체인만 검증할 때는 아래처럼 실행한다. 이 경우 생성된 시험 월드 복사본에서 UR 베이스와 겹치는 임시 받침대의 충돌 형상을 제외하고 외형은 유지한다.
 
@@ -362,7 +362,7 @@ ros2 launch sorting_vision integrated_factory.launch.py start_forklift:=false \
   headless:=true moving_mode:=shadow
 ```
 
-동일한 ROS 도메인의 다른 터미널에서 `/sort_manager/start`에 `target_count: 1`을 호출한다. 실제 동작 시험은 새 월드에서 `moving_mode:=moving`과 새 `moving_report` 경로를 지정한다. 이 선택 시험은 N=1로 제한되며 지게차 반출을 검증하지 않는다.
+동일한 ROS 도메인의 다른 터미널에서 `/sort_manager/start`에 `target_count: 1`을 호출한다. 실제 동작 시험은 새 월드에서 `moving_mode:=moving`과 새 `moving_report` 경로를 지정한다. `shadow`는 파랑 1개로 제한한다. `moving`에서 `target_count: 4`는 파랑·빨강·초록·노랑을 한 개씩 공급한다. 새 월드에서 `target_count: 12`는 파랑 4·빨강 3·초록 2·노랑 3개의 배치를 목표로 한다. 흡착 전에 교차 시점을 놓친 경우에만 같은 상자에 정지 픽을 시도하고, 반출 예약 중에는 새 상자 공급과 팔 픽 요청을 멈춘다.
 
 현재 통합 런치는 시험용입니다. 독립 벤치의 32개 적재 검증과 별도로,
 공용 월드에서 적재·반출·재적재까지 이어지는 물리 시험을 통과해야 합니다.

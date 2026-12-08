@@ -106,8 +106,8 @@ class FactorySortManager(Node):
                 or not 0 < request.target_count <= len(CARTON_SLOTS) - len(self.done)):
             response.message = "Busy, faulted, or target is outside the remaining carton supply."
             return response
-        if self.moving_mode != "off" and (request.target_count != 1 or self.done):
-            response.message = "The common-world moving trial accepts one initial blue carton."
+        if self.moving_mode == "shadow" and (request.target_count != 1 or self.done):
+            response.message = "The shadow trial accepts one initial blue carton."
             return response
         self.target = len(self.done) + request.target_count
         self.running = True
@@ -245,13 +245,19 @@ class FactorySortManager(Node):
             return
 
     def request_moving_trial(self, poses):
-        name, color = "box_blue", "blue"
-        pose = poses.get(name)
-        if pose is None or not self.pallet(color, poses) or self.counts[color]:
+        active = [name for name in poses if name in self.carton_models and name not in self.done]
+        if len(active) != 1:
             return
+        name = active[0]
+        color = CARTON_SLOTS[name.removeprefix("box_")][0]
+        pose = poses[name]
+        if not self.pallet(color, poses) or self.counts[color] >= 8:
+            return
+        layer, column = divmod(self.counts[color], 4)
+        slot_index = STACK_SLOT_INDICES[layer][column]
         fresh = [(hypot(msg.position.x - pose.position.x, msg.position.y - pose.position.y), msg)
                  for stamp, msg in self.detections.values()
-                 if monotonic() - stamp < 0.30 and msg.color == "BLUE"
+                 if monotonic() - stamp < 0.30 and msg.color == color.upper()
                  and msg.header.frame_id == "world" and 0.55 <= msg.position.y <= 0.80]
         if not fresh:
             return
@@ -268,15 +274,33 @@ class FactorySortManager(Node):
             return
         if not self.pick.server_is_ready():
             return
-        goal = PickPlace.Goal(color="BLUE", track_id=msg.track_id, stop_and_pick=False,
-                              slot_index=0, pick_position=msg.position, pick_yaw=msg.yaw,
+        goal = PickPlace.Goal(color=color.upper(), track_id=msg.track_id, stop_and_pick=False,
+                              slot_index=slot_index, pick_position=msg.position, pick_yaw=msg.yaw,
                               stamp=msg.header.stamp, belt_velocity=msg.velocity)
         self.operation = ("moving",)
-        self.get_logger().info(f"MOVING: requested {name} track={msg.track_id} slot=0")
-        self.send(self.pick, goal, lambda result: self.finish_pick(result, name, color, 0, 0))
+        self.get_logger().info(f"MOVING: requested {name} track={msg.track_id} slot={slot_index}")
+        self.send(self.pick, goal, lambda result: self.finish_pick(result, name, color, layer, column),
+                  feedback=self.moving_feedback)
+
+    def moving_feedback(self, message):
+        if message.feedback.stage == "STOPPED_FALLBACK" and self.operation == ("moving",):
+            self.started_stops += 1
+            self.operation = ("pick",)
 
     def feed(self):
-        name = next((item for item in self.carton_models if item not in self.done), None)
+        available = [item for item in self.carton_models if item not in self.done]
+        if self.moving_mode == "moving":
+            # Supply one carton at a time, cycling through colors while a pallet has space.
+            preferred = ["blue", "red", "green", "yellow"]
+            if self.target == 12:
+                preferred = preferred * 2 + ["blue", "red", "yellow", "blue"]
+            offset = len(self.done) % len(preferred)
+            colors = preferred[offset:] + preferred[:offset]
+            _, poses = self.snapshot
+            available = [item for color in dict.fromkeys(colors)
+                         if self.pallet(color, poses) and self.counts[color] < 8
+                         for item in available if CARTON_SLOTS[item.removeprefix("box_")][0] == color]
+        name = next(iter(available), None)
         if name is None:
             self.running = False
             return

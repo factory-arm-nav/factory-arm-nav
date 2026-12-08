@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
-                            OpaqueFunction, RegisterEventHandler, TimerAction)
+                            OpaqueFunction, RegisterEventHandler, SetEnvironmentVariable, TimerAction)
 from launch.event_handlers import OnShutdown
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -50,13 +50,22 @@ def launch_factory(context):
     bridge_file.write_text(yaml.safe_dump([
         {"ros_topic_name": "/clock", "gz_topic_name": "/world/factory/clock",
          "ros_type_name": "rosgraph_msgs/msg/Clock", "gz_type_name": "gz.msgs.Clock",
-         "direction": "GZ_TO_ROS"},
+         # Match the standard ROS clock QoS so subscribers receive current simulation time.
+         "direction": "GZ_TO_ROS", "qos_profile": "CLOCK"},
         {"service_name": "/world/factory/create", "ros_type_name": "ros_gz_interfaces/srv/SpawnEntity",
          "gz_req_type_name": "gz.msgs.EntityFactory", "gz_rep_type_name": "gz.msgs.Boolean"},
     ]))
     own_launch = Path(get_package_share_directory("sorting_vision")) / "launch"
     forklift_launch = Path(get_package_share_directory("forklift_navigation")) / "launch"
-    return [
+    # WSL Fast DDS shared-memory port locks can block ROS discovery. Keep
+    # explicit transport settings and other DDS implementations intact.
+    environment = context.environment
+    use_wsl_udp = ("microsoft" in os.uname().release.lower()
+                   and environment.get("RMW_IMPLEMENTATION", "") in (
+                       "", "rmw_fastrtps_cpp", "rmw_fastrtps_dynamic_cpp")
+                   and "FASTDDS_BUILTIN_TRANSPORTS" not in environment)
+    transport = [SetEnvironmentVariable("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")] if use_wsl_udp else []
+    return transport + [
         AppendEnvironmentVariable("GZ_SIM_RESOURCE_PATH", str(share / "models")),
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: files.cleanup())])),
         ExecuteProcess(cmd=["gz", "sim", "-r", "-s", "--headless-rendering", str(world_path)], output="screen"),

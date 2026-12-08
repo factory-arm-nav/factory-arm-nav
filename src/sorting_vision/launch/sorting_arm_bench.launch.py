@@ -19,7 +19,13 @@ from moveit_configs_utils import MoveItConfigsBuilder
 def generate_launch_description():
     share = Path(get_package_share_directory("sorting_vision"))
     projection_guard = Path(get_package_prefix("sorting_vision")) / "lib/libsorting_ompl_optional_projection.so"
-    move_group_preload = ":".join(filter(None, (str(projection_guard), os.environ.get("LD_PRELOAD"))))
+    # The execution manager unloads its plugin before its ROS node is destroyed.
+    # Retain the controller library while the node releases its callbacks.
+    controller_plugin = (Path(get_package_prefix("moveit_simple_controller_manager"))
+                         / "lib/libmoveit_simple_controller_manager.so")
+    move_group_preload = ":".join(filter(
+        None, (str(projection_guard), str(controller_plugin), os.environ.get("LD_PRELOAD")),
+    ))
     rviz = LaunchConfiguration("rviz")
     vacuum_pick = LaunchConfiguration("vacuum_pick")
     world = ET.parse(share / "worlds/sorting_bench.sdf")

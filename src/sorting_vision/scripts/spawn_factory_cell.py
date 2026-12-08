@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Load the sorting equipment into the existing factory world."""
 import argparse
-from math import cos, sin
+from math import cos, isfinite, sin
 from pathlib import Path
 from time import monotonic, sleep
 import xml.etree.ElementTree as ET
@@ -9,8 +9,12 @@ import xml.etree.ElementTree as ET
 from ament_index_python.packages import get_package_share_directory
 from control_msgs.action import FollowJointTrajectory
 from controller_manager_msgs.srv import ListControllers
+from moveit_msgs.srv import GetMotionPlan, GetPositionIK
 import rclpy
 from rclpy.action import ActionClient
+from rclpy.qos import qos_profile_sensor_data
+from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
 from gz.msgs10.boolean_pb2 import Boolean
 from gz.msgs10.entity_pb2 import Entity
@@ -18,6 +22,8 @@ from gz.msgs10.entity_factory_v_pb2 import EntityFactory_V
 from gz.msgs10.pose_v_pb2 import Pose_V
 from gz.transport13 import Node
 import yaml
+
+from vacuum_pick import STARTUP_IK_TIMEOUT, UR_JOINTS
 
 
 def wait_for_active_controller(node, controller_name, timeout):
@@ -45,6 +51,53 @@ def wait_for_active_controller(node, controller_name, timeout):
     raise SystemExit(f"UR10e controller {controller_name} did not become active (last state: {last_state}).")
 
 
+def wait_for_planning_inputs(node, timeout):
+    clock_stamp = joint_stamp = None
+    clock_advanced_at = joints_received_at = float("-inf")
+
+    def receive_clock(message):
+        nonlocal clock_stamp, clock_advanced_at
+        stamp = rclpy.time.Time.from_msg(message.clock).nanoseconds
+        if clock_stamp is not None and stamp > clock_stamp:
+            clock_advanced_at = monotonic()
+        elif clock_stamp is None or stamp < clock_stamp:
+            clock_advanced_at = float("-inf")
+        clock_stamp = stamp
+
+    def receive_joints(message):
+        nonlocal joint_stamp, joints_received_at
+        joints = dict(zip(message.name, message.position))
+        if all(name in joints and isfinite(joints[name]) for name in UR_JOINTS):
+            joint_stamp = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds
+            joints_received_at = monotonic()
+
+    node.create_subscription(Clock, "/clock", receive_clock, qos_profile_sensor_data)
+    node.create_subscription(JointState, "/joint_states", receive_joints, qos_profile_sensor_data)
+    ik = node.create_client(GetPositionIK, "/compute_ik")
+    plan = node.create_client(GetMotionPlan, "/plan_kinematic_path")
+    deadline = monotonic() + timeout
+    pending = []
+    while rclpy.ok() and monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=min(0.2, max(0.0, deadline - monotonic())))
+        now = monotonic()
+        pending = []
+        # Check clock progress and ROS timestamps as well as receipt time so
+        # old joint messages or a paused simulator cannot start the first MoveIt request.
+        if now - clock_advanced_at > 2.0:
+            pending.append("advancing /clock")
+        if (joint_stamp is None or clock_stamp is None or joint_stamp <= 0
+                or now - joints_received_at > 2.0 or abs(clock_stamp - joint_stamp) > 500_000_000):
+            pending.append("fresh UR10e /joint_states")
+        if not ik.service_is_ready():
+            pending.append("/compute_ik")
+        if not plan.service_is_ready():
+            pending.append("/plan_kinematic_path")
+        if not pending:
+            node.get_logger().info("Gazebo clock, six UR10e joints, and MoveIt services are ready.")
+            return
+    raise SystemExit(f"UR10e planning inputs not ready: {', '.join(pending) or 'ROS shut down'}.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("clear", "equipment"))
@@ -68,20 +121,30 @@ def main():
         controller_name = "joint_trajectory_controller"
         controller = ActionClient(node, FollowJointTrajectory, f"/{controller_name}/follow_joint_trajectory")
         park = node.create_client(Trigger, "/sorting_vacuum_pick/initialize")
-        if not controller.wait_for_server(timeout_sec=75) or not park.wait_for_service(timeout_sec=15):
-            raise SystemExit("UR10e action server or initialization service is not ready.")
+        if not controller.wait_for_server(timeout_sec=75):
+            raise SystemExit("UR10e joint trajectory action server is not ready.")
+        if not park.wait_for_service(timeout_sec=15):
+            raise SystemExit("UR10e initialization service is not ready.")
         # An advertised action can reject goals until ros2_control activates the controller.
         wait_for_active_controller(node, controller_name, timeout=60)
-        node.get_logger().info(f"{controller_name} is active; requesting the UR10e startup pose.")
-        future = park.call_async(Trigger.Request())
-        rclpy.spin_until_future_complete(node, future, timeout_sec=80)
-        response = future.result() if future.done() else None
+        for attempt in range(2):
+            wait_for_planning_inputs(node, timeout=45)
+            node.get_logger().info(f"{controller_name} is active; requesting the UR10e startup pose.")
+            future = park.call_async(Trigger.Request())
+            rclpy.spin_until_future_complete(node, future, timeout_sec=80)
+            response = future.result() if future.done() else None
+            # The first IK request cannot move the arm. Later timeouts may
+            # happen after a trajectory was sent, so never resubmit those.
+            if response is None or response.success or response.message != STARTUP_IK_TIMEOUT or attempt:
+                break
+            node.get_logger().warning("First startup IK timed out; rechecking inputs before one retry.")
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
     if response is None or not response.success:
         raise SystemExit("UR10e could not reach its startup pose: "
-                         + (response.message if response else "timeout"))
+                         + (response.message if response else "initialization service timed out after 80 s"))
+    print("UR10e startup pose reached.", flush=True)
     # The forklift spawner releases the startup joints before sorting is
     # launched. Restore the documented starting poses after that release.
     share = Path(get_package_share_directory("factory_gazebo"))

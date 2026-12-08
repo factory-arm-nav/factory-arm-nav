@@ -74,6 +74,9 @@ UR_JOINTS = (
 # Reference bend for the front pick: elevated elbow, forearm reaching
 # across the belt, and wrist turned down. IK still uses each measured carton.
 FRONT_PICK_SEED = (-0.09, -1.49, 1.35, -1.44, -1.57, 0.03)
+STARTUP_STAGE = "initialize above conveyor"
+STARTUP_IK_REQUEST = "first startup /compute_ik request"
+STARTUP_IK_TIMEOUT = f"Timed out waiting for {STARTUP_IK_REQUEST}."
 
 
 def carton_pose(model, sensor_position):
@@ -85,11 +88,11 @@ def carton_pose(model, sensor_position):
     return sensor_position.x + point.z, sensor_position.y + point.y, sensor_position.z - point.x, yaw
 
 
-def await_result(future, timeout):
+def await_result(future, timeout, operation="ROS response"):
     finished = Event()
     future.add_done_callback(lambda _: finished.set())
     if not finished.wait(timeout):
-        raise RuntimeError("Timed out waiting for ROS response.")
+        raise RuntimeError(f"Timed out waiting for {operation}.")
     return future.result()
 
 
@@ -306,11 +309,15 @@ class VacuumPick(Node):
         ik.timeout.nanosec = 250_000_000
         return request
 
-    def front_pick_goal(self, x, y, z, yaw):
+    def front_pick_goal(self, x, y, z, yaw, startup=False):
         # Keep the existing front-pick bend and try the symmetric wrist angle.
         request = self.pose_ik_request(x, y, z, yaw + math.pi, FRONT_PICK_SEED)
         ik = request.ik_request
-        result = await_result(self.ik.call_async(request), 5.0)
+        if startup:
+            self.get_logger().info("UR10e startup: requesting /compute_ik.")
+        result = await_result(self.ik.call_async(request), 5.0, STARTUP_IK_REQUEST if startup else "ROS response")
+        if startup:
+            self.get_logger().info(f"UR10e startup: /compute_ik returned {result.error_code.val}.")
         if result.error_code.val != 1:
             # The cups have 180-degree symmetry. Keep the contact plane
             # facing down while searching the other wrist orientation.
@@ -318,7 +325,8 @@ class VacuumPick(Node):
                 x, y, z, yaw,
             ).position_constraints[0].constraint_region.primitive_poses[0]
             ik.robot_state.joint_state.position[-1] = math.pi
-            result = await_result(self.ik.call_async(request), 5.0)
+            result = await_result(self.ik.call_async(request), 5.0,
+                                  "startup alternate /compute_ik response" if startup else "ROS response")
             if result.error_code.val != 1:
                 return None
         joints = dict(zip(result.solution.joint_state.name, result.solution.joint_state.position))
@@ -367,7 +375,7 @@ class VacuumPick(Node):
     def move(self, stage, x, y, z, yaw, keep_above=False, front_pick=False, descent_z=None,
              prefer_nearby_ik=False, stop_on_tracking_error=False):
         self.get_logger().info(stage)
-        preferred = self.front_pick_goal(x, y, z, yaw) if front_pick else None
+        preferred = self.front_pick_goal(x, y, z, yaw, startup=stage == STARTUP_STAGE) if front_pick else None
         goals = [preferred] if preferred is not None else [
             goal_constraints(x, y, z, yaw), goal_constraints(x, y, z, yaw + math.pi),
         ]
@@ -421,8 +429,14 @@ class VacuumPick(Node):
         # joint paths. Prefer less actual joint travel, including full wrist
         # turns, while keeping the same collision and height constraints.
         candidates = []
+        startup = stage == STARTUP_STAGE
         for _ in range(1 if single_attempt else (4 if descent_z is not None else 3)):
-            plan = await_result(self.plan.call_async(request), 9.0).motion_plan_response
+            if startup:
+                self.get_logger().info("UR10e startup: requesting /plan_kinematic_path.")
+            plan = await_result(self.plan.call_async(request), 9.0,
+                                "startup motion plan response" if startup else "ROS response").motion_plan_response
+            if startup:
+                self.get_logger().info(f"UR10e startup: motion planner returned {plan.error_code.val}.")
             if plan.error_code.val == 1 and plan.trajectory.joint_trajectory.points:
                 if descent_z is not None and not self.can_descend(plan.trajectory, descent_z):
                     self.get_logger().info(f"{stage}: skipping endpoint without a straight descent")
@@ -592,13 +606,16 @@ class VacuumPick(Node):
                    for a, b in zip(joints.points, joints.points[1:]))
 
     def run_trajectory(self, stage, trajectory, samples=None):
+        startup = stage == STARTUP_STAGE
         if "transfer" in stage:
             self.get_logger().info(f"{stage}: planned wrist_3 travel {self.wrist_travel(trajectory):.2f} rad")
         goal = await_result(self.execute.send_goal_async(
             ExecuteTrajectory.Goal(trajectory=trajectory),
-        ), 5.0)
+        ), 5.0, "startup trajectory acceptance" if startup else "ROS response")
         if not goal.accepted:
             raise RuntimeError(f"{stage}: trajectory rejected.")
+        if startup:
+            self.get_logger().info("UR10e startup: trajectory accepted.")
         try:
             future = goal.get_result_async()
             if samples is not None:
@@ -608,7 +625,7 @@ class VacuumPick(Node):
                     sleep(0.03)
                 if not future.done():
                     raise RuntimeError(f"{stage}: timed out monitoring the trajectory.")
-            result = await_result(future, 60.0)
+            result = await_result(future, 60.0, "startup trajectory result" if startup else "ROS response")
         except RuntimeError:
             goal.cancel_goal_async()
             raise
@@ -810,7 +827,7 @@ class VacuumPick(Node):
             response.message = "Startup parking is available only before sorting starts."
             return response
         try:
-            self.move("initialize above conveyor", 0.75, 0.0, 0.92, math.pi / 2, front_pick=True)
+            self.move(STARTUP_STAGE, 0.75, 0.0, 0.92, math.pi / 2, front_pick=True)
             response.success = True
         except RuntimeError as error:
             response.message = str(error)
@@ -842,7 +859,7 @@ class VacuumPick(Node):
         finally:
             self.operation_lock.release()
 
-    def run_pick(self, response, preview, goal):
+    def run_pick(self, response, preview, goal, *, placement=None):
         if self.fault:
             response.message = "Pick paused after a fault. Restart the bench to reset."
             return response
@@ -859,7 +876,11 @@ class VacuumPick(Node):
             if self.states.get(slot) != "detached":
                 raise RuntimeError("Waiting for the selected carton to detach in Gazebo.")
             color, layer, column = CARTON_SLOTS[slot]
-            if self.factory_mode and goal is not None:
+            if placement is not None:
+                expected_slot, layer, column = placement
+                if slot != expected_slot:
+                    raise RuntimeError("Fallback station carton differs from the moving target.")
+            elif self.factory_mode and goal is not None:
                 layer, column = divmod(goal.request.slot_index, 6)
             support_number = column + 1
             support_slot = color if support_number == 1 else f"{color}_{support_number}"

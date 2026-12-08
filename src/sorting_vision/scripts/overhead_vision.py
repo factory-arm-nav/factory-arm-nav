@@ -3,7 +3,9 @@
 
 import json
 import math
+import os
 from statistics import median
+from time import monotonic
 
 import cv2
 import numpy as np
@@ -12,7 +14,7 @@ from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import String
+from std_msgs.msg import Float64, String
 
 try:
     from factory_interfaces.msg import BoxDetection
@@ -102,6 +104,8 @@ class OverheadVision(Node):
         self.y_history = {}
         self.next_id = 1
         self.previous_stamp = None
+        self.track_diagnostics = os.environ.get("SORTING_TRACK_DIAGNOSTICS") == "1"
+        self.belt_command = (0.0, float("-inf"))
         self.belt_only = self.declare_parameter("belt_only", True).value
         self.calibrate_eta = self.declare_parameter("calibrate_eta", True).value
         diagnostics = self.declare_parameter("timing_diagnostics", False).value
@@ -113,6 +117,7 @@ class OverheadVision(Node):
                                  self.read_intrinsics, qos_profile_sensor_data)
         self.create_subscription(Image, "/conveyor_cam/image_raw",
                                  self.process_image, qos_profile_sensor_data)
+        self.create_subscription(Float64, "/conveyor/cmd_vel", self.read_belt_command, 10)
         self.output = self.create_publisher(String, "/sorting_bench/detections", 10)
         self.shared_output = (
             self.create_publisher(BoxDetection, "/vision/detections", 10)
@@ -124,11 +129,23 @@ class OverheadVision(Node):
         if info.k[0] > 0 and info.k[4] > 0:
             self.intrinsics = (info.k[0], info.k[4], info.k[2], info.k[5])
 
+    def read_belt_command(self, message):
+        self.belt_command = (message.data, monotonic())
+
     def track(self, detections, stamp):
         if self.previous_stamp is not None and stamp < self.previous_stamp:
+            if self.track_diagnostics:
+                self.get_logger().info(f"RGB tracking clock reversed: {self.previous_stamp:.6f} -> {stamp:.6f}")
             self.tracks.clear()
             self.y_history.clear()
         self.previous_stamp = stamp
+        if self.track_diagnostics:
+            for track_id, (point, last_stamp, color, _) in self.tracks.items():
+                if stamp - last_stamp > 1.05:
+                    self.get_logger().info(
+                        f"RGB track expired: id={track_id} color={color} stamp={stamp:.6f} "
+                        f"last_stamp={last_stamp:.6f} last_position={point}"
+                    )
         self.tracks = {
             track_id: entry for track_id, entry in self.tracks.items()
             if stamp - entry[1] <= 1.05
@@ -136,6 +153,10 @@ class OverheadVision(Node):
         self.y_history = {track_id: history for track_id, history in self.y_history.items()
                           if track_id in self.tracks}
         pairs = []
+        checks = {} if self.track_diagnostics else None
+        belt_speed, belt_received_at = self.belt_command
+        belt_known = monotonic() - belt_received_at < 1.5
+        belt_running = belt_known and 0.025 <= belt_speed <= 0.25
         for index, detection in enumerate(detections):
             point = detection["position"]
             for track_id, (old_point, old_stamp, color, speed) in self.tracks.items():
@@ -147,10 +168,38 @@ class OverheadVision(Node):
                     # Recover a mature moving track after a short gap only
                     # near its predicted position and in the same direction.
                     if speed is None or not -0.25 <= speed <= -0.025 or point["y"] > predicted_y:
+                        # After a belt start, a stationary track has no moving fit yet.
+                        # Require a unique same-color match within the possible downstream travel.
+                        moved_y = predicted_y - point["y"]
+                        starting = belt_running and 0 <= moved_y <= belt_speed * elapsed + 0.02
+                        stopped = belt_known and abs(belt_speed) < 0.001 and abs(moved_y) <= 0.01
+                        if ((starting or stopped) and speed is not None and abs(speed) < 0.025
+                                and abs(point["x"] - old_point["x"]) <= 0.02
+                                and sum(d["color"] == color for d in detections) == 1
+                                and sum(entry[2] == color for entry in self.tracks.values()) == 1):
+                            pairs.append((abs(point["x"] - old_point["x"]), index, track_id))
+                            if checks is not None:
+                                self.get_logger().info(
+                                    f"RGB {'belt-start' if starting else 'stopped-belt'} recovery: "
+                                    f"id={track_id} gap_s={elapsed:.3f} "
+                                    f"old_y={predicted_y:.4f} new_y={point['y']:.4f} belt_mps={belt_speed:.3f}"
+                                )
+                            continue
+                        if checks is not None:
+                            checks.setdefault(index, []).append({
+                                "id": track_id, "gap_s": elapsed, "old_position": old_point,
+                                "speed_y": speed, "reason": "recovery_motion_gate",
+                            })
                         continue
                     predicted_y += speed * elapsed
                     limit = 0.04
                 distance = math.hypot(point["x"] - old_point["x"], point["y"] - predicted_y)
+                if checks is not None:
+                    checks.setdefault(index, []).append({
+                        "id": track_id, "gap_s": elapsed, "old_position": old_point,
+                        "predicted_y": predicted_y, "distance_m": distance, "limit_m": limit,
+                        "reason": "eligible" if distance <= limit else "distance_gate",
+                    })
                 if distance <= limit:
                     pairs.append((distance, index, track_id))
         # Match closest detections first and consume each ID at most once per frame.
@@ -168,6 +217,12 @@ class OverheadVision(Node):
             if track_id is None:
                 track_id = self.next_id
                 self.next_id += 1
+                # Log new assignments without affecting the matching order or thresholds.
+                if checks is not None:
+                    self.get_logger().info("RGB new track: " + json.dumps({
+                        "id": track_id, "color": detection["color"], "stamp": stamp,
+                        "position": point, "candidates": checks.get(index, []),
+                    }))
             else:
                 old_point, old_stamp, _, previous_speed = self.tracks[track_id]
                 elapsed = stamp - old_stamp
