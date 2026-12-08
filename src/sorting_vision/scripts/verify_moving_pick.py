@@ -140,9 +140,12 @@ class MovingPickTrial(ArmTrial):
             self.belt_output.publish(Float64(data=self.belt_command))
 
     def intercept_offset(self):
-        # Green's approved short transfer was validated from the stopped
-        # pickup area. End the synchronized lift near that same handoff.
-        return 0.21 if self.color == "green" else 0.0
+        # End the moving lift near the stopped-pick area before the existing
+        # rear transfer. Shift the whole synchronized pickup so belt speed
+        # and the contact-to-lift timing stay the same.
+        if self.color == "green" or (self.factory_trial and self.box_name == "box_red_2"):
+            return 0.21
+        return 0.0
 
     def now(self):
         return self.get_clock().now().nanoseconds / 1e9
@@ -295,7 +298,10 @@ class MovingPickTrial(ArmTrial):
                             and xy <= 0.012 and abs(height_gap - SUCTION_GAP) <= 0.006
                             and abs(relative_speed) <= 0.04
                             and 1 - 2 * (q.x*q.x + q.y*q.y) <= -0.995):
-                        self.attach[self.box_name.removeprefix("box_")].publish(Empty())
+                        slot = self.box_name.removeprefix("box_")
+                        if not issued:
+                            self.check_suction(slot)
+                        self.attach[slot].publish(Empty())
                         if not issued:
                             report.update(contact_sim_time=stamp, contact_xy_error_mm=xy * 1000,
                                           contact_gap_mm=height_gap * 1000,
@@ -444,7 +450,9 @@ class MovingPickTrial(ArmTrial):
                     # height before running the same color-specific transfer.
                     if abs(self.tcp().translation.z - transfer_z) > 0.005:
                         self.vertical("match approved clearance", transfer_z)
-                    self.place_attached_carton(self.box_name.removeprefix("box_"), self.color, layer, column, transfer_z, goal)
+                    self.place_attached_carton(
+                        self.box_name.removeprefix("box_"), self.color, layer, column, transfer_z, goal,
+                    )
                     sleep(0.35)
                     px, py, pz, _ = self.carton(self.box_name)
                     report["placed_center"] = [px, py, pz]

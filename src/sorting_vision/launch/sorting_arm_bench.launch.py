@@ -80,6 +80,8 @@ def generate_launch_description():
         DeclareLaunchArgument("gui", default_value="false"),
         DeclareLaunchArgument("rviz", default_value="false", description="Open RViz MotionPlanning"),
         DeclareLaunchArgument("arm_speed", default_value="0.42"),
+        DeclareLaunchArgument("suction_capacity_n", default_value="0.0"),
+        DeclareLaunchArgument("suction_safety_factor", default_value="2.0"),
         DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("auto_conveyor", default_value="true"),
         DeclareLaunchArgument("pick_station_bridge", default_value="false"),
@@ -171,6 +173,10 @@ def generate_launch_description():
             condition=IfCondition(LaunchConfiguration("vacuum_pick")),
             remappings=tf_remaps,
             parameters=[{"use_sim_time": True, "arm_speed": LaunchConfiguration("arm_speed"),
+                         "suction_capacity_n": ParameterValue(
+                             LaunchConfiguration("suction_capacity_n"), value_type=float),
+                         "suction_safety_factor": ParameterValue(
+                             LaunchConfiguration("suction_safety_factor"), value_type=float),
                          "factory_mode": LaunchConfiguration("factory_mode"),
                          "trial_mode": LaunchConfiguration("trial_mode"),
                          "trial_count": LaunchConfiguration("trial_count"),

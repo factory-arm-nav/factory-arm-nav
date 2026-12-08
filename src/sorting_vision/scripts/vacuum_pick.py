@@ -2,6 +2,7 @@
 """Execute one stationary carton pick-and-place in the Gazebo sorting bench."""
 
 from copy import deepcopy
+import json
 import math
 import os
 from pathlib import Path
@@ -115,6 +116,19 @@ class VacuumPick(Node):
         if not 0.05 <= self.arm_speed <= 0.42:
             raise ValueError("arm_speed must be between 0.05 and 0.42.")
         self.factory_mode = self.declare_parameter("factory_mode", False).value
+        self.suction_capacity_n = self.declare_parameter("suction_capacity_n", 0.0).value
+        self.suction_safety_factor = self.declare_parameter("suction_safety_factor", 2.0).value
+        if not math.isfinite(self.suction_capacity_n) or self.suction_capacity_n < 0:
+            raise ValueError("suction_capacity_n must be nonnegative and finite.")
+        if not math.isfinite(self.suction_safety_factor) or self.suction_safety_factor < 1:
+            raise ValueError("suction_safety_factor must be finite and at least 1.")
+        if self.suction_capacity_n and not self.factory_mode:
+            raise ValueError("Suction capacity checks require the factory carton's mass report.")
+        self.suction_carton = (None, None)
+        if self.factory_mode:
+            weight_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.suction_display = self.create_publisher(String, "~/suction_check", weight_qos)
+            self.create_subscription(String, "/sort_manager/current_carton", self.read_carton_mass, weight_qos)
         self.pallets = PALLETS
         self.slot_spacing = 0.155
         if self.factory_mode:
@@ -807,8 +821,43 @@ class VacuumPick(Node):
             sleep(0.04)
         raise RuntimeError(f"Suction contact not confirmed: {reason}")
 
+    def read_carton_mass(self, message):
+        try:
+            data = json.loads(message.data)
+            name, mass = data.get("model"), data.get("mass_kg")
+            carton = (name, float(mass)) if name and math.isfinite(mass) and mass > 0 else (None, None)
+        except (AttributeError, TypeError, ValueError):
+            carton = (None, None)
+        if carton != self.suction_carton:
+            self.suction_carton = carton
+            self.publish_suction_check(*carton)
+
+    def publish_suction_check(self, name, mass_kg):
+        # Estimate a static load margin for the simulation.
+        required = mass_kg * 9.80665 * self.suction_safety_factor if mass_kg is not None else None
+        capacity = self.suction_capacity_n or None
+        permitted = capacity is None or (required is not None and required <= capacity)
+        self.suction_display.publish(String(data=json.dumps({
+            "model": name, "mass_kg": mass_kg, "required_n": required,
+            "capacity_n": capacity, "permitted": permitted,
+        })))
+        return permitted, required
+
+    def check_suction(self, slot):
+        if not self.factory_mode:
+            return
+        name, mass = self.suction_carton
+        expected = f"box_{slot}"
+        permitted, required = self.publish_suction_check(expected, mass if name == expected else None)
+        if not permitted:
+            reason = ("current carton mass is unavailable" if required is None
+                      else f"{required:.1f} N required, {self.suction_capacity_n:.1f} N available")
+            raise RuntimeError(f"Suction capacity check blocked {expected}: {reason}.")
+
     def set_vacuum(self, slot, on):
         expected = "attached" if on else "detached"
+        if on and self.states.get(slot) != expected:
+            self.check_suction(slot)
         publisher = (self.attach if on else self.detach)[slot]
         for _ in range(25):
             if self.states.get(slot) == expected:
@@ -949,7 +998,7 @@ class VacuumPick(Node):
 
 
     def place_attached_carton(self, slot, color, layer, column, transfer_z, goal=None):
-        # Both pickup modes use the same approved transfer and release.
+        # Both pickup modes use the transfer rules from sorting_32_smooth_final.mp4.
         px, py, place_yaw = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
         rear_pallet = self.pallets[color][0] < 0.0
         place_z = PLACE_TCP_Z + layer * CARTON_SIZE[2]

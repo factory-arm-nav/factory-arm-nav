@@ -8,6 +8,7 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch.substitutions import LaunchConfiguration
 
 
@@ -22,7 +23,9 @@ def generate_launch_description():
         if event.returncode != 0:
             return [EmitEvent(event=Shutdown(reason="Factory sorting equipment failed to load"))]
         moving = context.perform_substitution(LaunchConfiguration("moving_mode")) == "moving"
-        arguments = {"factory_mode": "true", "world_name": "factory"}
+        arguments = {"factory_mode": "true", "world_name": "factory",
+                     "suction_capacity_n": LaunchConfiguration("suction_capacity_n"),
+                     "suction_safety_factor": LaunchConfiguration("suction_safety_factor")}
         if moving:
             arguments.update(pick_executable="verify_moving_pick.py", trial_mode="factory_moving",
                              trial_report=LaunchConfiguration("moving_report"))
@@ -51,13 +54,18 @@ def generate_launch_description():
                               "managed_moving": mode == "moving",
                               "belt_speed": 0.10 if mode == "moving" else 0.22}]),
             Node(package="sorting_vision", executable="factory_sort_manager.py",
-                 parameters=[{"use_sim_time": True, "moving_mode": mode}], output="screen"),
+                 parameters=[{"use_sim_time": True, "moving_mode": mode,
+                              "carton_mass_sequence": ParameterValue(
+                                  LaunchConfiguration("carton_mass_sequence"), value_type=str)}], output="screen"),
         ]
 
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="true"),
         DeclareLaunchArgument("moving_mode", default_value="off", choices=["off", "shadow", "moving"]),
         DeclareLaunchArgument("moving_report", default_value="/tmp/factory_moving_pick.jsonl"),
+        DeclareLaunchArgument("carton_mass_sequence", default_value="1"),
+        DeclareLaunchArgument("suction_capacity_n", default_value="0.0"),
+        DeclareLaunchArgument("suction_safety_factor", default_value="2.0"),
         RegisterEventHandler(OnProcessExit(target_action=loader, on_exit=start_sorting)),
         RegisterEventHandler(OnProcessExit(target_action=equipment, on_exit=start_conveyor)),
         loader,

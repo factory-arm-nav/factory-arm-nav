@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Coordinate the sorting arm and the unmodified factory forklift."""
+import json
 from math import atan2, cos, hypot, pi, sin, sqrt
 from pathlib import Path
 from time import monotonic
@@ -20,10 +21,22 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from ros_gz_interfaces.msg import LogicalCameraImage, LogicalCameraImageModel
 from ros_gz_interfaces.srv import SpawnEntity
-from std_msgs.msg import Bool, Float64
+from std_msgs.msg import Bool, Float64, String
 from std_srvs.srv import Trigger
 
 from vacuum_pick import CARTON_SIZE, CARTON_SLOTS, INVENTORY_COLORS, STACK_SLOT_INDICES, pallet_slot_pose
+
+
+def carton_sdf_with_mass(sdf, mass_kg):
+    root = ET.fromstring(sdf)
+    inertial = root.find("model/link/inertial")
+    mass = inertial.find("mass")
+    ratio = mass_kg / float(mass.text)
+    mass.text = str(mass_kg)
+    # For unchanged dimensions, all components of the inertia tensor scale with mass.
+    for component in inertial.find("inertia"):
+        component.text = str(float(component.text) * ratio)
+    return ET.tostring(root, encoding="unicode"), float(mass.text)
 
 
 class FactorySortManager(Node):
@@ -32,6 +45,12 @@ class FactorySortManager(Node):
         self.moving_mode = self.declare_parameter("moving_mode", "off").value
         if self.moving_mode not in ("off", "shadow", "moving"):
             raise ValueError("moving_mode must be off, shadow, or moving.")
+        sequence = self.declare_parameter("carton_mass_sequence", "1").value
+        self.carton_masses = tuple(float(value) for value in sequence.split(","))
+        if any(mass not in (1, 2, 5, 8, 10) for mass in self.carton_masses):
+            raise ValueError("carton_mass_sequence must contain 1, 2, 5, 8 or 10 kg entries.")
+        self.current_carton = None
+        self.last_carton_display = None
         share = Path(get_package_share_directory("factory_gazebo"))
         config = yaml.safe_load((share / "config/zone_poses.yaml").read_text())
         self.zones = {
@@ -51,6 +70,7 @@ class FactorySortManager(Node):
         self.counts = dict.fromkeys(INVENTORY_COLORS, 0)
         self.done = set()
         self.loaded = {color: set() for color in INVENTORY_COLORS}
+        self.carton_mass_by_name = {}
         self.detections = {}
         self.snapshot = (0.0, {})
         self.target = 0
@@ -71,6 +91,12 @@ class FactorySortManager(Node):
         self.enable_belt = self.create_publisher(Bool, "~/belt_enabled", 10)
         self.inventory = self.create_publisher(
             Inventory, "/inventory", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self.carton_display = self.create_publisher(
+            String, "~/current_carton", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self.pallet_weights = self.create_publisher(
+            String, "~/pallet_weights", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
         self.create_subscription(Float64, "/conveyor/cmd_vel", self.on_belt, 10)
         self.create_subscription(BoxDetection, "/vision/detections", self.on_detection, 10)
@@ -154,6 +180,21 @@ class FactorySortManager(Node):
         msg.sort_state = ("PAUSED" if self.fault or self.reserved else "RUNNING" if self.running
                           else "DONE" if self.target and len(self.done) >= self.target else "IDLE")
         self.inventory.publish(msg)
+        pallets = {}
+        for index, color in enumerate(INVENTORY_COLORS):
+            # Use the same physically verified set that owns the carton count.
+            # An unrecorded carton mass must not be counted as zero.
+            model = self.pallet(color, poses)
+            masses = sorted(self.carton_mass_by_name[name] for name in self.loaded[color]
+                            if name in self.carton_mass_by_name)
+            pallets[color.upper()] = {
+                "count": self.counts[color], "model": model, "reserved": bool(msg.reserved[index]),
+                "total_kg": sum(masses) if len(masses) == self.counts[color] else None,
+                "masses_kg": masses,
+            }
+        self.pallet_weights.publish(String(data=json.dumps({
+            "pallets": pallets, "outbound_free": msg.outbound_free,
+        })))
 
     def publish_camera(self, poses):
         # Convert world poses to the downward camera convention expected by the
@@ -180,13 +221,45 @@ class FactorySortManager(Node):
         self.running = False
         self.get_logger().error(reason)
 
+    def publish_carton_display(self, poses, now):
+        display = {}
+        if self.current_carton is not None:
+            name, mass_kg = self.current_carton
+            if name in poses and name not in self.done:
+                pose = poses[name].position
+                color = CARTON_SLOTS[name.removeprefix("box_")][0].upper()
+                # Pair the simulated model with a fresh RGB track by color and position.
+                # A stale or unrelated detection leaves the track ID unresolved.
+                matches = [detection.track_id for stamp, detection in self.detections.values()
+                           if now - stamp < 0.30 and detection.color == color
+                           and detection.header.frame_id == "world"
+                           and hypot(detection.position.x - pose.x, detection.position.y - pose.y) < 0.04
+                           and abs(detection.position.z - pose.z - CARTON_SIZE[2] / 2) < 0.04]
+                display = {"model": name, "color": color, "mass_kg": mass_kg,
+                           "track_id": matches[0] if len(matches) == 1 else None}
+        if display != self.last_carton_display:
+            self.carton_display.publish(String(data=json.dumps(display)))
+            self.last_carton_display = display
+
     def tick(self):
         now = monotonic()
         stamp, poses = self.snapshot
         if now - stamp > 1.5:
             poses = {}
+        if self.running and not self.operation and not self.reserved and not self.fault:
+            # An unregistered carton on the belt must not trigger another
+            # spawn or be picked using a nearby registered carton's color.
+            unknown = next((name for name, pose in poses.items()
+                            if name.startswith("box_") and name not in self.carton_models
+                            and abs(pose.position.x - 0.75) <= 0.20
+                            and -1.50 <= pose.position.y <= 2.50
+                            and abs(pose.position.z - 0.61) <= 0.04), None)
+            if unknown is not None:
+                self.stop_fault(f"{unknown}: unregistered carton on the belt. Inspection required.")
+                self.next_inventory = 0.0
         if poses:
             self.publish_camera(poses)
+        self.publish_carton_display(poses, now)
         # During a moving action the arm supplies a separate heartbeat.
         # Pause, missing world poses and pallet reservation still remove permission.
         belt_phase = (not self.operation if self.moving_mode == "off"
@@ -306,22 +379,28 @@ class FactorySortManager(Node):
             return
         request = SpawnEntity.Request()
         entity = request.entity_factory
-        entity.name, entity.sdf, entity.relative_to = name, self.carton_models[name], "world"
+        mass_kg = self.carton_masses[len(self.done) % len(self.carton_masses)]
+        sdf, applied_mass = carton_sdf_with_mass(self.carton_models[name], mass_kg)
+        entity.name, entity.sdf, entity.relative_to = name, sdf, "world"
         entity.pose.position.x = 0.75
         entity.pose.position.y = 0.42 if self.moving_mode == "off" else 0.68
         entity.pose.position.z = 0.611
         entity.pose.orientation.z, entity.pose.orientation.w = sin(0.725), cos(0.725)
         self.feeding = (name, monotonic() + 12)
-        self.spawn.call_async(request).add_done_callback(self.feed_result)
+        self.current_carton = (name, applied_mass)
+        self.carton_mass_by_name[name] = applied_mass
+        self.spawn.call_async(request).add_done_callback(lambda future: self.feed_result(future, name))
 
-    def feed_result(self, future):
+    def feed_result(self, future, name):
         try:
             if future.result().success:
                 return
         except Exception as error:
             self.get_logger().error(str(error))
         self.stop_fault("Gazebo rejected the next carton.")
+        self.carton_mass_by_name.pop(name, None)
         self.feeding = None
+        self.current_carton = None
 
     def request_pick(self, name, pose, poses):
         color = CARTON_SLOTS[name.removeprefix("box_")][0]
@@ -434,6 +513,8 @@ class FactorySortManager(Node):
             return
         expected = self.counts[color]
         self.counts[color] = 0
+        for name in self.loaded[color]:
+            self.carton_mass_by_name.pop(name, None)
         self.loaded[color].clear()
         self.reserved = None
         self.operation = None

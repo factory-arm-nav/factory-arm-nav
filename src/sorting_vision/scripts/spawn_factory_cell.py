@@ -51,23 +51,52 @@ def wait_for_active_controller(node, controller_name, timeout):
     raise SystemExit(f"UR10e controller {controller_name} did not become active (last state: {last_state}).")
 
 
+def wait_for_world_clock(node, timeout):
+    first = last = None
+    advances = 0
+
+    def receive(message):
+        nonlocal first, last, advances
+        stamp = rclpy.time.Time.from_msg(message.clock).nanoseconds
+        if last is None or stamp < last:
+            first, advances = stamp, 0
+        elif stamp > last:
+            advances += 1
+        last = stamp
+
+    node.create_subscription(Clock, "/clock", receive, qos_profile_sensor_data)
+    deadline = monotonic() + timeout
+    while rclpy.ok() and monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=0.2)
+        if advances >= 3 and last - first >= 100_000_000:
+            node.get_logger().info("Factory /clock is advancing; starting the robot launch processes.")
+            return
+    raise SystemExit(f"Factory /clock did not start advancing in {timeout} s "
+                     f"(publishers={node.count_publishers('/clock')}, advances={advances}, last_ns={last}).")
+
+
 def wait_for_planning_inputs(node, timeout):
     clock_stamp = joint_stamp = None
     clock_advanced_at = joints_received_at = float("-inf")
+    clock_samples = clock_advances = joint_samples = valid_joint_samples = 0
 
     def receive_clock(message):
-        nonlocal clock_stamp, clock_advanced_at
+        nonlocal clock_stamp, clock_advanced_at, clock_samples, clock_advances
+        clock_samples += 1
         stamp = rclpy.time.Time.from_msg(message.clock).nanoseconds
         if clock_stamp is not None and stamp > clock_stamp:
             clock_advanced_at = monotonic()
+            clock_advances += 1
         elif clock_stamp is None or stamp < clock_stamp:
             clock_advanced_at = float("-inf")
         clock_stamp = stamp
 
     def receive_joints(message):
-        nonlocal joint_stamp, joints_received_at
+        nonlocal joint_stamp, joints_received_at, joint_samples, valid_joint_samples
+        joint_samples += 1
         joints = dict(zip(message.name, message.position))
         if all(name in joints and isfinite(joints[name]) for name in UR_JOINTS):
+            valid_joint_samples += 1
             joint_stamp = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds
             joints_received_at = monotonic()
 
@@ -95,14 +124,29 @@ def wait_for_planning_inputs(node, timeout):
         if not pending:
             node.get_logger().info("Gazebo clock, six UR10e joints, and MoveIt services are ready.")
             return
-    raise SystemExit(f"UR10e planning inputs not ready: {', '.join(pending) or 'ROS shut down'}.")
+    # Separate missing ROS traffic from a frozen clock or stale UR timestamps.
+    clock_detail = (f"/clock samples={clock_samples}, advances={clock_advances}, "
+                    f"publishers={node.count_publishers('/clock')}, last_ns={clock_stamp}")
+    joint_detail = (f"/joint_states samples={joint_samples}, UR10e samples={valid_joint_samples}, "
+                    f"publishers={node.count_publishers('/joint_states')}, last_ur_ns={joint_stamp}")
+    raise SystemExit(f"UR10e planning inputs not ready: {', '.join(pending) or 'ROS shut down'}. "
+                     f"{clock_detail}. {joint_detail}.")
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("clear", "equipment"))
+    parser.add_argument("phase", choices=("clock", "clear", "equipment"))
     args, _ = parser.parse_known_args()
     phase = args.phase
+    if phase == "clock":
+        rclpy.init(args=[])
+        clock_node = rclpy.create_node("sorting_world_clock_check")
+        try:
+            wait_for_world_clock(clock_node, timeout=65)
+        finally:
+            clock_node.destroy_node()
+            rclpy.try_shutdown()
+        return
     gz = Node()
     if phase == "clear":
         deadline = monotonic() + 40

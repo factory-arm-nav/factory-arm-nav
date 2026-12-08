@@ -7,10 +7,12 @@ import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
-                            OpaqueFunction, RegisterEventHandler, SetEnvironmentVariable, TimerAction)
-from launch.event_handlers import OnShutdown
+from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument, EmitEvent, ExecuteProcess,
+                            IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler,
+                            SetEnvironmentVariable, TimerAction)
+from launch.event_handlers import OnProcessExit, OnShutdown
 from launch.conditions import IfCondition, UnlessCondition
+from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -33,11 +35,9 @@ def launch_factory(context):
     root = ET.fromstring(xml)
     world = root.find("world")
     if not pedestal_collision:
-        # The shared world's placeholder pedestal overlaps the real UR base
-        # spawned at the origin. Keep its visual in this test world copy.
-        for link in world.findall("model[@name='arm_pedestal']/link"):
-            for collision in link.findall("collision"):
-                link.remove(collision)
+        # The UR10e now occupies the origin in this generated world.
+        for pedestal in world.findall("model[@name='arm_pedestal']"):
+            world.remove(pedestal)
     physics = world.find("physics")
     if physics is None:
         physics = ET.SubElement(world, "physics", {"name": "sorting_integration", "type": "ignored"})
@@ -65,27 +65,42 @@ def launch_factory(context):
                        "", "rmw_fastrtps_cpp", "rmw_fastrtps_dynamic_cpp")
                    and "FASTDDS_BUILTIN_TRANSPORTS" not in environment)
     transport = [SetEnvironmentVariable("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")] if use_wsl_udp else []
-    return transport + [
-        AppendEnvironmentVariable("GZ_SIM_RESOURCE_PATH", str(share / "models")),
-        RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: files.cleanup())])),
-        ExecuteProcess(cmd=["gz", "sim", "-r", "-s", "--headless-rendering", str(world_path)], output="screen"),
-        ExecuteProcess(cmd=["gz", "sim", "-g"],
-                       condition=UnlessCondition(LaunchConfiguration("headless")), output="screen"),
-        Node(package="ros_gz_bridge", executable="parameter_bridge", name="factory_common_bridge",
-             parameters=[{"config_file": str(bridge_file)}]),
+    clock_check = Node(package="sorting_vision", executable="spawn_factory_cell.py",
+                       arguments=["clock"], output="screen")
+    robot_launches = [
         # Let the existing forklift detach and settle the four initial
         # pallets before inserting a second articulated model into the world.
         TimerAction(period=24.0 if with_forklift else 2.0, actions=[
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(own_launch / "sorting_vision.launch.py")),
                 launch_arguments={"moving_mode": LaunchConfiguration("moving_mode"),
-                                  "moving_report": LaunchConfiguration("moving_report")}.items()),
+                                  "moving_report": LaunchConfiguration("moving_report"),
+                                  "carton_mass_sequence": LaunchConfiguration("carton_mass_sequence"),
+                                  "suction_capacity_n": LaunchConfiguration("suction_capacity_n"),
+                                  "suction_safety_factor": LaunchConfiguration("suction_safety_factor")}.items()),
         ]),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(forklift_launch / "sim_nav.launch.py")),
             condition=IfCondition(LaunchConfiguration("start_forklift")),
             launch_arguments={"start_world": "false", "headless": headless, "with_person": person}.items(),
         ),
+    ]
+
+    def start_robots(event, _):
+        if event.returncode != 0:
+            return [EmitEvent(event=Shutdown(reason="Factory clock startup check failed"))]
+        return robot_launches
+
+    return transport + [
+        AppendEnvironmentVariable("GZ_SIM_RESOURCE_PATH", str(share / "models")),
+        RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: files.cleanup())])),
+        RegisterEventHandler(OnProcessExit(target_action=clock_check, on_exit=start_robots)),
+        ExecuteProcess(cmd=["gz", "sim", "-r", "-s", "--headless-rendering", str(world_path)], output="screen"),
+        ExecuteProcess(cmd=["gz", "sim", "-g"],
+                       condition=UnlessCondition(LaunchConfiguration("headless")), output="screen"),
+        Node(package="ros_gz_bridge", executable="parameter_bridge", name="factory_common_bridge",
+             parameters=[{"config_file": str(bridge_file)}]),
+        clock_check,
     ]
 
 
@@ -96,9 +111,13 @@ def generate_launch_description():
         DeclareLaunchArgument("start_forklift", default_value="true"),
         DeclareLaunchArgument(
             "pedestal_collision", default_value="false", choices=["true", "false"],
-            description="Enable the placeholder arm pedestal collision for comparison trials.",
+            description="Restore the placeholder pedestal and its collision for comparison trials.",
         ),
         DeclareLaunchArgument("moving_mode", default_value="off", choices=["off", "shadow", "moving"]),
         DeclareLaunchArgument("moving_report", default_value="/tmp/factory_moving_pick.jsonl"),
+        DeclareLaunchArgument("carton_mass_sequence", default_value="1",
+                              description="Comma-separated Gazebo carton masses in kg"),
+        DeclareLaunchArgument("suction_capacity_n", default_value="0.0"),
+        DeclareLaunchArgument("suction_safety_factor", default_value="2.0"),
         OpaqueFunction(function=launch_factory),
     ])

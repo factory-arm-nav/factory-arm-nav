@@ -34,6 +34,8 @@ BELT_X_MIN, BELT_X_MAX = 0.55, 0.95
 ETA_LINE_Y = 0.35
 ETA_CALIBRATION_MIN_Y, ETA_CALIBRATION_MAX_Y = 0.50, 0.75
 ETA_Y_SCALE, ETA_Y_OFFSET = 1.06224, -0.05045
+TRACK_TIMEOUT_S = 1.05
+TRACK_RECOVERY_TIMEOUT_S = 1.25
 
 
 def recent_y_speed(samples):
@@ -141,14 +143,14 @@ class OverheadVision(Node):
         self.previous_stamp = stamp
         if self.track_diagnostics:
             for track_id, (point, last_stamp, color, _) in self.tracks.items():
-                if stamp - last_stamp > 1.05:
+                if stamp - last_stamp > TRACK_RECOVERY_TIMEOUT_S:
                     self.get_logger().info(
                         f"RGB track expired: id={track_id} color={color} stamp={stamp:.6f} "
                         f"last_stamp={last_stamp:.6f} last_position={point}"
                     )
         self.tracks = {
             track_id: entry for track_id, entry in self.tracks.items()
-            if stamp - entry[1] <= 1.05
+            if stamp - entry[1] <= TRACK_RECOVERY_TIMEOUT_S
         }
         self.y_history = {track_id: history for track_id, history in self.y_history.items()
                           if track_id in self.tracks}
@@ -163,21 +165,28 @@ class OverheadVision(Node):
                 if color != detection["color"]:
                     continue
                 elapsed = stamp - old_stamp
+                unique = (sum(d["color"] == color for d in detections) == 1
+                          and sum(entry[2] == color for entry in self.tracks.values()) == 1)
+                lateral_gap = abs(point["x"] - old_point["x"])
+                late = elapsed > TRACK_TIMEOUT_S
+                # Beyond normal expiry, allow only a unique match backed by
+                # a fresh belt command and tight cross-belt alignment.
+                if late and (not belt_known or not unique or lateral_gap > 0.02):
+                    continue
                 predicted_y, limit = old_point["y"], 0.08
                 if elapsed > 0.5:
                     # Recover a mature moving track after a short gap only
                     # near its predicted position and in the same direction.
                     if speed is None or not -0.25 <= speed <= -0.025 or point["y"] > predicted_y:
-                        # After a belt start, a stationary track has no moving fit yet.
-                        # Require a unique same-color match within the possible downstream travel.
+                        # Frame gaps around belt start can erase the speed fit.
+                        # Allow slight centroid jitter upstream while bounding the
+                        # downstream travel by the commanded belt speed.
                         moved_y = predicted_y - point["y"]
-                        starting = belt_running and 0 <= moved_y <= belt_speed * elapsed + 0.02
+                        starting = belt_running and -0.01 <= moved_y <= belt_speed * elapsed + 0.02
                         stopped = belt_known and abs(belt_speed) < 0.001 and abs(moved_y) <= 0.01
-                        if ((starting or stopped) and speed is not None and abs(speed) < 0.025
-                                and abs(point["x"] - old_point["x"]) <= 0.02
-                                and sum(d["color"] == color for d in detections) == 1
-                                and sum(entry[2] == color for entry in self.tracks.values()) == 1):
-                            pairs.append((abs(point["x"] - old_point["x"]), index, track_id))
+                        if ((starting or stopped) and (speed is None or abs(speed) < 0.025)
+                                and lateral_gap <= 0.02 and unique):
+                            pairs.append((lateral_gap, index, track_id))
                             if checks is not None:
                                 self.get_logger().info(
                                     f"RGB {'belt-start' if starting else 'stopped-belt'} recovery: "
@@ -188,11 +197,12 @@ class OverheadVision(Node):
                         if checks is not None:
                             checks.setdefault(index, []).append({
                                 "id": track_id, "gap_s": elapsed, "old_position": old_point,
-                                "speed_y": speed, "reason": "recovery_motion_gate",
+                                "speed_y": speed, "belt_mps": belt_speed, "belt_command_fresh": belt_known,
+                                "reason": "recovery_motion_gate",
                             })
                         continue
                     predicted_y += speed * elapsed
-                    limit = 0.04
+                    limit = 0.025 if late else 0.04
                 distance = math.hypot(point["x"] - old_point["x"], point["y"] - predicted_y)
                 if checks is not None:
                     checks.setdefault(index, []).append({
