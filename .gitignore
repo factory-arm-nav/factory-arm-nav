@@ -10,6 +10,7 @@ experiments/d106/*
 experiments/d106/carton_defects/*
 !experiments/d106/carton_defects/train_yolo.ipynb
 !experiments/d106/carton_defects/overhead_vision_hsv.ipynb
+!experiments/d106/carton_defects/D106_vision_model_selection.ipynb
 
 # colcon (ROS 2)
 build/
