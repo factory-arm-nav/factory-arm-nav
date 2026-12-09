@@ -76,6 +76,8 @@ def launch_factory(context):
                 launch_arguments={"moving_mode": LaunchConfiguration("moving_mode"),
                                   "moving_report": LaunchConfiguration("moving_report"),
                                   "carton_mass_sequence": LaunchConfiguration("carton_mass_sequence"),
+                                  "suction_pressure_kpa": LaunchConfiguration("suction_pressure_kpa"),
+                                  "suction_effective_area_cm2": LaunchConfiguration("suction_effective_area_cm2"),
                                   "suction_capacity_n": LaunchConfiguration("suction_capacity_n"),
                                   "suction_safety_factor": LaunchConfiguration("suction_safety_factor")}.items()),
         ]),
@@ -118,6 +120,8 @@ def generate_launch_description():
         DeclareLaunchArgument("carton_mass_sequence", default_value="1",
                               description="Comma-separated Gazebo carton masses in kg"),
         DeclareLaunchArgument("suction_capacity_n", default_value="0.0"),
+        DeclareLaunchArgument("suction_pressure_kpa", default_value="0.0"),
+        DeclareLaunchArgument("suction_effective_area_cm2", default_value="0.0"),
         DeclareLaunchArgument("suction_safety_factor", default_value="2.0"),
         OpaqueFunction(function=launch_factory),
     ])

@@ -117,6 +117,15 @@ class VacuumPick(Node):
             raise ValueError("arm_speed must be between 0.05 and 0.42.")
         self.factory_mode = self.declare_parameter("factory_mode", False).value
         self.suction_capacity_n = self.declare_parameter("suction_capacity_n", 0.0).value
+        pressure_kpa = self.declare_parameter("suction_pressure_kpa", 0.0).value
+        area_cm2 = self.declare_parameter("suction_effective_area_cm2", 0.0).value
+        if not all(math.isfinite(value) and value >= 0 for value in (pressure_kpa, area_cm2)):
+            raise ValueError("Suction pressure and effective area must be finite and nonnegative.")
+        if bool(pressure_kpa) != bool(area_cm2) or (pressure_kpa and self.suction_capacity_n):
+            raise ValueError("Set suction capacity or both pressure and effective area.")
+        if pressure_kpa:
+            # kPa × cm² converts to newtons with a factor of 0.1.
+            self.suction_capacity_n = pressure_kpa * area_cm2 * 0.1
         self.suction_safety_factor = self.declare_parameter("suction_safety_factor", 2.0).value
         if not math.isfinite(self.suction_capacity_n) or self.suction_capacity_n < 0:
             raise ValueError("suction_capacity_n must be nonnegative and finite.")

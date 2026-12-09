@@ -471,3 +471,36 @@ MoveIt은 이 조건에서 현재 관절 자세와 충돌 상태에 맞춰 궤�
 자동으로 시도하지 않습니다. 기준 경유점, 운반 높이, 흡착 방향, 이송 방식
 또는 상한을 바꾸려면 변경 이유와 예상 장점·단점을 성민에게 설명하고
 명시적인 승인을 받습니다.
+
+### 에이전트 v1과 Gazebo VLA 관찰
+
+업무 화면에서 `빨간 상자 몇 개 있어?`, `파랑 팔레트 총무게`,
+`파랑 전체 반출`, `반출 어디까지 됐어?`, `반출 취소해`를 입력할 수 있습니다.
+규칙 파서의 정상 15개와 거절 15개는
+`python3 src/sorting_vision/test/test_sorting_agent.py`로 검증합니다.
+`SORTING_AGENT_MODEL`과 `ANTHROPIC_API_KEY`를 둘 다 설정하면 규칙이 처리하지 못한
+조회 문장만 Claude에 전달합니다. 반출과 취소는 명시적인 명령과 업무 화면 확인을 거칩니다.
+취소 후 팔레트 위치가 확인될 때까지 분류 관리자가 예약과 재고를 유지합니다.
+
+Gazebo 흡착력 한도를 압력차와 컵의 유효 면적 합계로 지정하려면 통합 런치에
+`suction_pressure_kpa:=60.0 suction_effective_area_cm2:=26.6666667`을 추가합니다.
+약 160 N의 시험 설정이며 `suction_capacity_n` 직접 설정과 함께 사용하지 않습니다.
+정적 계산은 로봇의 기존 흡착 명령 직전에 적용됩니다.
+
+공용 월드와 동일한 ROS 도메인에서 관찰 데이터를 저장합니다.
+
+```bash
+ros2 run sorting_vision vla_observer.py capture experiments/agent_v1/capture --duration 180
+```
+
+별도 Python 환경에 OpenVLA 모델 카드에 명시된 추론 의존성을 설치하고, 검토한 로컬
+체크포인트와 그 체크포인트에 포함된 정규화 키로 예측을 생성합니다.
+
+```bash
+python src/sorting_vision/scripts/vla_observer.py infer experiments/agent_v1/capture \
+  --model /path/to/local/openvla-checkpoint --unnorm-key bridge_orig
+```
+
+`predictions.jsonl`에는 프레임, ROS 상자 ID, 관절 스냅샷, 모델의 7개 동작 값이 기록됩니다.
+`bridge_orig`는 Bridge 데이터 좌표계 예시입니다. UR10e의 기준 경유점과 수치 비교에는
+별도의 좌표 및 동작 보정이 필요합니다. 관찰 스크립트는 팔과 지게차에 명령을 발행하지 않습니다.

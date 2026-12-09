@@ -24,6 +24,8 @@ def generate_launch_description():
             return [EmitEvent(event=Shutdown(reason="Factory sorting equipment failed to load"))]
         moving = context.perform_substitution(LaunchConfiguration("moving_mode")) == "moving"
         arguments = {"factory_mode": "true", "world_name": "factory",
+                     "suction_pressure_kpa": LaunchConfiguration("suction_pressure_kpa"),
+                     "suction_effective_area_cm2": LaunchConfiguration("suction_effective_area_cm2"),
                      "suction_capacity_n": LaunchConfiguration("suction_capacity_n"),
                      "suction_safety_factor": LaunchConfiguration("suction_safety_factor")}
         if moving:
@@ -65,6 +67,8 @@ def generate_launch_description():
         DeclareLaunchArgument("moving_report", default_value="/tmp/factory_moving_pick.jsonl"),
         DeclareLaunchArgument("carton_mass_sequence", default_value="1"),
         DeclareLaunchArgument("suction_capacity_n", default_value="0.0"),
+        DeclareLaunchArgument("suction_pressure_kpa", default_value="0.0"),
+        DeclareLaunchArgument("suction_effective_area_cm2", default_value="0.0"),
         DeclareLaunchArgument("suction_safety_factor", default_value="2.0"),
         RegisterEventHandler(OnProcessExit(target_action=loader, on_exit=start_sorting)),
         RegisterEventHandler(OnProcessExit(target_action=equipment, on_exit=start_conveyor)),

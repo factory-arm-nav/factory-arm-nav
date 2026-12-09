@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Operator view for the factory sorting cell."""
+from concurrent.futures import ThreadPoolExecutor
 import json
-import re
+import os
 import sys
 from time import monotonic
 
 import rclpy
+from action_msgs.srv import CancelGoal
 from cv_bridge import CvBridge, CvBridgeError
 from factory_interfaces.msg import Inventory
 from factory_interfaces.srv import StartSorting
@@ -21,9 +23,10 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
+from sorting_agent import classify_read_only, parse_command
+
+
 COLORS = {"BLUE": "파랑", "RED": "빨강", "GREEN": "초록", "YELLOW": "노랑"}
-COLOR_WORDS = {"BLUE": ("파랑", "파란", "청색"), "RED": ("빨강", "빨간", "적색"),
-               "GREEN": ("초록", "녹색"), "YELLOW": ("노랑", "노란", "황색")}
 STATES = {"IDLE": "대기", "RUNNING": "분류 중", "PAUSED": "일시 정지",
           "STOPPED_FALLBACK": "정지 픽으로 전환", "DONE": "완료"}
 
@@ -34,10 +37,18 @@ class SortingWorkWindow(QWidget):
         self.node = node
         self.bridge = CvBridge()
         self.future = None
+        self.query_model = os.getenv("SORTING_AGENT_MODEL")
+        self.query_key = os.getenv("ANTHROPIC_API_KEY")
+        self.query_worker = ThreadPoolExecutor(max_workers=1) if self.query_model and self.query_key else None
+        self.query_future = None
         self.carton = {}
         self.pallet_snapshot = {}
         self.pallet_snapshot_at = float("-inf")
         self.confirmation = None
+        self.fetch_update = {}
+        self.inventory_at = float("-inf")
+        self.carton_at = float("-inf")
+        self.cancel = node.create_client(CancelGoal, "/sort_manager/cancel_fetch")
         self.start = node.create_client(StartSorting, "/sort_manager/start")
         self.stop = node.create_client(Trigger, "/sort_manager/stop")
         self.fetch = {color: node.create_client(Trigger, f"/sort_manager/fetch_{color.lower()}")
@@ -67,6 +78,8 @@ class SortingWorkWindow(QWidget):
         self.notice = QLabel()
         info = QFormLayout()
         info.addRow("분류 상태", self.state)
+        self.fetch_progress = QLabel("반출 작업 없음")
+        info.addRow("반출 진행", self.fetch_progress)
         info.addRow("팔레트 재고", self.inventory)
         info.addRow("팔레트 상자 합계", self.weights)
         info.addRow("현재 상자", self.current_carton)
@@ -91,6 +104,7 @@ class SortingWorkWindow(QWidget):
 
         status_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        node.create_subscription(String, "/sort_manager/fetch_status", self.show_fetch, status_qos)
         node.create_subscription(Inventory, "/inventory", self.show_inventory, status_qos)
         node.create_subscription(String, "/sort_manager/current_carton", self.show_carton, status_qos)
         node.create_subscription(String, "/sort_manager/pallet_weights", self.show_pallet_weights, status_qos)
@@ -107,10 +121,21 @@ class SortingWorkWindow(QWidget):
         rclpy.spin_once(self.node, timeout_sec=0)
         if self.future is not None and self.future.done():
             try:
-                self.notice.setText(self.future.result().message)
+                result = self.future.result()
+                if isinstance(result, CancelGoal.Response):
+                    message = ("반출 취소를 요청했습니다."
+                               if result.return_code == CancelGoal.Response.ERROR_NONE
+                               else "해당 반출의 취소를 요청할 수 없습니다.")
+                else:
+                    message = result.message
+                self.notice.setText(message)
             except Exception as error:
                 self.notice.setText(str(error))
             self.future = None
+        if self.query_future is not None and self.query_future.done():
+            intent, color = self.query_future.result()
+            self.query_future = None
+            self.apply_command(intent, color)
         self.start_button.setEnabled(self.future is None and self.start.service_is_ready())
         self.stop_button.setEnabled(self.future is None and self.stop.service_is_ready())
 
@@ -119,6 +144,8 @@ class SortingWorkWindow(QWidget):
             self.future = service.call_async(request)
 
     def show_inventory(self, message):
+        self.inventory_at = monotonic()
+        self.inventory_counts = dict(zip(COLORS, message.counts))
         state = STATES.get(message.sort_state, message.sort_state)
         self.state.setText(f"{state} · {message.processed}/{message.target}")
         self.inventory.setText("   ".join(
@@ -127,6 +154,7 @@ class SortingWorkWindow(QWidget):
 
     def show_carton(self, message):
         carton = json.loads(message.data)
+        self.carton_at = monotonic()
         self.carton = carton
         if not carton:
             self.current_carton.setText("—")
@@ -164,45 +192,94 @@ class SortingWorkWindow(QWidget):
         total = pallet["total_kg"]
         return "무게 확인 중" if total is None else f"{total:.2f} kg"
 
+    def show_fetch(self, message):
+        self.fetch_update = json.loads(message.data)
+        stage = self.fetch_update["stage"]
+        stages = {
+            "PARKING": "팔 대기 자세 이동", "STARTING": "반출 시작",
+            "ACCEPTED": "반출 승인됨", "TO_ZONE": "구역 이동",
+            "ALIGN": "정렬", "LIFT": "팔레트 들기", "LEAVE_ZONE": "구역 출발",
+            "TO_OUTBOUND": "출고장 이동", "DROP": "내려놓기", "RETURN": "복귀",
+            "PAUSED_SAFETY": "안전 정지", "DONE": "완료", "FAILED": "실패",
+            "CANCEL_REQUESTED": "취소 요청됨", "CANCEL_REJECTED": "취소 거절",
+            "CANCELED": "취소 완료 · 팔레트 확인 필요",
+        }
+        self.fetch_progress.setText(f'{COLORS[self.fetch_update["color"]]} · {stages.get(stage, stage)}')
+
     def submit_command(self):
-        text = self.command.text().strip()
+        text = self.command.text()
         self.command.clear()
-        colors = [color for color, words in COLOR_WORDS.items() if any(word in text for word in words)]
-        if any(word in text for word in ("반출", "출고", "가져와")):
-            # Require one explicit whole-pallet request before offering approval.
-            bounded = re.fullmatch(
-                r"\s*(파랑|파란|청색|빨강|빨간|적색|초록|녹색|노랑|노란|황색)\s*"
-                r"(?:상자|팔레트)?\s*(?:를|을)?\s*(?:전체|전부|다)\s*"
-                r"(?:반출|출고|가져와)\s*(?:해\s*줘|해|줘|주세요)?[.!]?\s*", text,
-            )
-            if len(colors) != 1 or not bounded:
-                self.notice.setText("한 색 전체만 요청할 수 있습니다. 예: 파랑 전체 반출")
+        intent, color = parse_command(text)
+        if (intent == "reject" and self.query_worker is not None and text.strip()
+                and not any(word in text for word in ("반출", "출고", "가져와", "취소", "실행"))):
+            # Model responses can only select read operations. Actuation remains
+            # behind the explicit command grammar and the approval dialog.
+            if self.query_future is None:
+                self.query_future = self.query_worker.submit(
+                    classify_read_only, text, self.query_model, self.query_key,
+                )
+                self.notice.setText("조회 요청을 해석하고 있습니다.")
+            return
+        self.apply_command(intent, color)
+
+    def apply_command(self, intent, color):
+        if intent == "request_fetch":
+            self.confirm_fetch(color)
+        elif intent == "cancel_fetch":
+            active = {"TO_ZONE", "ALIGN", "LIFT", "LEAVE_ZONE", "TO_OUTBOUND", "DROP",
+                      "RETURN", "PAUSED_SAFETY", "ACCEPTED", "CANCEL_REJECTED"}
+            if self.confirmation is not None or self.fetch_update.get("stage") not in active:
+                self.notice.setText("취소할 수 있는 반출 작업이 없습니다.")
                 return
-            self.confirm_fetch(colors[0])
-        elif "팔레트" in text or "총무게" in text or "합계" in text:
-            if len(colors) != 1:
-                self.notice.setText("색상과 팔레트를 지정해 주세요. 예: 파랑 팔레트 총무게")
+            goal_id = self.fetch_update.get("goal_id")
+            answer = QMessageBox.question(self, "취소 확인", "현재 반출을 취소할까요?",
+                                          QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer == QMessageBox.Yes and goal_id and self.fetch_update.get("goal_id") == goal_id:
+                request = CancelGoal.Request()
+                request.goal_info.goal_id.uuid = goal_id
+                self.send(self.cancel, request)
+        elif intent == "get_fetch_status":
+            if color and self.fetch_update.get("color") != color:
+                self.notice.setText("해당 색상의 반출 기록이 없습니다.")
+            else:
+                self.notice.setText(self.fetch_progress.text())
+        elif intent == "get_inventory":
+            if monotonic() - self.inventory_at > 3:
+                self.notice.setText("최신 재고 수신 대기 중입니다.")
+            elif color:
+                self.notice.setText(f"{COLORS[color]} {self.inventory_counts[color]}개")
+            else:
+                self.notice.setText(self.inventory.text())
+        elif intent == "pallet_weight":
+            if color is None:
+                self.notice.setText("팔레트 색상을 지정해 주세요.")
                 return
             if monotonic() - self.pallet_snapshot_at > 3:
                 self.notice.setText("최신 팔레트 재고 수신 대기 중입니다.")
                 return
-            color = colors[0]
             pallet = self.pallet_snapshot["pallets"][color]
+            masses = ", ".join(f"{mass:g} kg" for mass in pallet["masses_kg"])
             self.notice.setText(
-                f'{COLORS[color]} {pallet["count"]}개 · 상자 합계 {self.weight_label(pallet)} (Gazebo 설정값)')
-        elif "무게" in text or "kg" in text:
-            if self.carton:
+                f'{COLORS[color]} {pallet["count"]}개 · 상자 합계 {self.weight_label(pallet)}'
+                f' · {masses or "상자별 무게 없음"} (Gazebo 설정값)')
+        elif intent in ("carton_weight", "visual_carton_weight"):
+            if (self.carton and monotonic() - self.carton_at <= 3
+                    and (color is None or color == self.carton["color"])):
+                if intent == "visual_carton_weight" and self.carton["track_id"] is None:
+                    self.notice.setText("화면 속 상자의 추적 ID를 아직 확인하지 못했습니다.")
+                    return
                 self.notice.setText(self.current_carton.text())
             else:
-                self.notice.setText("현재 확인된 상자가 없습니다.")
+                self.notice.setText("요청과 일치하는 현재 상자가 확인되지 않았습니다.")
         else:
-            self.notice.setText("현재 상자 무게, 색별 팔레트 총무게, 한 색 전체 반출을 요청할 수 있습니다.")
+            self.notice.setText("재고·무게 조회 또는 한 색 전체 반출, 반출 상태·취소를 요청해 주세요.")
 
     def available_pallet(self, color):
         if monotonic() - self.pallet_snapshot_at > 3:
             return None
         pallet = self.pallet_snapshot["pallets"][color]
-        if (pallet["count"] and pallet["model"] and self.pallet_snapshot["outbound_free"] > 0
+        if (pallet["count"] and pallet["model"] and pallet["total_kg"] is not None
+                and self.pallet_snapshot["outbound_free"] > 0
                 and not any(entry["reserved"] for entry in self.pallet_snapshot["pallets"].values())):
             return pallet
         return None
@@ -262,6 +339,8 @@ def main():
         return app.exec_()
     finally:
         window.timer.stop()
+        if window.query_worker is not None:
+            window.query_worker.shutdown(wait=False, cancel_futures=True)
         node.destroy_node()
         rclpy.try_shutdown()
 

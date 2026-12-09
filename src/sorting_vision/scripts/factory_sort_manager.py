@@ -9,6 +9,8 @@ import xml.etree.ElementTree as ET
 import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
+from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from control_msgs.action import FollowJointTrajectory
 from factory_interfaces.action import FetchZone, PickPlace
 from factory_interfaces.msg import BoxDetection, Inventory
@@ -51,6 +53,7 @@ class FactorySortManager(Node):
             raise ValueError("carton_mass_sequence must contain 1, 2, 5, 8 or 10 kg entries.")
         self.current_carton = None
         self.last_carton_display = None
+        self.next_carton_display = 0.0
         share = Path(get_package_share_directory("factory_gazebo"))
         config = yaml.safe_load((share / "config/zone_poses.yaml").read_text())
         self.zones = {
@@ -85,6 +88,13 @@ class FactorySortManager(Node):
         self.controller = ActionClient(self, FollowJointTrajectory,
                                        "/joint_trajectory_controller/follow_joint_trajectory")
         self.fetch = ActionClient(self, FetchZone, "/forklift/fetch_zone")
+        self.fetch_goal = None
+        self.fetch_job = 0
+        self.fetch_state = {}
+        self.fetch_status = self.create_publisher(
+            String, "~/fetch_status", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self.create_service(CancelGoal, "~/cancel_fetch", self.cancel_fetch)
         self.park = self.create_client(Trigger, "/sorting_vacuum_pick/park")
         self.scene = self.create_publisher(LogicalCameraImage, "/sorting_bench/carton_scene", qos_profile_sensor_data)
         self.station = self.create_publisher(LogicalCameraImage, "/sorting_bench/pick_presence", qos_profile_sensor_data)
@@ -237,9 +247,10 @@ class FactorySortManager(Node):
                            and abs(detection.position.z - pose.z - CARTON_SIZE[2] / 2) < 0.04]
                 display = {"model": name, "color": color, "mass_kg": mass_kg,
                            "track_id": matches[0] if len(matches) == 1 else None}
-        if display != self.last_carton_display:
+        if display != self.last_carton_display or now >= self.next_carton_display:
             self.carton_display.publish(String(data=json.dumps(display)))
             self.last_carton_display = display
+            self.next_carton_display = now + 1.0
 
     def tick(self):
         now = monotonic()
@@ -468,6 +479,9 @@ class FactorySortManager(Node):
                 return response
             self.reserved = color
             self.operation = ("fetch",)
+            self.fetch_job += 1
+            self.fetch_state = {"job": self.fetch_job, "color": color.upper(), "pallet": pallet}
+            self.report_fetch("PARKING")
             self.publish_inventory(poses)
             self.park.call_async(Trigger.Request()).add_done_callback(
                 lambda future: self.parked(future, color, pallet),
@@ -477,19 +491,86 @@ class FactorySortManager(Node):
             return response
         return request
 
+    def report_fetch(self, stage, **details):
+        self.fetch_state.update(stage=stage, **details)
+        self.fetch_status.publish(String(data=json.dumps(self.fetch_state)))
+
+    def cancel_fetch(self, request, response):
+        handle = self.fetch_goal
+        if handle is None or bytes(handle.goal_id.uuid) != bytes(request.goal_info.goal_id.uuid):
+            response.return_code = CancelGoal.Response.ERROR_UNKNOWN_GOAL_ID
+            return response
+        if self.fetch_state.get("stage") == "CANCEL_REQUESTED":
+            response.return_code = CancelGoal.Response.ERROR_REJECTED
+            return response
+        handle.cancel_goal_async().add_done_callback(
+            lambda future: self.fetch_cancel_reply(future, handle),
+        )
+        self.report_fetch("CANCEL_REQUESTED")
+        response.return_code = CancelGoal.Response.ERROR_NONE
+        response.goals_canceling = [request.goal_info]
+        return response
+
+    def fetch_cancel_reply(self, future, handle):
+        if self.fetch_goal is not handle:
+            return
+        try:
+            accepted = any(bytes(goal.goal_id.uuid) == bytes(handle.goal_id.uuid)
+                           for goal in future.result().goals_canceling)
+        except Exception:
+            accepted = False
+        if not accepted:
+            self.report_fetch("CANCEL_REJECTED")
+
+    def fetch_feedback(self, message):
+        if (self.fetch_goal is None
+                or bytes(message.goal_id.uuid) != bytes(self.fetch_goal.goal_id.uuid)
+                or self.fetch_state.get("stage") == "CANCEL_REQUESTED"):
+            return
+        feedback = message.feedback
+        self.report_fetch(feedback.stage, progress=feedback.progress)
+
     def parked(self, future, color, pallet):
         try:
             response = future.result()
             if not response.success:
                 self.reserved = None
-                self.stop_fault(f"Arm park failed: {response.message}")
-                return
-            self.send(self.fetch, FetchZone.Goal(color=color.upper()),
-                      lambda result: self.finish_fetch(result, color, pallet),
-                      lambda feedback: self.get_logger().info(
-                          f"{color} forklift: {feedback.feedback.stage}"),
-                      )
+                raise RuntimeError(f"Arm park failed: {response.message}")
+            self.report_fetch("STARTING")
+            self.fetch.send_goal_async(
+                FetchZone.Goal(color=color.upper()), feedback_callback=self.fetch_feedback,
+            ).add_done_callback(lambda reply: self.fetch_accepted(reply, color, pallet))
         except Exception as error:
+            self.report_fetch("FAILED", detail=str(error))
+            self.stop_fault(str(error))
+
+    def fetch_accepted(self, future, color, pallet):
+        try:
+            handle = future.result()
+            if not handle.accepted:
+                self.reserved = None
+                raise RuntimeError("Forklift action goal rejected.")
+            self.fetch_goal = handle
+            self.report_fetch("ACCEPTED", goal_id=list(handle.goal_id.uuid))
+            handle.get_result_async().add_done_callback(
+                lambda reply: self.fetch_finished(reply, color, pallet),
+            )
+        except Exception as error:
+            self.report_fetch("FAILED", detail=str(error))
+            self.stop_fault(str(error))
+
+    def fetch_finished(self, future, color, pallet):
+        self.fetch_goal = None
+        try:
+            outcome = future.result()
+            if outcome.status == GoalStatus.STATUS_CANCELED:
+                # Cancellation alone does not confirm where the pallet ended up.
+                self.report_fetch("CANCELED", detail="팔레트 위치 확인 필요")
+                self.stop_fault(f"{color}: canceled fetch requires physical handoff inspection.")
+                return
+            self.finish_fetch(outcome.result, color, pallet)
+        except Exception as error:
+            self.report_fetch("FAILED", detail=str(error))
             self.stop_fault(str(error))
 
     def finish_fetch(self, result, color, previous):
@@ -509,6 +590,7 @@ class FactorySortManager(Node):
         if (not result.success or monotonic() - stamp > 1.5
                 or not replacement or replacement == previous or not cargo_arrived):
             # Keep the reservation if the physical handoff is uncertain.
+            self.report_fetch("FAILED", detail=result.error)
             self.stop_fault(f"{color}: forklift handoff requires inspection: {result.error}")
             return
         expected = self.counts[color]
@@ -519,6 +601,7 @@ class FactorySortManager(Node):
         self.reserved = None
         self.operation = None
         self.publish_inventory(poses)
+        self.report_fetch("DONE", progress=1.0)
         self.get_logger().info(f"{color}: delivered {result.delivered_count}/{expected}, new {replacement}")
 
 
