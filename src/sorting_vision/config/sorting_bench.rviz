@@ -1,0 +1,50 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Gazebo sorting bench
+      Topic:
+        Value: /sorting_bench/rviz_geometry
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+        Depth: 1
+      Value: true
+    - Class: moveit_rviz_plugin/MotionPlanning
+      Enabled: true
+      Name: MotionPlanning
+      Move Group Namespace: ""
+      Robot Description: robot_description
+      Planning Request:
+        Planning Group: ur_manipulator
+        Query Goal State: true
+      Scene Geometry:
+        Show Scene Geometry: false
+      Scene Robot:
+        Show Robot Visual: true
+        Show Robot Collision: false
+      Value: true
+  Enabled: true
+  Global Options:
+    Background Color: 48; 48; 48
+    Fixed Frame: world
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 5.5
+      Pitch: 0.75
+      Yaw: 0.65
+      Focal Point:
+        X: 0.35
+        Y: 0.4
+        Z: 0.4
+      Target Frame: world
