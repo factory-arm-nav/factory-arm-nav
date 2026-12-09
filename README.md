@@ -144,6 +144,9 @@ ROS 인터페이스: [docs/INTERFACES.md](docs/INTERFACES.md) · 비전 모델 �
 | 반출 미션 | `/forklift/fetch_zone` (`forklift_mission/fetch_zone_server`): 진입 직전까지 Nav2 → 옆 어긋남 보정(비스듬히 후진) → 직진해 포크를 포켓에 넣음 → 붙이기 + 포크 60 mm(팔레트도 6 cm 뜸) → 후진해 구역 벗어남 → 빈 팔레트 스폰 → 출고장 빈 칸 → 내려놓기 → 대기점. 4색 모두 성공 (120 ~ 163초, D-116) |
 | 반출 미션 | `FetchZone(color)` 액션: 구역 이동 → 들기 → 출고장 이동 → 내리기 → 대기점 복귀 |
 | 인터록 | `/forklift/interlock` (`forklift_mission/interlock`): 지게차가 팔레트 1.0 m 안이면 그 통로(좌 파랑 / 우 노랑 / 뒤 빨강·초록)에 팔이 놓지 않게 알림, 1.5 m 밖에서 풂. 위치를 모르면 전부 막음. 관제 GUI 지도에 '팔 금지' (D-114, D-122) |
+| 지게차 VLM | `/forklift/ask_camera` (`forklift_mission/vlm_camera`): 전방 카메라 한 장 + 질문 → Claude → 한국어 답. 숫자는 센서 값만, 안전 정지에는 안 씀 (D-123) |
+| 지게차 에이전트 | `/forklift/agent/ask` (`forklift_mission/forklift_agent`) + 관제 GUI '에이전트' 탭: 질문 → Claude 도구 호출(상태·카메라·사건·반출 기록·분류 상태) → 답. 반출은 제안만, 사람이 승인. 사건마다 보고서. Claude를 못 쓰면 규칙 기반 (D-124, 정리 [docs/FORKLIFT_AGENT.md](docs/FORKLIFT_AGENT.md)) |
+| 사건 기록 | `forklift_mission/event_recorder`: 지게차가 멈춘 사건을 앞 60초 기록 + VLM 장면 설명과 묶어 `/events/incident`, 반출마다 `/events/fetch_log` (D-123) |
 | 빈 팔레트 | 작업자가 채워 넣는 것으로 가정. 시뮬레이션에서는 지게차가 팔레트를 들고 구역을 벗어나면 스포너가 같은 자리에 빈 팔레트를 새로 생성 |
 | 출고장 | 4칸. 내려놓은 팔레트는 데모 동안 그대로 둠 (칸이 다 차면 에이전트가 반출 전에 알림) |
 | 물리적 정지 | Nav2 `collision_monitor`: 라이다(자기 몸·실은 팔레트를 지운 `/scan_filtered`)로 외곽이 **1.2초 안에 닿을 것 같으면** 그만큼 감속·정지 (FootprintApproach) |

@@ -72,6 +72,32 @@ string color                    # BLUE | YELLOW | RED | GREEN
 bool success
 string pallet_name              # 새로 만든 팔레트 이름 (예: pallet_blue_1). 실패 시 빈 문자열
 string message                  # 실패 이유 (화면 표시용 한국어 문장)
+
+# AskCamera.srv — 에이전트·사건 기록 → 지게차 VLM (/forklift/ask_camera, 제안서 docs/proposals/agent_role.md 9.2)
+# 지게차 전방 카메라 최신 한 장 + 질문 → Claude → 한국어 답. 몇 초 걸리므로 안전 정지에는 쓰지 않음
+string question                 # 한국어 질문
+string context                  # 센서 사실 (예: "라이다 최근접 2.1 m"). 답의 숫자는 여기 값만 씀. 없으면 빈 문자열
+---
+bool success
+string answer                   # 한국어 답 (2~3문장)
+string error                    # 실패 이유 (카메라 없음, 인증 정보 없음, API 오류 등)
+float32 latency                 # 질문 받고 답할 때까지 [s]
+float32 image_age               # 답에 쓴 사진이 얼마나 오래됐는지 [s]
+string image_path               # 로컬에 저장한 사진 경로 (~/.ros/factory_amr_nav/vlm/, 저장소 밖)
+
+# AskAgent: 관제 GUI·터미널 → 지게차 에이전트 (D-124)
+# 원본: docs/INTERFACES.md (바꿀 때 둘 다 고칠 것)
+# 서비스 /forklift/agent/ask. 질문 → 에이전트가 도구(상태·카메라 VLM·사건·반출 기록·분류 상태)를 골라 쓰고 한국어로 답
+# 에이전트는 지게차를 직접 움직이지 않는다. 반출이 필요하면 proposed_action으로 제안만 하고, 사람이 GUI에서 승인해야 실행
+string question                 # 한국어 질문
+---
+bool success
+string answer                   # 한국어 답
+string error                    # 실패 이유 (질문 비어 있음 등). Claude가 실패해도 규칙 기반 답이 오면 success=true
+float32 latency                 # 질문 받고 답할 때까지 [s]
+string backend                  # claude | rules (Claude 실패·인증 없음이면 rules로 대신 답함)
+string[] tools_used             # 쓴 도구 이름 (순서대로)
+string proposed_action          # "" 또는 "FETCH:<BLUE|RED|GREEN|YELLOW>" — 사람 승인 뒤 관제 GUI가 실행
 ```
 
 ## 3. 액션 (`factory_interfaces/action`)
@@ -118,6 +144,11 @@ float32 progress                # 0~1
 | `/forklift/camera/image_raw` | `sensor_msgs/Image` | Gazebo → 안전 모니터 |
 | `/safety/alert` | `SafetyAlert` | 안전 모니터 → GUI 2개 |
 | `/forklift/interlock` | `Interlock` (TRANSIENT_LOCAL) | 지게차 인터록 노드 → 분류 관리자·관제 GUI. 바뀔 때 + 2 Hz (D-122) |
+| `/forklift/ask_camera` | `AskCamera` (서비스) | 에이전트·사건 기록 → 지게차 VLM. 인증: `ANTHROPIC_API_KEY` 또는 `ant auth login` |
+| `/events/incident` | `std_msgs/String` (JSON, TRANSIENT_LOCAL 최근 10개) | 사건 기록 → 에이전트. 지게차가 멈춘 사건 하나 = 앞 60초 + 풀릴 때까지의 단계·경보·인터록·위치 + VLM 장면 설명 |
+| `/events/fetch_log` | `std_msgs/String` (JSON, TRANSIENT_LOCAL 최근 20개) | 사건 기록 → 에이전트. 반출 하나가 끝날 때마다 결과·시간·단계별 시각 |
+| `/forklift/agent/ask` | `AskAgent` (서비스) | 관제 GUI 에이전트 탭·터미널 → 지게차 에이전트 (D-124). 반출은 `proposed_action`으로 제안만, 사람이 승인해야 실행 |
+| `/forklift/agent/report` | `std_msgs/String` (JSON, TRANSIENT_LOCAL 최근 10개) | 지게차 에이전트 → 관제 GUI·팔 에이전트. 새 사건마다 보고서 `{incident_id, time, backend, latency_s, tools_used, report}` |
 | `/safety/pose_image` | `sensor_msgs/Image` | 안전 모니터 → 관제 GUI |
 | `/forklift/spawn_pallet` | `SpawnPallet` (서비스) | 반출 미션 → 팔레트 스포너 (지게차 내부) |
 | `/forklift/pallet/<이름>/attach`, `/detach` | `std_msgs/Empty` | 반출 미션·스포너 → Gazebo 포크–팔레트 붙이기 (`<이름>` = `pallet_<색>_<세대>`) |

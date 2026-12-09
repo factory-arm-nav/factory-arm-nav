@@ -6,6 +6,7 @@
   조종       : 반출 미션(색 4개 버튼·단계·진행률·취소), 목적지 버튼(팔레트 4·출고장 4·대기점), 7곳 순회, 멈춤,
                진행 표시, 위치 다시 잡기. 반출 미션 중에는(에이전트·터미널이 시작한 것 포함) 목적지 버튼·지도 클릭을 막음
   시뮬레이션 : 시뮬레이션 켜기·끄기 (사람 3명 포함, Gazebo 3D 창)
+  에이전트   : 지게차 에이전트에 묻기, 반출 제안 승인, 사건 보고서 (D-124)
 아래: 비상정지 — 누르면 /e_stop 잠금(지게차 즉시 정지, 반출 미션은 일시 정지), 다시 누르면 해제 (D-119)
 
 실행 (워크스페이스 루트, 빌드·source 후 가상환경을 켜고)
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QGridLayou
                                QLabel, QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton,
                                QTabWidget, QVBoxLayout, QWidget)
 
+from control_gui.agent_panel import AgentPanel
 from control_gui.commander import ForkliftCommander
 from control_gui.map_view import MapView
 from control_gui.sim_process import LOG_DIR, SimProcess, find_external, stop_external
@@ -76,6 +78,7 @@ def destinations(zone):
     return d
 
 
+TABS = ['상태', '조종', '시뮬레이션', '에이전트']
 TOUR = ['파랑 팔레트 앞', '노랑 팔레트 앞', '빨강 팔레트 앞', '초록 팔레트 앞', '출고장 O1 앞', '출고장 O4 앞', '대기점']
 
 
@@ -126,6 +129,8 @@ class ControlWindow(QMainWindow):
         self.tabs.addTab(self._build_status_tab(), '상태')
         self.tabs.addTab(self._build_drive_tab(), '조종')
         self.tabs.addTab(self._build_sim_tab(), '시뮬레이션')
+        self.agent = AgentPanel(bridge, self.cmd.fetch)
+        self.tabs.addTab(self.agent, '에이전트')
 
         self.bridge = bridge
         self.btn_estop = QPushButton('비상정지')
@@ -671,7 +676,7 @@ def main():
     ap.add_argument('--screenshot', help='이 경로에 화면을 저장하고 종료 (확인용)')
     ap.add_argument('--after', type=float, default=10.0, help='--screenshot 저장까지 기다릴 초')
     ap.add_argument('--background', choices=[k for k, _ in BACKGROUNDS], default='plan', help='처음 배경')
-    ap.add_argument('--tab', choices=['상태', '조종', '시뮬레이션'], default='상태', help='처음 탭')
+    ap.add_argument('--tab', choices=TABS, default='상태', help='처음 탭')
     ap.add_argument('--goal', help="시작하고 Nav2가 준비되면 이 목적지로 보냄 (확인용, 예: '빨강 팔레트 앞')")
     args, _ = ap.parse_known_args()
 
@@ -680,10 +685,11 @@ def main():
     win = ControlWindow(bridge, args.background)
     bridge.start()
     win.cmd.start()
+    win.agent.start()
     # 끌 때 순서: 주행 취소 → (GUI가 켠 시뮬레이션 끄기) → ROS 종료. 반대로 하면 진행 중이던 목표가 갈 곳을 잃어 오류
     app.aboutToQuit.connect(win.shutdown)
     app.aboutToQuit.connect(bridge.shutdown)
-    win.tabs.setCurrentIndex(['상태', '조종', '시뮬레이션'].index(args.tab))
+    win.tabs.setCurrentIndex(TABS.index(args.tab))
     win.show()
 
     if args.goal:

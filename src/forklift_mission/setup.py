@@ -22,6 +22,9 @@ setup(
             'scan_self_filter = forklift_mission.scan_self_filter:main',
             'fetch_zone_server = forklift_mission.fetch_zone_server:main',
             'interlock = forklift_mission.interlock_node:main',
+            'vlm_camera = forklift_mission.vlm_camera_node:main',
+            'event_recorder = forklift_mission.event_recorder:main',
+            'forklift_agent = forklift_mission.forklift_agent:main',
         ],
     },
 )

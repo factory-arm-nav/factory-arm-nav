@@ -1,0 +1,13 @@
+# AskAgent: 관제 GUI·터미널 → 지게차 에이전트 (D-124)
+# 원본: docs/INTERFACES.md (바꿀 때 둘 다 고칠 것)
+# 서비스 /forklift/agent/ask. 질문 → 에이전트가 도구(상태·카메라 VLM·사건·반출 기록·분류 상태)를 골라 쓰고 한국어로 답
+# 에이전트는 지게차를 직접 움직이지 않는다. 반출이 필요하면 proposed_action으로 제안만 하고, 사람이 GUI에서 승인해야 실행
+string question                 # 한국어 질문
+---
+bool success
+string answer                   # 한국어 답
+string error                    # 실패 이유 (질문 비어 있음 등). Claude가 실패해도 규칙 기반 답이 오면 success=true
+float32 latency                 # 질문 받고 답할 때까지 [s]
+string backend                  # claude | rules (Claude 실패·인증 없음이면 rules로 대신 답함)
+string[] tools_used             # 쓴 도구 이름 (순서대로)
+string proposed_action          # "" 또는 "FETCH:<BLUE|RED|GREEN|YELLOW>" — 사람 승인 뒤 관제 GUI가 실행

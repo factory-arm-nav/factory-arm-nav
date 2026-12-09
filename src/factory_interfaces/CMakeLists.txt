@@ -14,6 +14,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Inventory.msg"
   "msg/SafetyAlert.msg"
   "srv/StartSorting.srv"
+  "srv/AskCamera.srv"
+  "srv/AskAgent.srv"
   "srv/SpawnPallet.srv"
   "action/PickPlace.action"
   "action/FetchZone.action"

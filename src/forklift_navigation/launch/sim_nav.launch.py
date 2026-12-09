@@ -49,6 +49,28 @@ ROBOT_SIZES = {
 }
 
 
+API_KEY_FILE = os.path.expanduser('~/.config/factory_amr_nav/anthropic.env')
+
+
+def api_env():
+    """Claude API 키를 VLM·에이전트 노드에만 넘긴다 (D-123, D-124).
+    환경변수 ANTHROPIC_API_KEY가 이미 있으면 그것을 쓰고, 없으면 저장소 밖 키 파일에서 읽는다.
+    키 값은 출력하지 않는다. 둘 다 없으면 빈 사전 → 노드는 뜨고, ant auth login 인증이나 규칙 기반 답으로 동작."""
+    if os.environ.get('ANTHROPIC_API_KEY'):
+        return {}
+    try:
+        with open(API_KEY_FILE) as f:
+            for line in f:
+                k, sep, v = line.strip().partition('=')
+                if sep and k.strip() == 'ANTHROPIC_API_KEY' and v.strip():
+                    print(f'[sim_nav] Claude API 키를 {API_KEY_FILE}에서 읽음')
+                    return {'ANTHROPIC_API_KEY': v.strip().strip('"\'')}
+    except OSError:
+        pass
+    print(f'[sim_nav] Claude API 키 없음 ({API_KEY_FILE} 비어 있음) → VLM은 오류 글, 에이전트는 규칙 기반 답')
+    return {}
+
+
 def venv_python():
     """프로젝트 가상환경(.venv)의 python 경로. 안전 모니터(ultralytics)는 가상환경에만 있다.
     symlink-install이면 이 파일의 실제 위치가 src/forklift_navigation/launch/ → 위로 3단계가 작업 폴더."""
@@ -215,6 +237,27 @@ def forklift_actions(context, params_file, standby):
         else:
             # 안전 모니터: 카메라 YOLO pose + 라이다 거리 → 감속·정지·경보 (ultralytics가 가상환경에 있어 그 python으로)
             actions.append(Node(package='safety_monitor', executable='safety_monitor', output='screen', prefix=py))
+    # 블랙박스 사건 기록: 지게차가 멈춘 사건을 앞뒤 기록과 묶어 /events/incident (제안서 8.1)
+    actions.append(Node(package='forklift_mission', executable='event_recorder', output='screen'))
+    # 지게차 VLM: 전방 카메라 + 질문 → Claude → 답, /forklift/ask_camera (제안서 9.2). anthropic이 가상환경에만 있어 그 python으로
+    # 인증 정보(ANTHROPIC_API_KEY 또는 ant auth login)가 없어도 노드는 뜨고, 질문하면 오류 글을 돌려줌
+    key_env = api_env() if 'true' in (lc('vlm').lower(), lc('agent').lower()) else {}
+    if lc('vlm').lower() == 'true':
+        vpy = venv_python()
+        if vpy is None:
+            print('[sim_nav] 경고: .venv를 못 찾아 지게차 VLM을 띄우지 않음')
+        else:
+            actions.append(Node(package='forklift_mission', executable='vlm_camera', output='screen', prefix=vpy,
+                                parameters=[{'backend': lc('vlm_backend')}], additional_env=key_env))
+    # 지게차 에이전트: 질문 → Claude 도구 호출(상태·카메라·사건·반출 기록) → 답, 사건 보고서 (D-124)
+    # 인증 정보가 없거나 Claude가 실패하면 규칙 기반으로 대신 답함
+    if lc('agent').lower() == 'true':
+        apy = venv_python()
+        if apy is None:
+            print('[sim_nav] 경고: .venv를 못 찾아 지게차 에이전트를 띄우지 않음')
+        else:
+            actions.append(Node(package='forklift_mission', executable='forklift_agent', output='screen', prefix=apy,
+                                parameters=[{'backend': lc('agent_backend')}], additional_env=key_env))
     if lc('use_rviz').lower() == 'true':
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'rviz_launch.py')),
@@ -241,6 +284,14 @@ def generate_launch_description():
                               description='True면 Gazebo 창 없이 실행'),
         DeclareLaunchArgument('safety', default_value='true',
                               description='true면 안전 모니터(카메라 자세추정) 실행. 비상정지·속도 관문은 항상 켜짐'),
+        DeclareLaunchArgument('vlm', default_value='true',
+                              description='지게차 VLM(/forklift/ask_camera) 띄우기'),
+        DeclareLaunchArgument('vlm_backend', default_value='claude',
+                              description='claude = 실제 API, mock = API 없이 고정 답 (배선 시험)'),
+        DeclareLaunchArgument('agent', default_value='true',
+                              description='지게차 에이전트(/forklift/agent/ask, 사건 보고서) 띄우기'),
+        DeclareLaunchArgument('agent_backend', default_value='claude',
+                              description='claude = Claude 도구 호출(실패하면 규칙 기반), rules = 규칙 기반만'),
         DeclareLaunchArgument('use_rviz', default_value='False',
                               description='RViz 띄우기'),
         DeclareLaunchArgument('params_file', default_value=os.path.join(nav_dir, 'params', 'nav2_params.yaml'),

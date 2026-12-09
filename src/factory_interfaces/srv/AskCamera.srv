@@ -1,0 +1,12 @@
+# AskCamera: 에이전트·사건 기록 → 지게차 VLM (제안서 docs/proposals/agent_role.md 9.2)
+# 원본: docs/INTERFACES.md (바꿀 때 둘 다 고칠 것)
+# 서비스 /forklift/ask_camera. 지게차 전방 카메라 최신 한 장 + 질문 → Claude → 한국어 답 (몇 초 걸림)
+string question                 # 한국어 질문
+string context                  # 센서 사실 (예: "라이다 최근접 2.1 m, 경보: 사람 접근"). 답의 숫자는 여기 값만 씀. 없으면 빈 문자열
+---
+bool success
+string answer                   # 한국어 답 (2~3문장)
+string error                    # 실패 이유 (카메라 없음, 인증 정보 없음, API 오류 등)
+float32 latency                 # 질문 받고 답할 때까지 [s]
+float32 image_age               # 답에 쓴 사진이 얼마나 오래됐는지 [s]
+string image_path               # 로컬에 저장한 사진 경로 (저장소 밖)
