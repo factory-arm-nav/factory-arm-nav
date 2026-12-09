@@ -10,6 +10,7 @@ find_package(builtin_interfaces REQUIRED)
 # 바꿀 때는 성민·지게차 담당이 합의하고 docs/INTERFACES.md와 DECISION.md도 같이 고칠 것
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BoxDetection.msg"
+  "msg/Interlock.msg"
   "msg/Inventory.msg"
   "msg/SafetyAlert.msg"
   "srv/StartSorting.srv"

@@ -196,6 +196,8 @@ def forklift_actions(context, params_file, standby):
         # 반출 미션 서버 /forklift/fetch_zone (sim time 안 씀, Gazebo 위치는 gz.transport로)
         # 직진 동작은 cmd_vel_mission → twist_mux, 안전 정지·비상정지 때 일시 정지(PAUSED_SAFETY)
         Node(package='forklift_mission', executable='fetch_zone_server', output='screen'),
+        # 인터록: 지게차가 통로 팔레트 1.0 m 안이면 그 통로 팔레트에 팔이 놓지 않게 /forklift/interlock (D-114, D-122)
+        Node(package='forklift_mission', executable='interlock', output='screen'),
         # 속도 명령 우선순위: Nav2(10) < 반출 미션(20), /e_stop 잠금(255) → cmd_vel_mux
         Node(package='twist_mux', executable='twist_mux', output='screen',
              parameters=[os.path.join(get_package_share_directory('safety_monitor'), 'config', 'twist_mux.yaml')],

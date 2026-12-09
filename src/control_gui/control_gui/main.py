@@ -178,6 +178,7 @@ class ControlWindow(QMainWindow):
         self.cmd.fetch_active.connect(self._on_fetch_active)
         self.cmd.fetch_feedback.connect(self._on_fetch_feedback)
         self.cmd.fetch_finished.connect(self._on_fetch_finished)
+        self.cmd.interlock.connect(self._on_interlock)
         self.map_view.goal_clicked.connect(self._on_map_click)
 
         self._sim_timer = QTimer(self)
@@ -199,8 +200,11 @@ class ControlWindow(QMainWindow):
         self.lbl_yaw = QLabel('—')
         self.lbl_loc = QLabel('위치 추정 기다리는 중')
         self.lbl_mission = QLabel('대기')
+        self.lbl_interlock = QLabel('신호 없음')
+        self.lbl_interlock.setWordWrap(True)
         for r, (k, lab) in enumerate([('위치 (m)', self.lbl_pos), ('방향', self.lbl_yaw),
-                                      ('위치 추정', self.lbl_loc), ('주행', self.lbl_mission)]):
+                                      ('위치 추정', self.lbl_loc), ('주행', self.lbl_mission),
+                                      ('인터록', self.lbl_interlock)]):
             g.addWidget(QLabel(k), r, 0)
             lab.setFont(big)
             g.addWidget(lab, r, 1)
@@ -461,6 +465,18 @@ class ControlWindow(QMainWindow):
             self.bar_fetch.setValue(100)
         self.lbl_mission.setText('대기' if ok else f'반출 {text}'[:40])
 
+    def _on_interlock(self, m):
+        """지게차가 작업 중인 통로의 팔레트에는 팔이 놓지 않음 (D-114, D-122). 2 Hz로 옴 → 바뀔 때만 다시 그림."""
+        colors = [k for (k, _, _), b in zip(COLORS, m.blocked) if b]
+        self.map_view.set_interlock(colors)
+        kr = dict((k, n) for k, n, _ in COLORS)
+        text = (f"{', '.join(kr[c] for c in colors)} 팔레트 팔 금지 — {m.reason}" if colors else '없음 (팔이 모든 팔레트에 놓을 수 있음)')
+        self._set_text(self.lbl_interlock, text)
+        on = bool(colors)
+        if getattr(self, '_interlock_on', None) != on:
+            self._interlock_on = on
+            self.lbl_interlock.setStyleSheet('color: #d50000; font-weight: bold;' if on else '')
+
     # ================= 시뮬레이션 =================
     def _sim_start(self, restarting: bool = False):
         # 다시 시작 직후에는 Nav2 연결 표시가 1초쯤 남아 있으므로 '다른 곳에서 실행 중' 검사를 건너뜀
@@ -514,6 +530,8 @@ class ControlWindow(QMainWindow):
     def _clear_robot_display(self):
         """이전 실행의 위치·경로·진행 표시가 남아 '준비된 것처럼' 보이지 않게 지움."""
         self.map_view.reset_run()
+        self.map_view.set_interlock([])
+        self.lbl_interlock.setText('신호 없음')
         self.lbl_pos.setText('—')
         self.lbl_yaw.setText('—')
         self.lbl_loc.setText('위치 추정 기다리는 중')

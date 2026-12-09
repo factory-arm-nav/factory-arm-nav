@@ -59,6 +59,7 @@ class MapView(QWidget):
         self._static = None        # 배경·팔레트·이름표를 미리 그려 둔 그림 (크기·배경이 바뀔 때만 다시 그림)
         self._static_key = None
         self._map_version = 0
+        self._interlock = set()    # 팔이 놓으면 안 되는 팔레트 색 (/forklift/interlock)
 
     # ---- 데이터 받기 (bridge 시그널에 연결) ----
     def set_mode(self, mode: str):
@@ -119,6 +120,12 @@ class MapView(QWidget):
     def set_show_people(self, on: bool):
         self.show_people = bool(on)
         self.update()
+
+    def set_interlock(self, colors):
+        colors = set(colors)
+        if colors != self._interlock:
+            self._interlock = colors
+            self.update()
 
     def reset_run(self):
         """시뮬레이션 다시 시작 때: 이전 실행의 자취·경로·위치 지우기."""
@@ -342,6 +349,14 @@ class MapView(QWidget):
             if self._walkers:
                 x, y, _ = self._walkers[0].pose_at(self._sim_t)
                 self._label(p, x + 0.9, y + 0.55, '사람 (시뮬레이션 정답)', '#6a1b9a', 8, True, bg=True)
+
+        # 인터록: 지게차가 작업 중인 통로의 팔레트 → 빨간 굵은 테두리 + '팔 금지'
+        for color in self._interlock:
+            c = self._zone['pallets'][color]['center']
+            p.setPen(QPen(QColor('#d50000'), 3.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawPolygon(self._poly(c['x'], c['y'], 0.7, 0.5, c['yaw']))
+            self._label(p, c['x'], c['y'], '팔 금지', '#d50000', 8, True, bg=True)
 
         # 지게차
         if self._pose is not None:

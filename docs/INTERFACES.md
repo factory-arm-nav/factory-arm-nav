@@ -41,7 +41,18 @@ uint8 level
 string type                     # PERSON_NEAR | PERSON_ON_PATH | PERSON_FALLEN | ESTOP | CAMERA_LOST | MONITOR_LOST
 float32 distance                # [m], 모르면 -1
 string message                  # 화면 표시용 한국어 문장
+
+# Interlock.msg — 지게차 → 분류 관리자·관제 GUI (D-114, D-122)
+# 토픽 /forklift/interlock, TRANSIENT_LOCAL. 바뀔 때 + 2 Hz
+std_msgs/Header header
+bool[4] blocked                 # [BLUE, RED, GREEN, YELLOW] true = 팔이 그 팔레트에 놓으면 안 됨
+float32[4] gap                  # 지게차 외곽 ~ 그 팔레트 간격 [m], 모르면 -1
+bool pose_ok                    # false = 지게차 위치를 몰라 전부 막음
+string reason                   # 화면 표시용 한국어
 ```
+
+**받는 쪽 규칙 (분류 관리자)**: 놓기 직전에 `blocked[색]`을 본다. true면 그 상자는 놓지 않고 기다리거나 불량함으로 보낸다.
+마지막 메시지가 **2초 넘게 오래되면 전부 막힌 것**으로 본다. 한 번도 못 받았으면 지게차가 없는 실행으로 보고 막지 않는다.
 
 ## 2. 서비스 (`factory_interfaces/srv`)
 
@@ -106,6 +117,7 @@ float32 progress                # 0~1
 | `/forklift/fetch_zone` | `FetchZone` (액션) | 업무 화면(에이전트) → 지게차 |
 | `/forklift/camera/image_raw` | `sensor_msgs/Image` | Gazebo → 안전 모니터 |
 | `/safety/alert` | `SafetyAlert` | 안전 모니터 → GUI 2개 |
+| `/forklift/interlock` | `Interlock` (TRANSIENT_LOCAL) | 지게차 인터록 노드 → 분류 관리자·관제 GUI. 바뀔 때 + 2 Hz (D-122) |
 | `/safety/pose_image` | `sensor_msgs/Image` | 안전 모니터 → 관제 GUI |
 | `/forklift/spawn_pallet` | `SpawnPallet` (서비스) | 반출 미션 → 팔레트 스포너 (지게차 내부) |
 | `/forklift/pallet/<이름>/attach`, `/detach` | `std_msgs/Empty` | 반출 미션·스포너 → Gazebo 포크–팔레트 붙이기 (`<이름>` = `pallet_<색>_<세대>`) |

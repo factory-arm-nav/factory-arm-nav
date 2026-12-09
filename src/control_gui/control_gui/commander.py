@@ -12,13 +12,14 @@ import time
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
 from factory_interfaces.action import FetchZone
+from factory_interfaces.msg import Interlock
 from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
 from PySide6.QtCore import QObject, Signal
 from rclpy.action import ActionClient
-from rclpy.qos import qos_profile_action_status_default
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_action_status_default
 
 STATUS_NAME = {GoalStatus.STATUS_SUCCEEDED: '도착', GoalStatus.STATUS_ABORTED: '실패(중단됨)',
                GoalStatus.STATUS_CANCELED: '취소됨'}
@@ -42,6 +43,7 @@ class ForkliftCommander(QObject):
     fetch_active = Signal(bool)                   # 반출 미션이 진행 중인지 (누가 시작했든)
     fetch_feedback = Signal(str, float)           # 단계(TO_ZONE …), 진행률 0~1
     fetch_finished = Signal(str, bool, str)       # 색(GUI가 보낸 것만, 아니면 ''), 성공 여부, 결과 글
+    interlock = Signal(object)                    # factory_interfaces/Interlock (D-122)
 
     def __init__(self, bridge):
         super().__init__()
@@ -74,6 +76,10 @@ class ForkliftCommander(QObject):
                               qos_profile_action_status_default)
         n.create_subscription(FetchZone.Impl.FeedbackMessage, FETCH_ACTION + '/_action/feedback',
                               lambda m: self.fetch_feedback.emit(m.feedback.stage, float(m.feedback.progress)), 10)
+        # 인터록: 지게차가 작업 중인 통로의 팔레트 (잠금 값이라 늦게 켠 화면도 받게 TRANSIENT_LOCAL)
+        n.create_subscription(Interlock, '/forklift/interlock', lambda m: self.interlock.emit(m),
+                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                         reliability=ReliabilityPolicy.RELIABLE))
 
     def _check_ready(self):
         self.fetch_server.emit(self._fetch.server_is_ready())
