@@ -7,3 +7,4 @@ torchvision
 ultralytics             # YOLO 검출·자세추정
 PySide6-Essentials      # 관제 GUI·업무 화면
 anthropic               # 지게차 VLM(/forklift/ask_camera)·에이전트 — Claude API. 인증: ANTHROPIC_API_KEY 또는 ant auth login
+brotli>=1.2              # anthropic(httpx2)이 압축 해제에 1.2 기능을 씀. 시스템 apt의 1.1.0이면 "Connection error"(속은 TypeError)로 실패

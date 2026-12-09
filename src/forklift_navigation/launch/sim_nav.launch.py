@@ -49,25 +49,28 @@ ROBOT_SIZES = {
 }
 
 
-API_KEY_FILE = os.path.expanduser('~/.config/factory_amr_nav/anthropic.env')
+WS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+# 앞에서부터 찾음: 저장소 루트 .env (.gitignore에 있음) → 저장소 밖 예비 위치
+API_KEY_FILES = [os.path.join(WS_DIR, '.env'), os.path.expanduser('~/.config/factory_amr_nav/anthropic.env')]
 
 
 def api_env():
     """Claude API 키를 VLM·에이전트 노드에만 넘긴다 (D-123, D-124).
-    환경변수 ANTHROPIC_API_KEY가 이미 있으면 그것을 쓰고, 없으면 저장소 밖 키 파일에서 읽는다.
+    환경변수 ANTHROPIC_API_KEY가 이미 있으면 그것을 쓰고, 없으면 API_KEY_FILES를 차례로 읽는다.
     키 값은 출력하지 않는다. 둘 다 없으면 빈 사전 → 노드는 뜨고, ant auth login 인증이나 규칙 기반 답으로 동작."""
     if os.environ.get('ANTHROPIC_API_KEY'):
         return {}
-    try:
-        with open(API_KEY_FILE) as f:
-            for line in f:
-                k, sep, v = line.strip().partition('=')
-                if sep and k.strip() == 'ANTHROPIC_API_KEY' and v.strip():
-                    print(f'[sim_nav] Claude API 키를 {API_KEY_FILE}에서 읽음')
-                    return {'ANTHROPIC_API_KEY': v.strip().strip('"\'')}
-    except OSError:
-        pass
-    print(f'[sim_nav] Claude API 키 없음 ({API_KEY_FILE} 비어 있음) → VLM은 오류 글, 에이전트는 규칙 기반 답')
+    for path in API_KEY_FILES:
+        try:
+            with open(path) as f:
+                for line in f:
+                    k, sep, v = line.strip().partition('=')
+                    if sep and k.strip() == 'ANTHROPIC_API_KEY' and v.strip():
+                        print(f'[sim_nav] Claude API 키를 {path}에서 읽음')
+                        return {'ANTHROPIC_API_KEY': v.strip().strip('"\'')}
+        except OSError:
+            pass
+    print(f'[sim_nav] Claude API 키 없음 ({API_KEY_FILES[0]} 비어 있음) → VLM은 오류 글, 에이전트는 규칙 기반 답')
     return {}
 
 

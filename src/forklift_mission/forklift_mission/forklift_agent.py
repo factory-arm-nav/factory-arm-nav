@@ -131,7 +131,7 @@ class ForkliftAgent(Node):
     def __init__(self):
         super().__init__('forklift_agent')
         self.declare_parameter('backend', 'claude')          # claude | rules
-        self.declare_parameter('model', 'claude-opus-5-5')   # D-110
+        self.declare_parameter('model', 'claude-haiku-5-5')  # D-124: Haiku만 씀
         self.declare_parameter('effort', 'low')              # 관제 질문은 응답 시간 우선
         self.declare_parameter('max_tokens', 8000)
         self.declare_parameter('timeout', 40.0)              # [s] API 한 번
@@ -471,6 +471,9 @@ class ForkliftAgent(Node):
                 why = r['이유'] if isinstance(r['이유'], str) else ', '.join(r['이유'])
                 return f'{COLOR_KR[color]} 반출은 지금 제안할 수 없습니다: {why}.'
             return f'{COLOR_KR[color]} 반출을 제안했습니다. 관제 화면에서 [승인·실행]을 눌러야 시작됩니다.'
+        if has('앞으로', '뒤로', '이동', '움직', '회전', '돌아가', '풀어', '해제', '멈춰', '세워', '취소'):
+            return ('저는 지게차를 직접 움직이거나 멈추지 않습니다. 이동·멈춤·비상정지·반출 취소는 관제 화면의 '
+                    '조종 탭과 [비상정지] 버튼을 쓰세요. 반출은 "빨강 반출해줘"처럼 말하면 제안을 올립니다.')
         if has('카메라', '보여', '보이', '앞에', '사진', '들고'):
             r = self.run_tool('ask_camera', {'question': q}, out)
             return f'카메라: {r["답"]}' if '답' in r else f'카메라 확인 실패: {r["오류"]}'

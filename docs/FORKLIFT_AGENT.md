@@ -19,19 +19,23 @@
 
 | 항목 | 에이전트 (`forklift_agent`) | 카메라 VLM (`forklift_vlm`) |
 |---|---|---|
-| 모델 | **Claude Opus 5.5** (`claude-opus-5-5`, Anthropic) | 같음 |
+| 모델 | **Claude Haiku 5.5** (`claude-haiku-5-5`, Anthropic) — Haiku만 씀 (사용자 결정, 2026-12-09) | 같음 |
 | 입력 | 질문 + 도구 결과 (글자) | 전방 카메라 사진 1장(JPEG, 약 14 KB) + 질문 + 센서 정보 |
-| 호출 | 공식 Python SDK `anthropic` `client.messages.create` + 도구 6개 | `client.beta.messages.create` (사진 입력) |
+| 호출 | 공식 Python SDK `anthropic` `client.messages.create` + 도구 6개 | `client.messages.create` (사진 입력) |
 | 생각 깊이 | `effort: low` (관제 질문은 응답 시간 우선) | `effort: low` |
 | 최대 출력 | 8000 토큰 | 4096 토큰 |
 | 시간 제한 | API 한 번 40초, 도구 반복 최대 6번 | 30초, 재시도 1번 |
-| 거절 대비 | 규칙 기반 답으로 대신함 | 서버 쪽 대체 모델 (`fallbacks: "default"`) |
-| 인증 | 키 파일 `~/.config/factory_amr_nav/anthropic.env`(저장소 밖, 런치가 읽음) / 환경변수 `ANTHROPIC_API_KEY` / `ant auth login` | 같음 |
+| 거절 대비 | 규칙 기반 답으로 대신함 | "모델이 답을 거절함" 오류를 돌려줌 (Haiku 5.5는 서버 쪽 대체 모델 `fallbacks`를 받지 않음 — 넣으면 400) |
+| 인증 | 저장소 루트 `.env`(.gitignore에 있음, 런치가 읽음) / 환경변수 `ANTHROPIC_API_KEY` / `ant auth login` | 같음 |
 
-두 노드가 같은 모델을 쓰는 이유는 셋이다.
+Haiku 5.5를 쓰는 이유 (처음엔 Opus 5.5였다가 사용자 결정으로 바꿈):
 - 사진 입력과 도구 호출을 둘 다 지원한다.
-- 한국어 답이 자연스럽다.
-- 키와 SDK를 하나만 관리하면 된다. 팔 에이전트도 같은 모델을 쓰기로 했다 (D-124).
+- 빠르고 싸다. 관제 질문은 짧은 사실 확인이라 큰 모델이 필요 없다. 실제 측정: 단순 질문 0.9초, 상태 질문(도구 1번) 3.4초, 카메라 장면 설명 3.8초
+- 키와 SDK를 하나만 관리하면 된다. 두 노드가 같은 모델을 쓴다. 바꾸려면 노드 파라미터 `model`만 고치면 된다.
+
+**설치 주의 (2026-12-09 발견)**: 가상환경이 시스템 apt의 `Brotli 1.1.0`을 같이 쓰면 SDK가 응답 압축을 풀다가
+`TypeError: process() takes no keyword arguments`를 내고, 겉으로는 "Connection error"(네트워크 연결 실패)로만 보인다.
+`requirements.txt`에 `brotli>=1.2`를 넣어 가상환경에 새 버전을 깔면 해결된다 (시스템 쪽은 그대로).
 
 **키는 저장소에 넣지 않는다** (공개 저장소). 각자 환경변수나 `ant auth login`으로 넣는다.
 
@@ -195,8 +199,8 @@ Claude를 못 쓰면 **같은 도구**로 키워드 규칙에 따라 답한다. 
 ## 9. 실행 방법
 
 ```bash
-# 키: 저장소 밖 ~/.config/factory_amr_nav/anthropic.env 의 ANTHROPIC_API_KEY= 뒤에 붙여 넣으면 런치가 읽어
-#      VLM·에이전트 노드에만 넘김 (환경변수 ANTHROPIC_API_KEY가 있으면 그것이 먼저, ant auth login도 됨)
+# 키: 저장소 루트 .env (.gitignore에 있음, 없으면 cp .env.example .env)의 ANTHROPIC_API_KEY= 뒤에 붙여 넣으면
+#      런치가 읽어 VLM·에이전트 노드에만 넘김 (환경변수 ANTHROPIC_API_KEY가 있으면 그것이 먼저, ant auth login도 됨)
 # 터미널 1 — 키가 없으면 자동으로 규칙 기반 답 (agent_backend:=rules로 고정 가능, vlm_backend:=mock은 카메라 고정 답)
 ros2 launch forklift_navigation sim_nav.launch.py
 

@@ -61,7 +61,7 @@ class VlmCameraNode(Node):
     def __init__(self):
         super().__init__('forklift_vlm')
         self.declare_parameter('backend', 'claude')            # claude | mock
-        self.declare_parameter('model', 'claude-opus-5-5')     # D-110
+        self.declare_parameter('model', 'claude-haiku-5-5')    # D-124: Haiku만 씀
         self.declare_parameter('effort', 'low')                # 짧은 장면 설명이라 low (응답 시간 우선)
         self.declare_parameter('max_tokens', 4096)
         self.declare_parameter('timeout', 30.0)                # [s] API 한 번
@@ -145,12 +145,10 @@ class VlmCameraNode(Node):
             if self.client is None:
                 # 인증 정보는 환경변수 ANTHROPIC_API_KEY 또는 `ant auth login` 프로필에서 SDK가 찾음
                 self.client = anthropic.Anthropic(timeout=float(self.p('timeout')), max_retries=1)
-            # 모델이 답을 거절(refusal)하면 서버가 다른 모델로 다시 돌림 (fallbacks "default")
-            msg = self.client.beta.messages.create(
+            # Haiku 5.5는 서버 쪽 대체 모델(fallbacks)을 받지 않음(400) → 거절하면 그대로 "거절함" 오류
+            msg = self.client.messages.create(
                 model=self.p('model'),
                 max_tokens=int(self.p('max_tokens')),
-                betas=['server-side-fallback-2026-07-01'],
-                fallbacks='default',
                 output_config={'effort': self.p('effort')},
                 system=SYSTEM_PROMPT,
                 messages=[{'role': 'user', 'content': [

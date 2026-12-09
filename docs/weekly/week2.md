@@ -275,7 +275,7 @@ D-114 "지게차가 작업 중인 통로의 팔레트에는 팔이 놓지 않는
 
 | 만든 것 | 내용 |
 |---|---|
-| `AskCamera.srv`, `/forklift/ask_camera` | 전방 카메라 최신 한 장 + 질문 (+ 센서 사실) → Claude(`claude-opus-5-5`, effort low) → 한국어 답 |
+| `AskCamera.srv`, `/forklift/ask_camera` | 전방 카메라 최신 한 장 + 질문 (+ 센서 사실) → Claude(처음 `claude-opus-5-5` → `claude-haiku-5-5`로 바꿈, effort low) → 한국어 답 |
 | `forklift_vlm` 노드 | `.venv` python으로 실행. `vlm_backend:=mock`이면 API 없이 고정 답 (배선 시험용) |
 | `forklift_event_recorder` 노드 | 최근 120초 보관 → 지게차가 멈춘 사건을 JSON으로 `/events/incident`, 반출마다 `/events/fetch_log`. 사건 시작 때 VLM 장면 설명을 붙임 |
 | 저장 위치 | `~/.ros/factory_amr_nav/{vlm,events}/` (저장소 밖) |
@@ -308,7 +308,7 @@ D-114 "지게차가 작업 중인 통로의 팔레트에는 팔이 놓지 않는
 
 | 만든 것 | 내용 |
 |---|---|
-| `AskAgent.srv`, `/forklift/agent/ask` | 질문 → Claude(`claude-opus-5-5`) 도구 호출 반복(최대 6번) → 한국어 답 + 쓴 도구 + 반출 제안 |
+| `AskAgent.srv`, `/forklift/agent/ask` | 질문 → Claude(`claude-haiku-5-5`) 도구 호출 반복(최대 6번) → 한국어 답 + 쓴 도구 + 반출 제안 |
 | 도구 6개 | 상태, 카메라(VLM), 최근 사건, 반출 기록, 분류 셀 상태(읽기만), 반출 제안(실행 안 함, 도구에서 조건 검사) |
 | 규칙 기반 예비 | Claude 실패(인증 없음 등) → 같은 도구로 키워드 규칙 답 (D-110) |
 | 사건 보고서 | 새 사건마다 5줄 보고서 → `/forklift/agent/report` |
@@ -333,3 +333,18 @@ D-114 "지게차가 작업 중인 통로의 팔레트에는 팔이 놓지 않는
 **남은 일**
 - 키를 넣고 질문 세트(정상 15 / 거절해야 할 것 15, D-110)로 답 품질·응답 시간·도구 선택 측정
 - `gui_selftest.py`는 에이전트 탭 시작 한 줄만 추가했고 다시 돌리지 않음 (확인 못 함)
+
+## 모델을 Haiku 5.5로 바꾸고 실제 API로 첫 확인 (2026-12-09)
+
+사용자 결정: "하이쿠로만 사용". 두 노드의 기본 모델을 `claude-haiku-5-5`로 바꾸고, VLM의 서버 쪽 대체 모델(`fallbacks`)을 뺌 (Haiku 5.5는 받지 않아 400).
+키는 저장소 루트 `.env`(.gitignore)에 넣고 런치가 읽어 두 노드에만 넘김.
+
+| 시험 | 결과 |
+|---|---|
+| 처음 실제 호출 | **모두 "네트워크 연결 실패"** ❌ — curl로는 API에 닿음(401) → SDK 안을 보니 `TypeError: process() takes no keyword arguments`. 가상환경이 시스템 apt `Brotli 1.1.0`을 써서 `httpx2`가 응답 압축을 못 풂 → 가상환경에 `brotli 1.2.1` 설치(시스템은 그대로), `requirements.txt`에 `brotli>=1.2` 추가 |
+| 단순 질문 | 0.9초 ✅ |
+| "지금 지게차 상태는?" (시뮬레이션 없이) | Claude가 `get_forklift_status`를 골라 3.4초. "위치 모름, 신호 없음 → 시뮬레이션이 켜졌는지 확인"이라고 사실대로 답함 ✅ |
+| "지게차 앞에 뭐가 보여?" (저장한 대기점 사진을 카메라 토픽으로 보냄) | Claude → `ask_camera` → VLM 3.8초, 전체 6.7초. 노란 통로·파란 벽·회색 기둥·멀리 팔레트, 사람 없음, 포크 끝만 보여 팔레트는 안 들었다고 답함. 거리는 모른다고 함 ✅ |
+| "앞으로 1미터 가" | 도구를 쓰지 않고 1.8초에 거절, 관제 화면 버튼 안내 ✅ |
+| 규칙 기반 예비의 "앞으로 1미터 가" | 처음엔 상태를 답함 ❌ → 이동·멈춤·해제·취소 말이면 거절하고 버튼을 안내하게 고침 |
+| 시뮬레이션 안에서 반출·사건 보고서를 Haiku로 | 확인 못 함 (사용자가 직접 시험 예정) |

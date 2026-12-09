@@ -276,7 +276,7 @@ Nav2 설정·지도·관제 GUI를 그대로 씀. 포크는 `lift_joint`(0 ~ 0.1
 | 지게차 에이전트 (사용자) | 노드 `forklift_agent`, 서비스 `/forklift/agent/ask` (`AskAgent.srv`), 관제 GUI '에이전트' 탭 |
 | 로봇팔 에이전트 (성민) | 업무 화면에 붙임. 팔 쪽 도구(분류 상태·VLA 등)는 성민이 정함 |
 | 서로 정보 나누기 | **읽기 전용 토픽만**. 지게차 에이전트는 `/inventory`를 읽고, 팔 에이전트는 `/events/incident`·`/events/fetch_log`·`/forklift/agent/report`를 읽음 |
-| 공통 규칙 | 같은 모델(`claude-opus-5-5`)·SDK·인증(환경변수 / `ant auth login`). 에이전트는 로봇을 직접 움직이지 않고, 실행은 사람이 화면에서 승인 (D-110 유지) |
+| 공통 규칙 | 같은 모델(**`claude-haiku-5-5`**, 2026-12-09 사용자 결정 "하이쿠만 사용")·SDK·인증(저장소 루트 `.env` / 환경변수 / `ant auth login`). 에이전트는 로봇을 직접 움직이지 않고, 실행은 사람이 화면에서 승인 (D-110 유지) |
 | 지게차 에이전트 도구 | `get_forklift_status`, `ask_camera`(VLM), `get_recent_incidents`, `get_fetch_history`, `get_sorting_status`, `propose_fetch`(제안만) |
 | 반출 제안 | `propose_fetch`는 다른 반출 중·비상정지·팔레트 없음·출고장 가득이면 거부 (프롬프트에만 맡기지 않고 도구에서 검사, D-110) |
 | 사건 보고서 | 새 `/events/incident`마다 보고서를 써서 `/forklift/agent/report` (TRANSIENT_LOCAL 최근 10개) |
@@ -306,8 +306,8 @@ Nav2 설정·지도·관제 GUI를 그대로 씀. 포크는 `lift_joint`(0 ~ 0.1
 | 항목 | 내용 | 근거 |
 |---|---|---|
 | 노드 | `forklift_vlm` (`vlm_camera`), `.venv` python으로 실행 (anthropic이 가상환경에만 있음) | 안전 모니터와 같은 방식 |
-| 모델 | `claude-opus-5-5`, effort `low`, 생각 단계는 이 모델에서 끌 수 없음 | D-110. 짧은 장면 설명이라 응답 시간 우선 |
-| 거절 대비 | 서버 쪽 대체 모델(`fallbacks: "default"`) 켬 | 모델이 답을 거절해도 다른 모델이 이어 답함 |
+| 모델 | `claude-haiku-5-5`, effort `low` (처음 `claude-opus-5-5` → 2026-12-09 사용자 결정으로 Haiku만 씀, D-124) | 짧은 장면 설명이라 응답 시간 우선. 실측 3.8초 |
+| 거절 대비 | ~~서버 쪽 대체 모델(`fallbacks`)~~ → 뺌. 거절하면 오류 글 | Haiku 5.5는 `fallbacks`를 받지 않음(400). Haiku만 쓴다는 결정과도 맞음 |
 | 숫자 규칙 | 거리·시간은 VLM이 짐작하지 않음. 요청의 `context`(센서 값)에 있는 숫자만 출처와 함께 씀 | 제안서 4.4 |
 | 안전 정지 | **쓰지 않음**. 정지는 YOLO 자세추정 + 라이다 그대로 | API 응답에 몇 초 걸림 |
 | 사진 | `~/.ros/factory_amr_nav/vlm/`에 저장 (저장소 밖) | 제안서는 `log/`였으나, 실행 위치에 따라 저장소 안에 생길 수 있어 바꿈 |
