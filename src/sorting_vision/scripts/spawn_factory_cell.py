@@ -136,6 +136,7 @@ def wait_for_planning_inputs(node, timeout):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("clock", "clear", "equipment"))
+    parser.add_argument("--reject-bin", choices=("true", "false"), default="false")
     args, _ = parser.parse_known_args()
     phase = args.phase
     if phase == "clock":
@@ -152,11 +153,15 @@ def main():
         deadline = monotonic() + 40
         while monotonic() < deadline and "/world/factory/remove" not in gz.service_list():
             sleep(0.2)
-        ok, response = gz.request("/world/factory/remove",
-                                  Entity(name="conveyor_placeholder", type=Entity.MODEL),
-                                  Entity, Boolean, 5000)
-        if not ok or not response.data:
-            raise SystemExit("Could not replace the factory conveyor placeholder.")
+        placeholders = ["conveyor_placeholder"]
+        if args.reject_bin == "true":
+            # The factory placeholder is solid and would stop cartons above the tray.
+            placeholders.append("reject_bin_placeholder")
+        for name in placeholders:
+            ok, response = gz.request("/world/factory/remove",
+                                      Entity(name=name, type=Entity.MODEL), Entity, Boolean, 5000)
+            if not ok or not response.data:
+                raise SystemExit(f"Could not replace factory model {name}.")
         return
     # Physical equipment is added after Gazebo's initial joint hold.
     rclpy.init(args=[])
@@ -214,6 +219,9 @@ def main():
                 size.text = "4.0 0.4 0.1"
         elif name not in {"overhead_camera", "conveyor_stands"}:
             continue
+        if name == "overhead_camera" and args.reject_bin == "true":
+            # Include both the inspection feed point and the stopped pick station.
+            model.find("pose").text = "0.75 0.44 1.55 0 1.57079632679 0"
         if name == "conveyor_stands":
             link = model.find("link")
             for child in list(link):
@@ -223,6 +231,27 @@ def main():
         entry = request.data.add()
         entry.name = name
         entry.sdf = '<sdf version="1.9">' + ET.tostring(model, encoding="unicode") + '</sdf>'
+
+    if args.reject_bin == "true":
+        # The factory belt ends at world y=-1.50. The carton falls into this tray.
+        tray = request.data.add()
+        tray.name = "sorting_reject_tray"
+        model = ET.Element("model", {"name": tray.name})
+        ET.SubElement(model, "static").text = "true"
+        ET.SubElement(model, "pose").text = "0.75 -1.83 0 0 0 0"
+        link = ET.SubElement(model, "link", {"name": "tray"})
+        for name, pose, size in (
+            ("floor", "0 0 .07 0 0 0", ".56 .64 .10"),
+            ("end", "0 -.30 .19 0 0 0", ".56 .04 .24"),
+            ("left", "-.26 0 .19 0 0 0", ".04 .64 .24"),
+            ("right", ".26 0 .19 0 0 0", ".04 .64 .24"),
+        ):
+            for kind in ("collision", "visual"):
+                item = ET.SubElement(link, kind, {"name": name})
+                ET.SubElement(item, "pose").text = pose
+                box = ET.SubElement(ET.SubElement(item, "geometry"), "box")
+                ET.SubElement(box, "size").text = size
+        tray.sdf = '<sdf version="1.9">' + ET.tostring(model, encoding="unicode") + '</sdf>'
 
     ok, response = gz.request("/world/factory/create_multiple", request,
                               EntityFactory_V, Boolean, 10000)

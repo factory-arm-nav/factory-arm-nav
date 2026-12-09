@@ -6,7 +6,7 @@ add_library(sorting_ompl_optional_projection SHARED src/ompl_optional_projection
 target_link_libraries(sorting_ompl_optional_projection PRIVATE ompl::ompl)
 install(TARGETS sorting_ompl_optional_projection LIBRARY DESTINATION lib)
 install(DIRECTORY launch worlds urdf config DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/overhead_vision.py scripts/reach_check.py scripts/conveyor_auto.py scripts/vacuum_pick.py scripts/bench_markers.py scripts/verify_week1.py scripts/spawn_factory_cell.py scripts/factory_sort_manager.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/hsv_overhead_node.py scripts/reach_check.py scripts/conveyor_auto.py scripts/vacuum_pick.py scripts/bench_markers.py scripts/verify_week1.py scripts/spawn_factory_cell.py scripts/factory_sort_manager.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/compare_vision.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/verify_vision_live.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/verify_rgb_pick.py DESTINATION lib/${PROJECT_NAME})

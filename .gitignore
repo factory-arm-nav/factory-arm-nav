@@ -4,6 +4,12 @@ __pycache__/
 .pytest_cache/
 experiments/*
 !experiments/.gitkeep
+!experiments/d106/
+experiments/d106/*
+!experiments/d106/carton_defects/
+experiments/d106/carton_defects/*
+!experiments/d106/carton_defects/train_yolo.ipynb
+!experiments/d106/carton_defects/overhead_vision_hsv.ipynb
 
 # colcon (ROS 2)
 build/

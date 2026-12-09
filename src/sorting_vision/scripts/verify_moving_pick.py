@@ -19,7 +19,7 @@ from std_msgs.msg import Bool, Empty, Float64
 from std_srvs.srv import Trigger
 from tf2_ros import TransformException
 
-from overhead_vision import ETA_CALIBRATION_MAX_Y, ETA_CALIBRATION_MIN_Y, ETA_LINE_Y
+from hsv_overhead_node import ETA_CALIBRATION_MAX_Y, ETA_CALIBRATION_MIN_Y, ETA_LINE_Y
 from vacuum_pick import (
     CARTON_SIZE, CARTON_SLOTS, INVENTORY_COLORS, SIDE_TRANSFER_TCP_Z, STACK_SLOT_INDICES, TRANSFER_TCP_Z,
     SUCTION_GAP, await_result, pallet_slot_pose,

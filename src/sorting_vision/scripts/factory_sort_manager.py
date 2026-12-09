@@ -47,6 +47,15 @@ class FactorySortManager(Node):
         self.moving_mode = self.declare_parameter("moving_mode", "off").value
         if self.moving_mode not in ("off", "shadow", "moving"):
             raise ValueError("moving_mode must be off, shadow, or moving.")
+        self.quality_gate = self.declare_parameter("quality_gate", False).value
+        if self.quality_gate and self.moving_mode != "off":
+            raise ValueError("quality_gate requires moving_mode:=off to use the approved stopped pick.")
+        self.quality_results = {}
+        self.quality_started = None
+        self.approved_track = None
+        self.station_track_deadline = None
+        if self.quality_gate:
+            self.create_subscription(String, "/vision/carton_quality", self.receive_quality, 10)
         sequence = self.declare_parameter("carton_mass_sequence", "1").value
         self.carton_masses = tuple(float(value) for value in sequence.split(","))
         if any(mass not in (1, 2, 5, 8, 10) for mass in self.carton_masses):
@@ -72,6 +81,7 @@ class FactorySortManager(Node):
         self.feeding = None
         self.counts = dict.fromkeys(INVENTORY_COLORS, 0)
         self.done = set()
+        self.collected_rejects = set()
         self.loaded = {color: set() for color in INVENTORY_COLORS}
         self.carton_mass_by_name = {}
         self.detections = {}
@@ -99,6 +109,9 @@ class FactorySortManager(Node):
         self.scene = self.create_publisher(LogicalCameraImage, "/sorting_bench/carton_scene", qos_profile_sensor_data)
         self.station = self.create_publisher(LogicalCameraImage, "/sorting_bench/pick_presence", qos_profile_sensor_data)
         self.enable_belt = self.create_publisher(Bool, "~/belt_enabled", 10)
+        if self.quality_gate:
+            self.reject_bypass = self.create_publisher(Bool, "~/reject_bypass", 10)
+            self.reject_event = self.create_publisher(String, "~/reject_event", 10)
         self.inventory = self.create_publisher(
             Inventory, "/inventory", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
@@ -153,6 +166,8 @@ class FactorySortManager(Node):
 
     def pause(self, _, response):
         self.running = False
+        if self.operation and self.operation[0] == "reject":
+            self.operation = (*self.operation[:-1], None)
         response.success = True
         response.message = "Belt paused. An active arm or forklift operation may finish."
         return response
@@ -161,6 +176,9 @@ class FactorySortManager(Node):
         response.success = not self.fault and len(self.done) < self.target
         if response.success:
             self.running = True
+            if self.operation and self.operation[0] == "reject":
+                self.operation = (*self.operation[:-1],
+                                  self.get_clock().now().nanoseconds + 35_000_000_000)
         else:
             response.message = self.fault or "No unfinished sorting request."
         return response
@@ -214,7 +232,7 @@ class FactorySortManager(Node):
         c = sqrt(0.5)
         camera.pose.orientation.y = camera.pose.orientation.w = c
         for name, pose in poses.items():
-            if not name.startswith("box_"):
+            if not name.startswith("box_") or name in self.collected_rejects:
                 continue
             item = LogicalCameraImageModel(name=name)
             p, q = item.pose.position, item.pose.orientation
@@ -275,8 +293,15 @@ class FactorySortManager(Node):
         # Pause, missing world poses and pallet reservation still remove permission.
         belt_phase = (not self.operation if self.moving_mode == "off"
                       else self.moving_mode == "moving" and self.operation == ("moving",))
-        self.enable_belt.publish(Bool(data=bool(poses) and self.running and not self.reserved
-                                      and belt_phase and not self.fault))
+        # Hold the feed position while inspecting. An approved track may travel
+        # to the normal stop station; rejected tracks use the separate bypass.
+        if self.quality_gate and self.approved_track is None:
+            belt_phase = False
+        bypass = self.quality_gate and self.operation and self.operation[0] == "reject"
+        enabled = bool(poses) and self.running and not self.reserved and not self.fault
+        self.enable_belt.publish(Bool(data=bool(enabled and (belt_phase or bypass))))
+        if self.quality_gate:
+            self.reject_bypass.publish(Bool(data=bool(enabled and bypass)))
         if now >= self.next_inventory:
             self.publish_inventory(poses)
             self.next_inventory = now + 1.0
@@ -296,6 +321,22 @@ class FactorySortManager(Node):
                     and self.spawn.service_is_ready()):
                 self.feed()
                 return
+        if bypass:
+            _, name, track_id, label, deadline = self.operation
+            pose = poses.get(name)
+            # Verify the model inside the collection tray, below belt height.
+            if (pose and abs(pose.position.x - 0.75) <= 0.22
+                    and -2.10 <= pose.position.y <= -1.46
+                    and 0.12 <= pose.position.z <= 0.32):
+                self.done.add(name)
+                self.collected_rejects.add(name)
+                self.operation = None
+                self.running = self.running and len(self.done) < self.target
+                self.next_inventory = 0.0
+                self.publish_reject(name, track_id, label, "collected")
+            elif self.running and self.get_clock().now().nanoseconds > deadline:
+                self.stop_fault(f"{name}: reject tray arrival not confirmed: {pose}.")
+            return
         if self.operation and self.operation[0] == "placed":
             _, name, color, layer, column, deadline = self.operation
             pose = poses.get(name)
@@ -316,6 +357,10 @@ class FactorySortManager(Node):
             if not self.operation and self.running and not self.reserved and not self.fault:
                 self.request_moving_trial(poses)
             return
+        if (self.quality_gate and self.approved_track is None and not self.operation
+                and self.running and not self.reserved and not self.fault):
+            self.inspect_stopped_feed(poses)
+            return
         if (self.operation or not self.running or self.reserved or self.fault
                 or self.belt_stopped is None or now - self.belt_stopped < 0.6
                 or not self.pick.server_is_ready()):
@@ -325,8 +370,83 @@ class FactorySortManager(Node):
                     or abs(pose.position.x - 0.75) > 0.20 or abs(pose.position.y) > 0.13
                     or abs(pose.position.z - 0.61) > 0.04):
                 continue
-            self.request_pick(name, pose, poses)
+            track_id = None
+            if self.quality_gate:
+                approved_name, track_id = self.approved_track
+                track = self.detections.get(track_id)
+                if (name != approved_name or track is None or now - track[0] >= 0.30
+                        or hypot(track[1].position.x - pose.position.x,
+                                 track[1].position.y - pose.position.y) > 0.04):
+                    if self.station_track_deadline is None:
+                        self.station_track_deadline = now + 5.0
+                    elif now > self.station_track_deadline:
+                        self.stop_fault(f"{name}: approved RGB track {track_id} lost at the pick station.")
+                    return
+            self.request_pick(name, pose, poses, track_id)
             return
+
+    def receive_quality(self, message):
+        try:
+            result = json.loads(message.data)
+            stamp = int(result["stamp_ns"])
+            key = (int(result["track_id"]), result["color"])
+            if result["verdict"] not in ("pass", "reject", "hold"):
+                return
+            old = self.quality_results.get(key)
+            if old is None or stamp >= old[0]:
+                self.quality_results[key] = (stamp, result, monotonic())
+        except (KeyError, TypeError, ValueError):
+            return
+
+    def quality_allows_pick(self, name, track):
+        now = monotonic()
+        if self.quality_started is None:
+            self.quality_started = now
+        stamp = track.header.stamp.sec * 10**9 + track.header.stamp.nanosec
+        cached = self.quality_results.get((track.track_id, track.color))
+        if cached is not None:
+            quality_stamp, result, received = cached
+            if now - received <= 1.0 and abs(stamp - quality_stamp) <= 500_000_000:
+                if result["verdict"] == "pass" and result.get("label") == "normal":
+                    self.get_logger().info(f"QUALITY PASS: {name} track={track.track_id}")
+                    return True
+                if result["verdict"] == "reject" and result.get("label") in ("dent", "tear", "size_out_of_spec"):
+                    self.route_reject(name, track.track_id, result["label"])
+                    return False
+        if now - self.quality_started > 5.0:
+            self.route_reject(name, track.track_id, "review_required")
+        return False
+
+    def publish_reject(self, name, track_id, label, stage):
+        self.reject_event.publish(String(data=json.dumps({
+            "model": name, "track_id": track_id, "label": label, "stage": stage,
+        })))
+        self.get_logger().info(f"QUALITY {stage.upper()}: {name} track={track_id} {label}")
+
+    def route_reject(self, name, track_id, label):
+        # The carton consumes one requested inspection slot only after collection.
+        self.operation = ("reject", name, track_id, label,
+                          self.get_clock().now().nanoseconds + 35_000_000_000)
+        self.publish_reject(name, track_id, label, "bypass")
+
+    def inspect_stopped_feed(self, poses):
+        if self.current_carton is None:
+            return
+        name, _ = self.current_carton
+        pose = poses.get(name)
+        if pose is None or name in self.done:
+            return
+        color = CARTON_SLOTS[name.removeprefix("box_")][0].upper()
+        now = monotonic()
+        tracks = [msg for seen, msg in self.detections.values()
+                  if now - seen < 0.30 and msg.color == color and msg.header.frame_id == "world"
+                  and hypot(msg.position.x - pose.position.x, msg.position.y - pose.position.y) <= 0.04]
+        if len(tracks) == 1:
+            track = tracks[0]
+            if self.quality_allows_pick(name, track):
+                self.approved_track = (name, track.track_id)
+        elif self.quality_started is not None and now - self.quality_started > 5.0:
+            self.route_reject(name, None, "review_required")
 
     def request_moving_trial(self, poses):
         active = [name for name in poses if name in self.carton_models and name not in self.done]
@@ -373,7 +493,7 @@ class FactorySortManager(Node):
 
     def feed(self):
         available = [item for item in self.carton_models if item not in self.done]
-        if self.moving_mode == "moving":
+        if self.moving_mode == "moving" or self.quality_gate:
             # Supply one carton at a time, cycling through colors while a pallet has space.
             preferred = ["blue", "red", "green", "yellow"]
             if self.target == 12:
@@ -398,6 +518,10 @@ class FactorySortManager(Node):
         entity.pose.position.z = 0.611
         entity.pose.orientation.z, entity.pose.orientation.w = sin(0.725), cos(0.725)
         self.feeding = (name, monotonic() + 12)
+        self.quality_results.clear()
+        self.quality_started = monotonic()
+        self.approved_track = None
+        self.station_track_deadline = None
         self.current_carton = (name, applied_mass)
         self.carton_mass_by_name[name] = applied_mass
         self.spawn.call_async(request).add_done_callback(lambda future: self.feed_result(future, name))
@@ -413,7 +537,7 @@ class FactorySortManager(Node):
         self.feeding = None
         self.current_carton = None
 
-    def request_pick(self, name, pose, poses):
+    def request_pick(self, name, pose, poses, track_id=None):
         color = CARTON_SLOTS[name.removeprefix("box_")][0]
         if not self.pallet(color, poses) or self.counts[color] >= 8:
             self.get_logger().warn(f"{color}: fetch its loaded pallet before continuing.", throttle_duration_sec=5.0)
@@ -431,7 +555,10 @@ class FactorySortManager(Node):
         fresh = [(hypot(msg.position.x-point.x, msg.position.y-point.y), msg.track_id)
                  for stamp, msg in self.detections.values()
                  if monotonic() - stamp < 1 and msg.color.upper() == color.upper()]
-        if fresh and min(fresh)[0] < 0.12:
+        if track_id is not None:
+            goal.track_id = track_id
+            self.get_logger().info(f"REFERENCE STOPPED PICK: {name} track={track_id}")
+        elif fresh and min(fresh)[0] < 0.12:
             goal.track_id = min(fresh)[1]
         else:
             goal.track_id = -1

@@ -62,15 +62,15 @@ def arrival_time(stamp, raw_y, raw_speed, calibrate):
     return None
 
 
-def pixel_to_world(pixel, intrinsics):
+def pixel_to_world(pixel, intrinsics, camera_y=0.90):
     u, v = pixel
     fx, fy, cx, cy = intrinsics
     # Project onto the carton top (0.55 m belt + 0.12 m carton), not the belt.
     depth = 1.55 - 0.67
-    return (0.75 - (v - cy) * depth / fy, 0.90 - (u - cx) * depth / fx)
+    return (0.75 - (v - cy) * depth / fy, camera_y - (u - cx) * depth / fx)
 
 
-def detect(image, intrinsics):
+def detect(image, intrinsics, camera_y=0.90):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     for color, ranges in COLOR_RANGES.items():
         mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
@@ -86,9 +86,9 @@ def detect(image, intrinsics):
             # rectangle angle changes convention when width and height swap.
             edges = list(zip(corners, np.roll(corners, -1, axis=0)))
             start, end = max(edges, key=lambda edge: np.linalg.norm(edge[1] - edge[0]))
-            ax, ay = pixel_to_world(start, intrinsics)
-            bx, by = pixel_to_world(end, intrinsics)
-            x, y = pixel_to_world(rect[0], intrinsics)
+            ax, ay = pixel_to_world(start, intrinsics, camera_y)
+            bx, by = pixel_to_world(end, intrinsics, camera_y)
+            x, y = pixel_to_world(rect[0], intrinsics, camera_y)
             yield {
                 "color": color,
                 "position": {"x": x, "y": y, "z": 0.67},
@@ -108,6 +108,7 @@ class OverheadVision(Node):
         self.previous_stamp = None
         self.track_diagnostics = os.environ.get("SORTING_TRACK_DIAGNOSTICS") == "1"
         self.belt_command = (0.0, float("-inf"))
+        self.camera_y = self.declare_parameter("camera_y", 0.90).value
         self.belt_only = self.declare_parameter("belt_only", True).value
         self.calibrate_eta = self.declare_parameter("calibrate_eta", True).value
         diagnostics = self.declare_parameter("timing_diagnostics", False).value
@@ -286,7 +287,7 @@ class OverheadVision(Node):
         image = self.bridge.imgmsg_to_cv2(message, desired_encoding="bgr8").copy()
         timestamp = message.header.stamp
         stamp = timestamp.sec + timestamp.nanosec / 1e9
-        results = list(detect(image, self.intrinsics))
+        results = list(detect(image, self.intrinsics, self.camera_y))
         if self.belt_only:
             # Drop off-belt contours before creating or updating track IDs.
             results = [(detection, corners) for detection, corners in results

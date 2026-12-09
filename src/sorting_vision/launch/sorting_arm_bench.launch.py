@@ -48,6 +48,7 @@ def generate_launch_description():
     description_xml = Command([
             "xacro ", str(share / "urdf/ur10e_vacuum.urdf.xacro"),
             " ur_type:=ur10e bench_vacuum:=", LaunchConfiguration("vacuum_pick"),
+            " wrist_camera:=", LaunchConfiguration("wrist_camera"),
             " description_topic:=", description_topic,
             " simulation_controllers:=",
             str(share / "config/bench_controllers.yaml"),
@@ -84,6 +85,7 @@ def generate_launch_description():
         DeclareLaunchArgument("suction_pressure_kpa", default_value="0.0"),
         DeclareLaunchArgument("suction_effective_area_cm2", default_value="0.0"),
         DeclareLaunchArgument("suction_safety_factor", default_value="2.0"),
+        DeclareLaunchArgument("wrist_camera", default_value="false"),
         DeclareLaunchArgument("belt_speed", default_value="0.22"),
         DeclareLaunchArgument("auto_conveyor", default_value="true"),
         DeclareLaunchArgument("pick_station_bridge", default_value="false"),
@@ -149,6 +151,14 @@ def generate_launch_description():
             package="sorting_vision", executable="bench_markers.py", output="screen",
             condition=IfCondition(rviz),
             parameters=[{"world_file": LaunchConfiguration("world_file")}],
+        ),
+        Node(
+            package="ros_gz_bridge", executable="parameter_bridge",
+            condition=IfCondition(LaunchConfiguration("wrist_camera")),
+            arguments=[
+                "/wrist_cam/image_raw@sensor_msgs/msg/Image[gz.msgs.Image",
+                "/wrist_cam/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+            ],
         ),
         Node(
             package="ros_gz_bridge", executable="parameter_bridge",
