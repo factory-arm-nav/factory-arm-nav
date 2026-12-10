@@ -3,6 +3,10 @@
 반출 미션은 관제 GUI 말고도 에이전트·터미널에서 시작될 수 있다. 그래서 GUI가 보낸 목표만 보지 않고
 액션의 상태·피드백 토픽(/forklift/fetch_zone/_action/status, feedback)을 구독해 누가 시작했든 진행을 보여 준다.
 
+통합 시뮬레이션에서 분류 관리자(/sort_manager)가 떠 있으면 반출은 /sort_manager/fetch_<색>으로 보낸다.
+분류 관리자가 팔을 먼저 대기 자세로 보내고 팔레트를 예약한 뒤 지게차 액션을 보내고, 끝나면 재고를 갱신하기 때문.
+지게차 액션을 바로 부르면 이 과정이 빠진다 (2026-12-09 통합 시험). 분류 관리자가 없으면(지게차만 띄울 때) 액션을 바로 부른다.
+
 RosQtBridge가 만든 ROS 노드(백그라운드 스레드에서 돎)를 같이 쓴다.
 결과·진행 상황은 Qt 시그널로 화면에 보낸다.
 """
@@ -19,11 +23,14 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
 from PySide6.QtCore import QObject, Signal
 from rclpy.action import ActionClient
+from std_srvs.srv import Trigger
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_action_status_default
 
 STATUS_NAME = {GoalStatus.STATUS_SUCCEEDED: '도착', GoalStatus.STATUS_ABORTED: '실패(중단됨)',
                GoalStatus.STATUS_CANCELED: '취소됨'}
 FETCH_ACTION = '/forklift/fetch_zone'
+SORT_FETCH = '/sort_manager/fetch_{}'        # 색 소문자 (std_srvs/Trigger)
+SORT_CANCEL = '/sort_manager/cancel_fetch'   # action_msgs/CancelGoal (goal_id를 맞춰야 받아 줌)
 FETCH_ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING)
 FETCH_END_NAME = {GoalStatus.STATUS_SUCCEEDED: '완료', GoalStatus.STATUS_ABORTED: '실패',
                   GoalStatus.STATUS_CANCELED: '취소됨'}
@@ -57,6 +64,8 @@ class ForkliftCommander(QObject):
         self._fetch_active = False
         self._fetch_seen = {}          # goal_id → 마지막 상태 (끝난 것을 한 번만 알리려고)
         self._fetch_own = {}           # GUI가 보낸 goal_id → 색
+        self._sort_pending = ''        # 분류 관리자에 반출을 맡기고 아직 목표가 안 보인 색
+        self._fetch_sort = {}          # 분류 관리자가 보낸 goal_id → 색 (GUI가 맡긴 것)
 
     def start(self):
         """bridge.start() 다음에 부른다 (노드가 있어야 함)."""
@@ -72,6 +81,9 @@ class ForkliftCommander(QObject):
         # 반출 미션
         self._fetch = ActionClient(n, FetchZone, FETCH_ACTION)
         self._fetch_cancel = n.create_client(CancelGoal, FETCH_ACTION + '/_action/cancel_goal')
+        self._sort_fetch = {c: n.create_client(Trigger, SORT_FETCH.format(c.lower()))
+                            for c in ('BLUE', 'RED', 'GREEN', 'YELLOW')}
+        self._sort_cancel = n.create_client(CancelGoal, SORT_CANCEL)
         n.create_subscription(GoalStatusArray, FETCH_ACTION + '/_action/status', self._on_fetch_status,
                               qos_profile_action_status_default)
         n.create_subscription(FetchZone.Impl.FeedbackMessage, FETCH_ACTION + '/_action/feedback',
@@ -190,6 +202,10 @@ class ForkliftCommander(QObject):
     # ---- 반출 미션 (FetchZone) ----
     def fetch(self, color: str):
         """color: BLUE / RED / GREEN / YELLOW. 결과는 fetch_finished로 알림."""
+        sort_cli = self._sort_fetch.get(color)
+        if sort_cli is not None and sort_cli.service_is_ready():
+            self._fetch_by_sort(color, sort_cli)
+            return
         if not self._fetch.server_is_ready():
             self.fetch_finished.emit(color, False, '반출 미션 서버가 없음')
             return
@@ -213,8 +229,35 @@ class ForkliftCommander(QObject):
             gh.get_result_async().add_done_callback(done)
         fut.add_done_callback(accepted)
 
+    def _fetch_by_sort(self, color, cli):
+        """분류 관리자에 반출을 맡김. 받아 주면 팔이 대기 자세로 간 뒤 지게차 목표가 생기고,
+        진행·끝은 액션 상태 토픽으로 본다 (_on_fetch_status)."""
+        self.cancel()
+        self._sort_pending = color
+
+        def done(f):
+            try:
+                r = f.result()
+                ok, text = r.success, r.message
+            except Exception as e:
+                ok, text = False, str(e)
+            if not ok:
+                self._sort_pending = ''
+                self.fetch_finished.emit(color, False, f'분류 관리자가 거절함 — {text}')
+        cli.call_async(Trigger.Request()).add_done_callback(done)
+
     def cancel_fetch(self):
-        """진행 중인 반출 미션을 모두 취소 (에이전트·터미널이 시작한 것도). goal_id·시각이 0이면 '전부 취소'."""
+        """진행 중인 반출 미션을 모두 취소 (에이전트·터미널이 시작한 것도). goal_id·시각이 0이면 '전부 취소'.
+        분류 관리자가 보낸 목표는 분류 관리자를 거쳐 취소한다 (그래야 예약·상태를 분류 관리자가 정리함)."""
+        active = [g for g, st in self._fetch_seen.items() if st in FETCH_ACTIVE]
+        sort_goals = [g for g in active if g in self._fetch_sort]
+        if sort_goals and self._sort_cancel.service_is_ready():
+            for g in sort_goals:
+                req = CancelGoal.Request()
+                req.goal_info.goal_id.uuid = list(g)
+                self._sort_cancel.call_async(req)
+            if len(sort_goals) == len(active):
+                return
         if self._fetch_cancel.service_is_ready():
             self._fetch_cancel.call_async(CancelGoal.Request())
 
@@ -224,9 +267,13 @@ class ForkliftCommander(QObject):
             gid = bytes(st.goal_info.goal_id.uuid)
             if st.status in FETCH_ACTIVE:
                 active = True
+                # 분류 관리자에 맡긴 반출의 목표가 처음 보이면 그 색으로 기억
+                if self._sort_pending and gid not in self._fetch_seen and gid not in self._fetch_own:
+                    self._fetch_sort[gid] = self._sort_pending
+                    self._sort_pending = ''
             elif gid not in self._fetch_own and self._fetch_seen.get(gid) in FETCH_ACTIVE:
-                # GUI가 보내지 않은 미션이 끝남 → 결과 글은 모르므로 상태만 알림
-                self.fetch_finished.emit('', st.status == GoalStatus.STATUS_SUCCEEDED,
+                # GUI가 직접 보내지 않은 미션이 끝남 → 결과 글은 모르므로 상태만 알림
+                self.fetch_finished.emit(self._fetch_sort.pop(gid, ''), st.status == GoalStatus.STATUS_SUCCEEDED,
                                          FETCH_END_NAME.get(st.status, f'상태 {st.status}'))
             self._fetch_seen[gid] = st.status
         if active != self._fetch_active:

@@ -348,3 +348,22 @@ D-114 "지게차가 작업 중인 통로의 팔레트에는 팔이 놓지 않는
 | "앞으로 1미터 가" | 도구를 쓰지 않고 1.8초에 거절, 관제 화면 버튼 안내 ✅ |
 | 규칙 기반 예비의 "앞으로 1미터 가" | 처음엔 상태를 답함 ❌ → 이동·멈춤·해제·취소 말이면 거절하고 버튼을 안내하게 고침 |
 | 시뮬레이션 안에서 반출·사건 보고서를 Haiku로 | 확인 못 함 (사용자가 직접 시험 예정) |
+
+## 통합 시뮬레이션 첫 확인 (2026-12-09, 성민 `4d9a855` 받은 뒤)
+
+`integrated_factory.launch.py headless:=true moving_mode:=moving` (ROS_DOMAIN_ID 81, GZ_PARTITION factory_integration)
+
+| 항목 | 결과 |
+|---|---|
+| 준비 시간 | 약 30초 (Nav2 active + `/sort_manager/start` 생김) |
+| RTF | 0.49 |
+| 분류 4개 (`target_count: 4`) | 파랑·빨강·초록·노랑 모두 제 색 팔레트에 놓임, 약 2분 40초 (개당 약 35~45초) |
+| 지게차 에이전트 (Haiku 5.5) | "분류 셀은 어때?" 3.8초 정확(RUNNING 0/4, 위치 (-8, -4)) / "파랑 팔레트 반출해줘" 3.7초 → `FETCH:BLUE` 제안 |
+| 반출 (`/sort_manager/fetch_blue`) | 지게차 반출 성공 202초, 빈 팔레트 `pallet_blue_1` 스폰, 출고장 O1 오차 0.8 cm, 상자도 팔레트 위에 실려 도착 |
+| 시작 직후 CAMERA_LOST | 1.2초 정지 후 풀림 (시작할 때 한 번), 반출 중에는 없음 |
+
+| 문제 | 원인 | 담당 |
+|---|---|---|
+| 반출 시작 직후 **분류 관리자 종료** | `factory_sort_manager.py:554` `list(handle.goal_id.uuid)`가 numpy `uint8` 목록 → `json.dumps` 실패 → `except` 안에서 같은 변환을 다시 해서 노드 죽음. 재고 갱신·재적재 확인 못 함 | 성민 (`[int(b) for b in ...]`로 고치면 됨) |
+| 관제 GUI·에이전트 [승인·실행]이 `/forklift/fetch_zone`을 바로 부름 | 분류 관리자는 `/sort_manager/fetch_<색>`으로 받아야 팔을 먼저 대기 자세로 보내고 예약·재고를 갱신함. 바로 부르면 팔 정지·재고 갱신이 빠짐 | 지게차 → **고침**: 분류 관리자가 있으면 `/sort_manager/fetch_<색>`, 취소는 `/sort_manager/cancel_fetch`(goal_id 지정), 없으면 전처럼 액션 직접. 가짜 노드 시험 통과 (반출 성공·거절·취소, 분류 관리자 없을 때 성공·취소) |
+| 분류 쪽이 `/forklift/interlock`을 안 받음 | D-122 연결 안 됨 | 성민 |
