@@ -109,6 +109,7 @@ class OverheadVision(Node):
         self.track_diagnostics = os.environ.get("SORTING_TRACK_DIAGNOSTICS") == "1"
         self.belt_command = (0.0, float("-inf"))
         self.camera_y = self.declare_parameter("camera_y", 0.90).value
+        self.station_stop_recovery = self.declare_parameter("station_stop_recovery", False).value
         self.belt_only = self.declare_parameter("belt_only", True).value
         self.calibrate_eta = self.declare_parameter("calibrate_eta", True).value
         diagnostics = self.declare_parameter("timing_diagnostics", False).value
@@ -176,6 +177,16 @@ class OverheadVision(Node):
                     continue
                 predicted_y, limit = old_point["y"], 0.08
                 if elapsed > 0.5:
+                    # At the commanded stop, the old speed overpredicts travel
+                    # across a frame gap. Accept only a unique forward match at
+                    # the stop station inside the old speed's travel envelope.
+                    moved_y = old_point["y"] - point["y"]
+                    if (self.station_stop_recovery and belt_known and abs(belt_speed) < .001
+                            and unique and lateral_gap <= .02 and abs(point["y"]) <= .18
+                            and speed is not None and -.25 <= speed <= -.025
+                            and -.005 <= moved_y <= -speed * elapsed + .015):
+                        pairs.append((lateral_gap, index, track_id))
+                        continue
                     # Recover a mature moving track after a short gap only
                     # near its predicted position and in the same direction.
                     if speed is None or not -0.25 <= speed <= -0.025 or point["y"] > predicted_y:

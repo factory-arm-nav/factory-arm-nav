@@ -51,6 +51,7 @@ class FactorySortManager(Node):
         if self.quality_gate and self.moving_mode != "off":
             raise ValueError("quality_gate requires moving_mode:=off to use the approved stopped pick.")
         self.quality_results = {}
+        self.quality_streaks = {}
         self.quality_started = None
         self.approved_track = None
         self.station_track_deadline = None
@@ -374,13 +375,22 @@ class FactorySortManager(Node):
             if self.quality_gate:
                 approved_name, track_id = self.approved_track
                 track = self.detections.get(track_id)
-                if (name != approved_name or track is None or now - track[0] >= 0.30
-                        or hypot(track[1].position.x - pose.position.x,
-                                 track[1].position.y - pose.position.y) > 0.04):
+                color = CARTON_SLOTS[name.removeprefix("box_")][0].upper()
+                # At the edge of the overhead image, the visible side adds
+                # bias to the contour center. This gate confirms identity;
+                # the reference pick still uses the measured stopped pose.
+                matches = [msg.track_id for received, msg in self.detections.values()
+                           if now - received < 0.30 and msg.color == color
+                           and msg.header.frame_id == "world"
+                           and hypot(msg.position.x - pose.position.x,
+                                     msg.position.y - pose.position.y) <= 0.06]
+                if name != approved_name or matches != [track_id]:
                     if self.station_track_deadline is None:
                         self.station_track_deadline = now + 5.0
                     elif now > self.station_track_deadline:
-                        self.stop_fault(f"{name}: approved RGB track {track_id} lost at the pick station.")
+                        rgb = track[1].position if track is not None else None
+                        self.stop_fault(f"{name}: cannot confirm approved RGB track {track_id} "
+                                        f"at station; RGB={rgb}, carton={pose.position}.")
                     return
             self.request_pick(name, pose, poses, track_id)
             return
@@ -393,7 +403,13 @@ class FactorySortManager(Node):
             if result["verdict"] not in ("pass", "reject", "hold"):
                 return
             old = self.quality_results.get(key)
-            if old is None or stamp >= old[0]:
+            if old is None or stamp > old[0]:
+                # Count distinct frames for this carton. A hold or different
+                # label breaks the sequence instead of inheriting a prior vote.
+                agrees = (old is not None and stamp - old[0] <= 500_000_000
+                          and result["verdict"] == old[1]["verdict"]
+                          and result.get("label") == old[1].get("label"))
+                self.quality_streaks[key] = self.quality_streaks.get(key, 0) + 1 if agrees else 1
                 self.quality_results[key] = (stamp, result, monotonic())
         except (KeyError, TypeError, ValueError):
             return
@@ -403,10 +419,12 @@ class FactorySortManager(Node):
         if self.quality_started is None:
             self.quality_started = now
         stamp = track.header.stamp.sec * 10**9 + track.header.stamp.nanosec
-        cached = self.quality_results.get((track.track_id, track.color))
+        key = (track.track_id, track.color)
+        cached = self.quality_results.get(key)
         if cached is not None:
             quality_stamp, result, received = cached
-            if now - received <= 1.0 and abs(stamp - quality_stamp) <= 500_000_000:
+            if (self.quality_streaks.get(key, 0) >= 3 and now - received <= 1.0
+                    and abs(stamp - quality_stamp) <= 500_000_000):
                 if result["verdict"] == "pass" and result.get("label") == "normal":
                     self.get_logger().info(f"QUALITY PASS: {name} track={track.track_id}")
                     return True
@@ -514,11 +532,12 @@ class FactorySortManager(Node):
         sdf, applied_mass = carton_sdf_with_mass(self.carton_models[name], mass_kg)
         entity.name, entity.sdf, entity.relative_to = name, sdf, "world"
         entity.pose.position.x = 0.75
-        entity.pose.position.y = 0.42 if self.moving_mode == "off" else 0.68
+        entity.pose.position.y = 0.42 if self.moving_mode == "off" and not self.quality_gate else 0.68
         entity.pose.position.z = 0.611
         entity.pose.orientation.z, entity.pose.orientation.w = sin(0.725), cos(0.725)
         self.feeding = (name, monotonic() + 12)
         self.quality_results.clear()
+        self.quality_streaks.clear()
         self.quality_started = monotonic()
         self.approved_track = None
         self.station_track_deadline = None

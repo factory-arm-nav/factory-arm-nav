@@ -513,7 +513,11 @@ RGB 센서가 추가됩니다. 고정 상단 카메라와 HSV가 추적 ID·좌�
 촬영 시각의 TF로 그 ID를 손목 영상에 투영해 별도의 관찰 결과를 발행합니다.
 손목의 가림과 판정 시점을 평가하는 동안 픽 허용은 상단 YOLO 판정을 사용합니다.
 
-시험 모드에서는 상단 카메라를 투입 위치와 정지 픽 위치가 함께 보이도록 배치합니다.
+시험 모드에서는 상단 카메라의 가로 시야를 넓혀 투입 위치와 정지 픽 위치를
+함께 추적합니다. YOLO는 기존 640×480 중앙 영역에서 품질을 판정합니다.
+같은 추적 ID에 대해 서로 다른 촬영 시각의 연속 세 판정이 일치해야
+분류 관리자가 정상 또는 불량으로 확정합니다.
+
 정상 상자는 승인된 RGB 추적 ID를 집기 위치까지 유지한 뒤, 벨트를 멈춰 기준 영상의 정지 픽을 실행합니다. 정지 위치에서 ID를 재확인하며, 다시 찾지 못하면 픽을 요청하지 않습니다. 불량이거나 판정 시간이 만료된
 상자는 픽을 요청하지 않고 0.10m/s로 벨트 끝의 수거함으로 보냅니다.
 분류 관리자는 Gazebo 모델 위치로 수거함 도착을 확인한 뒤 다음 상자를
@@ -536,7 +540,7 @@ weights=experiments/d106/carton_defects/live_gate/adapted/weights/last.pt
 # 터미널 1
 ros2 launch sorting_vision integrated_factory.launch.py moving_mode:=off quality_gate:=true
 # 터미널 2
-.venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights" --overhead-y 0.44
+.venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights"
 # 터미널 3
 .venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights" --camera wrist \
   --ros-args -r /tf:=/sorting/tf -r /tf_static:=/sorting/tf_static

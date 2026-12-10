@@ -52,7 +52,7 @@ def generate_launch_description():
                 "/model/conveyor/link/belt/track_cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
             ], remappings=[("/model/conveyor/link/belt/track_cmd_vel", "/conveyor/cmd_vel")]),
             Node(package="sorting_vision", executable="hsv_overhead_node.py",
-                 parameters=[{"use_sim_time": True, "camera_y": 0.44 if quality else 0.90}]),
+                 parameters=[{"use_sim_time": True, "station_stop_recovery": quality}]),
             Node(package="sorting_vision", executable="conveyor_auto.py",
                  parameters=[{"wait_for_arm": True, "wait_for_manager": True,
                               "managed_moving": mode == "moving",

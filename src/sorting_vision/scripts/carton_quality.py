@@ -92,8 +92,14 @@ class CartonQuality(Node):
 
     def infer(self, image):
         frame = self.bridge.imgmsg_to_cv2(image, desired_encoding="bgr8")
+        # A wider overhead stream includes the stop station. Keep YOLO's
+        # original inspection image window and remap its boxes to the full frame.
+        offset = max(0, (image.width - 640) // 2) if self.camera == "overhead" else 0
+        if offset:
+            frame = frame[:, offset:offset + 640]
         result = self.model.predict(frame, imgsz=640, conf=.25, device="cpu", verbose=False)[0]
-        return [(self.model.names[int(label)], float(score), box.tolist())
+        return [(self.model.names[int(label)], float(score),
+                 [float(box[0]) + offset, float(box[1]), float(box[2]) + offset, float(box[3])])
                 for label, score, box in zip(result.boxes.cls, result.boxes.conf, result.boxes.xyxy)]
 
     def process_wrist_frames(self):
@@ -175,6 +181,8 @@ class CartonQuality(Node):
             "stamp_ns": stamp, "track_id": track.track_id, "color": track.color,
             "verdict": verdict, "label": choice[0] if choice else None,
             "confidence": choice[1] if choice else None, "bbox": choice[2] if choice else None,
+            "reason": ("matched_decision" if choice else
+                       "normal_below_threshold" if candidates else "no_matching_detection"),
         })))
 
 

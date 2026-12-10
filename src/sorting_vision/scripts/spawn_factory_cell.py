@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Load the sorting equipment into the existing factory world."""
 import argparse
-from math import cos, isfinite, sin
+from math import atan, cos, isfinite, sin, tan
 from pathlib import Path
 from time import monotonic, sleep
 import xml.etree.ElementTree as ET
@@ -220,8 +220,13 @@ def main():
         elif name not in {"overhead_camera", "conveyor_stands"}:
             continue
         if name == "overhead_camera" and args.reject_bin == "true":
-            # Include both the inspection feed point and the stopped pick station.
-            model.find("pose").text = "0.75 0.44 1.55 0 1.57079632679 0"
+            # Widen the tracked view while retaining the inspection camera's
+            # original center, height and pixel scale for the learned detector.
+            camera = model.find(".//sensor[@name='overhead_rgb']/camera")
+            fov = camera.find("horizontal_fov")
+            width = camera.find("image/width")
+            fov.text = str(2 * atan(tan(float(fov.text) / 2) * 1200 / int(width.text)))
+            width.text = "1200"
         if name == "conveyor_stands":
             link = model.find("link")
             for child in list(link):
