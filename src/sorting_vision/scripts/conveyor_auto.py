@@ -21,6 +21,8 @@ class ConveyorAuto(Node):
         self.wait_for_arm = self.declare_parameter("wait_for_arm", False).value
         self.wait_for_manager = self.declare_parameter("wait_for_manager", False).value
         self.managed_moving = self.declare_parameter("managed_moving", False).value
+        self.quality_bypass = self.declare_parameter("quality_bypass", False).value
+        self.bypass_ready = None
         self.manager_ready = None
         self.moving_ready = None
         self.arm_ready = None
@@ -37,6 +39,8 @@ class ConveyorAuto(Node):
         self.create_subscription(Bool, "/sort_manager/belt_enabled", self.update_manager, 10)
         if self.managed_moving:
             self.create_subscription(Bool, "/sorting_bench/moving_belt", self.update_moving, 10)
+        if self.quality_bypass:
+            self.create_subscription(Bool, "/sort_manager/reject_bypass", self.update_bypass, 10)
         self.create_timer(0.10, self.publish_speed, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def update_manager(self, message):
@@ -47,6 +51,9 @@ class ConveyorAuto(Node):
 
     def update_moving(self, message):
         self.moving_ready = monotonic() if message.data else None
+
+    def update_bypass(self, message):
+        self.bypass_ready = monotonic() if message.data else None
 
     def update_occupancy(self, message):
         now = monotonic()
@@ -76,11 +83,15 @@ class ConveyorAuto(Node):
                                                and now - self.arm_ready < 1.5)
         enabled = not self.wait_for_manager or (self.manager_ready is not None
                                                 and now - self.manager_ready < 1.5)
+        pose_ready = self.last_pose is not None and now - self.last_pose < 1.5
+        bypass = self.bypass_ready is not None and now - self.bypass_ready < 0.35
         if self.managed_moving:
-            # Both components must keep their permission fresh. The usual
-            # station stop is replaced only for this explicit moving trial.
-            ready = self.last_pose is not None and now - self.last_pose < 1.5
+            ready = pose_ready
             arm_clear = self.moving_ready is not None and now - self.moving_ready < 0.35
+        elif bypass:
+            # Ignore station occupancy only for the rejected carton. The idle
+            # arm heartbeat, manager permission and fresh poses still apply.
+            ready = pose_ready
         speed = self.speed if ready and arm_clear and enabled else 0.0
         if speed != self.command:
             self.get_logger().info(f"Belt command: {speed:.2f} m/s")

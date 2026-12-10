@@ -14,7 +14,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from compare_vision import MATCH_DISTANCE, SCORE_Y_MAX, SCORE_Y_MIN
-from overhead_vision import BELT_X_MAX, BELT_X_MIN, ETA_LINE_Y
+from hsv_overhead_node import BELT_X_MAX, BELT_X_MIN, ETA_LINE_Y
 
 
 def seconds(stamp):

@@ -62,7 +62,7 @@ def generate_launch_description():
         ),
         Node(
             package="sorting_vision",
-            executable="overhead_vision.py",
+            executable="hsv_overhead_node.py",
             parameters=[{"use_sim_time": True, "belt_only": LaunchConfiguration("belt_only"),
                          "timing_diagnostics": LaunchConfiguration("timing_diagnostics")}],
             output="screen",

@@ -159,7 +159,7 @@ def prepare(directory):
 
 
 def yolo_detections(model, method, frame, intrinsics, detect, image_size):
-    from overhead_vision import pixel_to_world
+    from hsv_overhead_node import pixel_to_world
 
     result = model.predict(frame, imgsz=image_size, device='cpu', verbose=False, conf=0.25)[0]
     if method == 'obb':
@@ -187,7 +187,7 @@ def yolo_detections(model, method, frame, intrinsics, detect, image_size):
 
 
 def evaluate(directory, method, weights, image_size):
-    from overhead_vision import detect
+    from hsv_overhead_node import detect
 
     model = None
     if method in ('obb', 'hybrid'):

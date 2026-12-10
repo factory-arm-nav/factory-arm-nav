@@ -22,7 +22,7 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.serialization import serialize_message
 from ros_gz_interfaces.msg import LogicalCameraImage
 from sensor_msgs.msg import JointState
@@ -36,13 +36,37 @@ from reach_check import PALLETS, bench_collision_scene, collision_box, goal_cons
 
 try:
     from factory_interfaces.action import PickPlace
-    from factory_interfaces.msg import Inventory
+    from factory_interfaces.msg import Interlock, Inventory
 except ModuleNotFoundError as exc:
     if exc.name != "factory_interfaces":
         raise
-    PickPlace = Inventory = None
+    PickPlace = Interlock = Inventory = None
 
 INVENTORY_COLORS = ("blue", "red", "green", "yellow")
+
+
+class ForkliftInterlock:
+    def __init__(self, node):
+        self.latest = None
+        self.subscription = node.create_subscription(
+            Interlock, "/forklift/interlock", self.receive,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       reliability=ReliabilityPolicy.RELIABLE),
+        )
+
+    def receive(self, message):
+        self.latest = monotonic(), message
+
+    def allows(self, color):
+        latest = self.latest
+        # Before the first message, allow sorting-only runs. Once seen,
+        # stale data and unknown forklift pose block every pallet (D-122).
+        if latest is None:
+            return True
+        received, message = latest
+        return (monotonic() - received <= 2.0 and message.pose_ok
+                and not message.blocked[INVENTORY_COLORS.index(color)])
+
 CARTON_SLOTS = {
     color + (f"_{index + 1}" if index else ""): (color, *divmod(index, 4))
     for color in INVENTORY_COLORS
@@ -116,6 +140,7 @@ class VacuumPick(Node):
         if not 0.05 <= self.arm_speed <= 0.42:
             raise ValueError("arm_speed must be between 0.05 and 0.42.")
         self.factory_mode = self.declare_parameter("factory_mode", False).value
+        self.forklift_interlock = ForkliftInterlock(self) if self.factory_mode else None
         self.suction_capacity_n = self.declare_parameter("suction_capacity_n", 0.0).value
         pressure_kpa = self.declare_parameter("suction_pressure_kpa", 0.0).value
         area_cm2 = self.declare_parameter("suction_effective_area_cm2", 0.0).value
@@ -1006,12 +1031,24 @@ class VacuumPick(Node):
         return response
 
 
+    def wait_for_pallet_access(self, color):
+        if self.forklift_interlock is None or self.forklift_interlock.allows(color):
+            return
+        self.get_logger().info(f"{color}: waiting for forklift interlock before placement")
+        deadline = monotonic() + 20.0
+        while rclpy.ok() and monotonic() < deadline:
+            sleep(0.05)
+            if self.forklift_interlock.allows(color):
+                return
+        raise RuntimeError(f"{color}: forklift interlock blocked placement; carton remains attached.")
+
     def place_attached_carton(self, slot, color, layer, column, transfer_z, goal=None):
         # Both pickup modes use the transfer rules from sorting_32_smooth_final.mp4.
         px, py, place_yaw = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
         rear_pallet = self.pallets[color][0] < 0.0
         place_z = PLACE_TCP_Z + layer * CARTON_SIZE[2]
         pallet_approach_z = PALLET_APPROACH_Z + layer * CARTON_SIZE[2]
+        self.wait_for_pallet_access(color)
         self.feedback(goal, "MOVE")
         max_travel = {"red_5": 3.0, "green": GREEN_FIRST_TRANSFER_LIMIT}.get(slot)
         if rear_pallet:
@@ -1043,10 +1080,13 @@ class VacuumPick(Node):
             self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True,
                       descent_z=pallet_approach_z if color == "green" else None,
                       prefer_nearby_ik=True, stop_on_tracking_error=True)
+        self.wait_for_pallet_access(color)
         self.vertical("lower above pallet", pallet_approach_z)
         self.feedback(goal, "PLACE")
+        self.wait_for_pallet_access(color)
         self.vertical("place", place_z)
         self.feedback(goal, "OPEN")
+        self.wait_for_pallet_access(color)
         self.set_vacuum(slot, False)
         self.update_collision_scene(slot)
         # Reverse the short placement stroke to clear the released box.

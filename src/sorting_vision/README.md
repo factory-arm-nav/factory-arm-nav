@@ -478,8 +478,9 @@ MoveIt은 이 조건에서 현재 관절 자세와 충돌 상태에 맞춰 궤�
 `파랑 전체 반출`, `반출 어디까지 됐어?`, `반출 취소해`를 입력할 수 있습니다.
 규칙 파서의 정상 15개와 거절 15개는
 `python3 src/sorting_vision/test/test_sorting_agent.py`로 검증합니다.
-`SORTING_AGENT_MODEL`과 `ANTHROPIC_API_KEY`를 둘 다 설정하면 규칙이 처리하지 못한
-조회 문장만 Claude에 전달합니다. 반출과 취소는 명시적인 명령과 업무 화면 확인을 거칩니다.
+Claude 조회 보조의 기본 모델은 `claude-haiku-5-5`이며 `SORTING_AGENT_MODEL`로
+바꿀 수 있습니다. `ANTHROPIC_API_KEY`는 환경변수를 우선하고 저장소 루트의
+`.env`에서도 읽습니다. 키가 있으면 규칙이 처리하지 못한 조회 문장만 Claude에 전달합니다. 반출과 취소는 명시적인 명령과 업무 화면 확인을 거칩니다.
 취소 후 팔레트 위치가 확인될 때까지 분류 관리자가 예약과 재고를 유지합니다.
 
 Gazebo 흡착력 한도를 압력차와 컵의 유효 면적 합계로 지정하려면 통합 런치에
@@ -504,3 +505,49 @@ python src/sorting_vision/scripts/vla_observer.py infer experiments/agent_v1/cap
 `predictions.jsonl`에는 프레임, ROS 상자 ID, 관절 스냅샷, 모델의 7개 동작 값이 기록됩니다.
 `bridge_orig`는 Bridge 데이터 좌표계 예시입니다. UR10e의 기준 경유점과 수치 비교에는
 별도의 좌표 및 동작 보정이 필요합니다. 관찰 스크립트는 팔과 지게차에 명령을 발행하지 않습니다.
+
+### 공용 Gazebo에서 손목 RGB와 불량 상자 통과 시험
+
+`moving_mode:=off quality_gate:=true`를 사용하면 UR10e 그리퍼 측면에 시험용
+RGB 센서가 추가됩니다. 고정 상단 카메라와 HSV가 추적 ID·좌표·각도를 공급하고,
+상단 YOLO가 동일한 촬영 시각의 영상에서 해당 ID의 품질을 판정합니다. 손목 YOLO는
+촬영 시각의 TF로 그 ID를 손목 영상에 투영해 별도의 관찰 결과를 발행합니다.
+손목의 가림과 판정 시점을 평가하는 동안 픽 허용은 상단 YOLO 판정을 사용합니다.
+
+시험 모드에서는 상단 카메라의 가로 시야를 넓혀 투입 위치와 정지 픽 위치를
+함께 추적합니다. YOLO는 기존 640×480 중앙 영역에서 품질을 판정합니다.
+같은 추적 ID에 대해 서로 다른 촬영 시각의 연속 세 판정이 일치해야
+분류 관리자가 정상 또는 불량으로 확정합니다.
+
+정상 상자는 승인된 RGB 추적 ID를 집기 위치까지 유지한 뒤, 벨트를 멈춰 기준 영상의 정지 픽을 실행합니다. 정지 위치에서 ID를 재확인하며, 다시 찾지 못하면 픽을 요청하지 않습니다. 불량이거나 판정 시간이 만료된
+상자는 픽을 요청하지 않고 0.10m/s로 벨트 끝의 수거함으로 보냅니다.
+분류 관리자는 Gazebo 모델 위치로 수거함 도착을 확인한 뒤 다음 상자를
+투입합니다. 수거된 상자는 작업 처리 수량에 포함되고 팔레트 수량에는
+포함되지 않습니다. 정상 픽 준비와 개별 상자 투입 사이에는 기존 정지 구간이
+있습니다. 수거 위치 확인 실패, 운영자 일시 정지, 팔 또는 월드 상태 신호 누락은
+벨트 정지 조건입니다.
+
+각 터미널에서 ROS와 작업 공간을 소싱하고 같은 ROS 도메인 번호를 사용합니다.
+YOLO Python 환경에는 Jazzy ROS 패키지와 작업 공간 인터페이스가 필요합니다.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+export ROS_DOMAIN_ID=81
+weights=experiments/d106/carton_defects/live_gate/adapted/weights/last.pt
+```
+
+```bash
+# 터미널 1
+ros2 launch sorting_vision integrated_factory.launch.py moving_mode:=off quality_gate:=true
+# 터미널 2
+.venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights"
+# 터미널 3
+.venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights" --camera wrist \
+  --ros-args -r /tf:=/sorting/tf -r /tf_static:=/sorting/tf_static
+```
+
+손목 영상은 `/wrist_cam/image_raw`, 손목 관찰 결과는
+`/vision/carton_quality_wrist`, 불량 통과와 수거 결과는
+`/sort_manager/reject_event`에서 확인합니다. 카메라 형상은 시뮬레이션용이며
+실물 브래킷의 충돌과 질량은 별도로 검증해야 합니다.

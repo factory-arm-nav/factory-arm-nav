@@ -15,15 +15,16 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     launch_dir = Path(get_package_share_directory("sorting_vision")) / "launch"
     loader = Node(package="sorting_vision", executable="spawn_factory_cell.py",
-                  arguments=["clear"], output="screen")
+                  arguments=["clear", "--reject-bin", LaunchConfiguration("quality_gate")], output="screen")
     equipment = Node(package="sorting_vision", executable="spawn_factory_cell.py",
-                     arguments=["equipment"], output="screen")
+                     arguments=["equipment", "--reject-bin", LaunchConfiguration("quality_gate")], output="screen")
 
     def start_sorting(event, context):
         if event.returncode != 0:
             return [EmitEvent(event=Shutdown(reason="Factory sorting equipment failed to load"))]
         moving = context.perform_substitution(LaunchConfiguration("moving_mode")) == "moving"
         arguments = {"factory_mode": "true", "world_name": "factory",
+                     "wrist_camera": LaunchConfiguration("quality_gate"),
                      "suction_pressure_kpa": LaunchConfiguration("suction_pressure_kpa"),
                      "suction_effective_area_cm2": LaunchConfiguration("suction_effective_area_cm2"),
                      "suction_capacity_n": LaunchConfiguration("suction_capacity_n"),
@@ -43,20 +44,23 @@ def generate_launch_description():
         if event.returncode != 0:
             return [EmitEvent(event=Shutdown(reason="Factory sorting equipment failed to load"))]
         mode = context.perform_substitution(LaunchConfiguration("moving_mode"))
+        quality = LaunchConfiguration("quality_gate").perform(context) == "true"
         return [
             Node(package="ros_gz_bridge", executable="parameter_bridge", arguments=[
                 "/conveyor_cam/image_raw@sensor_msgs/msg/Image[gz.msgs.Image",
                 "/conveyor_cam/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
                 "/model/conveyor/link/belt/track_cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
             ], remappings=[("/model/conveyor/link/belt/track_cmd_vel", "/conveyor/cmd_vel")]),
-            Node(package="sorting_vision", executable="overhead_vision.py",
-                 parameters=[{"use_sim_time": True}]),
+            Node(package="sorting_vision", executable="hsv_overhead_node.py",
+                 parameters=[{"use_sim_time": True, "station_stop_recovery": quality}]),
             Node(package="sorting_vision", executable="conveyor_auto.py",
                  parameters=[{"wait_for_arm": True, "wait_for_manager": True,
                               "managed_moving": mode == "moving",
-                              "belt_speed": 0.10 if mode == "moving" else 0.22}]),
+                              "quality_bypass": ParameterValue(LaunchConfiguration("quality_gate"), value_type=bool),
+                              "belt_speed": 0.10 if mode == "moving" or quality else 0.22}]),
             Node(package="sorting_vision", executable="factory_sort_manager.py",
                  parameters=[{"use_sim_time": True, "moving_mode": mode,
+                              "quality_gate": ParameterValue(LaunchConfiguration("quality_gate"), value_type=bool),
                               "carton_mass_sequence": ParameterValue(
                                   LaunchConfiguration("carton_mass_sequence"), value_type=str)}], output="screen"),
         ]
@@ -64,6 +68,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="true"),
         DeclareLaunchArgument("moving_mode", default_value="off", choices=["off", "shadow", "moving"]),
+        DeclareLaunchArgument("quality_gate", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("moving_report", default_value="/tmp/factory_moving_pick.jsonl"),
         DeclareLaunchArgument("carton_mass_sequence", default_value="1"),
         DeclareLaunchArgument("suction_capacity_n", default_value="0.0"),

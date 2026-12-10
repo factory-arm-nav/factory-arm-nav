@@ -1,5 +1,8 @@
 """Parse the work screen commands before any ROS call or approval dialog."""
+import os
+from pathlib import Path
 import re
+import shlex
 
 COLOR_WORDS = {"BLUE": ("파랑", "파란", "청색"), "RED": ("빨강", "빨간", "적색"),
                "GREEN": ("초록", "녹색"), "YELLOW": ("노랑", "노란", "황색")}
@@ -9,6 +12,32 @@ FETCH = re.compile(
     r"(?:반출|출고|가져와)\s*(?:해\s*줘|해\s*주세요|해|줘|주세요)?[.!]?"
 )
 CANCEL = re.compile(r"(?:지금\s*)?(?:반출|출고)\s*(?:을\s*)?취소\s*(?:해\s*줘|해|줘|해주세요|해 주세요)?[.!]?")
+
+
+def query_credentials():
+    model = os.getenv("SORTING_AGENT_MODEL", "claude-haiku-5-5")
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if key:
+        return model, key
+    # Installed scripts live under install/. Search up to the checkout root.
+    for start in (Path(__file__).resolve().parent, Path.cwd()):
+        root = next((path for path in (start, *start.parents) if (path / ".git").exists()), None)
+        if root is None:
+            continue
+        try:
+            lines = (root / ".env").read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            name, sep, value = line.strip().removeprefix("export ").partition("=")
+            if sep and name.strip() == "ANTHROPIC_API_KEY":
+                try:
+                    values = shlex.split(value, comments=True)
+                except ValueError:
+                    continue
+                if len(values) == 1 and values[0]:
+                    return model, values[0]
+    return model, None
 
 
 def parse_command(text):

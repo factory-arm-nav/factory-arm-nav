@@ -2,7 +2,6 @@
 """Operator view for the factory sorting cell."""
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import sys
 from time import monotonic
 
@@ -23,7 +22,7 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
-from sorting_agent import classify_read_only, parse_command
+from sorting_agent import classify_read_only, parse_command, query_credentials
 
 
 COLORS = {"BLUE": "파랑", "RED": "빨강", "GREEN": "초록", "YELLOW": "노랑"}
@@ -37,8 +36,7 @@ class SortingWorkWindow(QWidget):
         self.node = node
         self.bridge = CvBridge()
         self.future = None
-        self.query_model = os.getenv("SORTING_AGENT_MODEL")
-        self.query_key = os.getenv("ANTHROPIC_API_KEY")
+        self.query_model, self.query_key = query_credentials()
         self.query_worker = ThreadPoolExecutor(max_workers=1) if self.query_model and self.query_key else None
         self.query_future = None
         self.carton = {}
