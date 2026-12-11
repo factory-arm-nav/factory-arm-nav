@@ -24,13 +24,15 @@ def generate_launch_description():
             return [EmitEvent(event=Shutdown(reason="Factory sorting equipment failed to load"))]
         moving = context.perform_substitution(LaunchConfiguration("moving_mode")) == "moving"
         arguments = {"factory_mode": "true", "world_name": "factory",
-                     "wrist_camera": LaunchConfiguration("quality_gate"),
+                     "wrist_camera": LaunchConfiguration("wrist_camera"),
                      "suction_pressure_kpa": LaunchConfiguration("suction_pressure_kpa"),
                      "suction_effective_area_cm2": LaunchConfiguration("suction_effective_area_cm2"),
+                     "fixed_transfer_dir": LaunchConfiguration("fixed_transfer_dir"),
+                     "stopped_pick_speedup": LaunchConfiguration("stopped_pick_speedup"),
                      "suction_capacity_n": LaunchConfiguration("suction_capacity_n"),
                      "suction_safety_factor": LaunchConfiguration("suction_safety_factor")}
         if moving:
-            arguments.update(pick_executable="verify_moving_pick.py", trial_mode="factory_moving",
+            arguments.update(pick_executable="verify_moving_pick.py", trial_mode="factory_moving_continuous",
                              trial_report=LaunchConfiguration("moving_report"))
         return [TimerAction(period=1.0, actions=[
             IncludeLaunchDescription(
@@ -52,7 +54,8 @@ def generate_launch_description():
                 "/model/conveyor/link/belt/track_cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
             ], remappings=[("/model/conveyor/link/belt/track_cmd_vel", "/conveyor/cmd_vel")]),
             Node(package="sorting_vision", executable="hsv_overhead_node.py",
-                 parameters=[{"use_sim_time": True, "station_stop_recovery": quality}]),
+                 parameters=[{"use_sim_time": True, "station_stop_recovery": quality and mode == "off",
+                              "publish_inspection_image": quality}]),
             Node(package="sorting_vision", executable="conveyor_auto.py",
                  parameters=[{"wait_for_arm": True, "wait_for_manager": True,
                               "managed_moving": mode == "moving",
@@ -61,6 +64,8 @@ def generate_launch_description():
             Node(package="sorting_vision", executable="factory_sort_manager.py",
                  parameters=[{"use_sim_time": True, "moving_mode": mode,
                               "quality_gate": ParameterValue(LaunchConfiguration("quality_gate"), value_type=bool),
+                              "first_layer_dispatch": ParameterValue(
+                                  LaunchConfiguration("first_layer_dispatch"), value_type=bool),
                               "carton_mass_sequence": ParameterValue(
                                   LaunchConfiguration("carton_mass_sequence"), value_type=str)}], output="screen"),
         ]
@@ -69,8 +74,13 @@ def generate_launch_description():
         DeclareLaunchArgument("use_sim_time", default_value="true"),
         DeclareLaunchArgument("moving_mode", default_value="off", choices=["off", "shadow", "moving"]),
         DeclareLaunchArgument("quality_gate", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("wrist_camera", default_value=LaunchConfiguration("quality_gate"),
+                              choices=["true", "false"]),
         DeclareLaunchArgument("moving_report", default_value="/tmp/factory_moving_pick.jsonl"),
+        DeclareLaunchArgument("first_layer_dispatch", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("carton_mass_sequence", default_value="1"),
+        DeclareLaunchArgument("fixed_transfer_dir", default_value=""),
+        DeclareLaunchArgument("stopped_pick_speedup", default_value="2.0"),
         DeclareLaunchArgument("suction_capacity_n", default_value="0.0"),
         DeclareLaunchArgument("suction_pressure_kpa", default_value="0.0"),
         DeclareLaunchArgument("suction_effective_area_cm2", default_value="0.0"),

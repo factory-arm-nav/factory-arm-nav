@@ -374,12 +374,16 @@ ros2 launch sorting_vision integrated_factory.launch.py moving_mode:=moving \
 가상 흡착 한도는 `suction_capacity_n`으로 설정한다. 예를 들어
 `carton_mass_sequence:=2,5,8 suction_capacity_n:=120`은 120 N의 시험 한도를 사용한다.
 필요 유지력은 상자 질량 × 9.80665 × `suction_safety_factor`이며, 기본 계수는 2.0이다.
-업무 화면의 가상 흡착력 검사 행에는 필요 힘, 가용 한도, 판정이 표시된다.
+업무 화면의 상자별 흡착력 행에는 현재 상자의 무게, 필요 흡착력, 픽 허용 여부가
+표시된다. 가용 흡착력은 별도 행에 표시된다. 통합 런치에서
+`carton_mass_sequence:=random suction_capacity_n:=220.0`을 지정하면
+2·5·8·10kg을 네 개 단위로 섞어 투입하고 네 무게의 정상 상자를 적재할 수 있다.
+필요 힘은 안전계수 2.0에서 각각 39.2·98.1·156.9·196.1N이다.
 한도 미설정 시 기존 동작을 사용한다. 검사 범위는 Gazebo의 정적 하중 판정이다.
 
 ### 공용 월드 이동 픽 시험
 
-`integrated_factory.launch.py`의 `moving_mode` 기본값은 `off`다. `shadow`에서는 공용 월드에서 실제 상자와 팔레트를 확인하고 RGB ID, 목표 칸, 좌표를 기록한다. 팔에 픽 액션은 보내지 않는다. `moving`에서는 상자를 한 개씩 공급하고, RGB 추적 ID와 색별 다음 빈 칸을 기존 `/arm/pick_place`로 전달한다. 분류 관리자와 팔이 동시에 구동을 허가하는 동안에만 기존 컨베이어 노드가 0.10 m/s를 발행한다. 팔레트 실측을 확인한 뒤 기존 재고 갱신을 실행한다.
+`integrated_factory.launch.py`의 `moving_mode` 기본값은 `off`다. `shadow`에서는 공용 월드에서 실제 상자와 팔레트를 확인하고 RGB ID, 목표 칸, 좌표를 기록한다. 팔에 픽 액션은 보내지 않는다. `moving`에서는 상자를 한 개씩 공급하고, RGB 추적 ID와 색별 다음 빈 칸을 기존 `/arm/pick_place`로 전달한다. 분류 관리자가 분류를 허가하고 팔의 상태 신호가 유효한 동안 컨베이어는 투입·픽·적재 사이에도 0.10 m/s를 유지한다. 팔레트 실측을 확인한 뒤 기존 재고 갱신을 실행한다.
 
 지게차를 제외하고 분류 체인만 검증할 때는 아래처럼 실행한다. 통합 런치가 생성하는 월드에는 실제 UR10e를 배치하므로 임시 받침대를 제외한다.
 
@@ -389,7 +393,7 @@ ros2 launch sorting_vision integrated_factory.launch.py start_forklift:=false \
   headless:=true moving_mode:=shadow
 ```
 
-동일한 ROS 도메인의 다른 터미널에서 `/sort_manager/start`에 `target_count: 1`을 호출한다. 실제 동작 시험은 새 월드에서 `moving_mode:=moving`과 새 `moving_report` 경로를 지정한다. `shadow`는 파랑 1개로 제한한다. `moving`에서 `target_count: 4`는 파랑·빨강·초록·노랑을 한 개씩 공급한다. 새 월드에서 `target_count: 12`는 파랑 4·빨강 3·초록 2·노랑 3개의 배치를 목표로 한다. 흡착 전에 교차 시점을 놓친 경우에만 같은 상자에 정지 픽을 시도하고, 반출 예약 중에는 새 상자 공급과 팔 픽 요청을 멈춘다.
+동일한 ROS 도메인의 다른 터미널에서 `/sort_manager/start`에 `target_count: 1`을 호출한다. 실제 동작 시험은 새 월드에서 `moving_mode:=moving`과 새 `moving_report` 경로를 지정한다. `shadow`는 파랑 1개로 제한한다. `moving`에서 `target_count: 4`는 파랑·빨강·초록·노랑을 한 개씩 공급한다. 새 월드에서 `target_count: 12`는 파랑 4·빨강 3·초록 2·노랑 3개의 배치를 목표로 한다. 교차 시점을 놓치면 작업 오류를 기록한다. 품질 수거함이 활성화된 경우 하강 전 교차 실패 상자는 수거함으로 보내고, 그 외에는 정지한다. 반출 예약, 작업자 정지, 장비 상태 신호 누락 시에도 벨트 구동을 해제한다.
 
 현재 통합 런치는 시험용입니다. 독립 벤치의 32개 적재 검증과 별도로,
 공용 월드에서 적재·반출·재적재까지 이어지는 물리 시험을 통과해야 합니다.
@@ -453,6 +457,15 @@ ros2 service call /sort_manager/start factory_interfaces/srv/StartSorting "{targ
 따릅니다. 다음 빈 팔레트 세대가 없으면 반출 요청을 시작하기 전에 거절합니다.
 통합 시험은 먼저 `with_person:=false`에서 진행합니다.
 
+### 팔레트 1단 승인 반출
+
+통합 런치에 `first_layer_dispatch:=true`를 지정하면 색별로 네 상자가
+안착했을 때 업무 화면에 1단 반출 대기와 상자 무게 합계가 표시됩니다.
+예를 들어 `파랑 전체 반출`을 입력하고 확인창에서 승인합니다.
+진행 중인 픽이 있으면 반출 요청을 대기시킨 뒤 팔이 대기 자세에 도달하면
+기존 지게차 반출을 시작합니다. 출고와 교체 팔레트를 확인한 뒤 해당 색 재고를
+초기화하고, 기존 분류 목표에 남은 상자가 있으면 새 팔레트부터 이어갑니다.
+
 ### 상자 이송 경로 유지
 
 정지 픽과 공용 월드 이동 픽의 운반 경로 기준 영상은
@@ -466,11 +479,21 @@ ros2 service call /sort_manager/start factory_interfaces/srv/StartSorting "{targ
 2.10 rad로 제한합니다. 모든 상자는 수직으로 들어 올리고 수직으로 내려놓습니다.
 
 MoveIt은 이 조건에서 현재 관절 자세와 충돌 상태에 맞춰 궤적을 계산합니다.
+운반과 측면 경유 궤적은 실행 전에 각 지점 사이의 손목 3번 관절 회전량을
+절댓값으로 더합니다. 한 구간에서 합계가 1.00 rad를 넘으면 실행을 차단합니다.
+차단하면 해당 구간과 계산된 회전량을 로그에 남기고 현재 흡착을 유지합니다.
 
 충돌 검사, 궤적 실행 또는 수직 이동이 실패하면 벨트를 멈추고 다른 경유점이나 우회 경로를
 자동으로 시도하지 않습니다. 기준 경유점, 운반 높이, 흡착 방향, 이송 방식
 또는 상한을 바꾸려면 변경 이유와 예상 장점·단점을 성민에게 설명하고
 명시적인 승인을 받습니다.
+
+공용 월드에서 저장된 운반 궤적만 시험하려면 `fixed_transfer_dir:=/절대/경로`를
+지정합니다. 이 폴더에는 승인된 `RobotTrajectory` CDR을
+`<색>_l<층>_c<칸>.cdr`로 둡니다. 층과 칸은 0부터 시작합니다.
+영상과 별도로 원본 관절 궤적이 저장된 공용 월드의 파랑 첫 칸이 현재 검증 대상입니다.
+누락된 칸은 집기 전에 거부하고, 운반 시작 관절·도착 위치·현 장면의 기록된 관절점을
+검사한 뒤 저장된 구간을 재생합니다. RGB 동기 집기와 수직 배치는 기존 계산을 사용합니다.
 
 ### 에이전트 v1과 Gazebo VLA 관찰
 
@@ -526,6 +549,12 @@ RGB 센서가 추가됩니다. 고정 상단 카메라와 HSV가 추적 ID·좌�
 있습니다. 수거 위치 확인 실패, 운영자 일시 정지, 팔 또는 월드 상태 신호 누락은
 벨트 정지 조건입니다.
 
+같은 품질 검사를 이동 픽에 연결하려면 `moving_mode:=moving quality_gate:=true`로
+실행합니다. 첫 투입 전 상단 RGB와 YOLO 준비 신호를 확인합니다. 상류에서 추적 ID를 확보하고, 품질 판정은 기존 검사 구간에서 확정합니다. 정상 ID는 벨트가 움직이는 동안 RGB 도착 예측에 맞춰 집습니다.
+상류 픽 요청 구간이 끝날 때까지 정상 판정이 확인되지 않으면 재검 대상으로 보내고,
+불량 판정 상자와 동일하게 수거함 도착을 확인합니다. 이 모드에서 정지 픽으로
+자동 전환하지 않습니다.
+
 각 터미널에서 ROS와 작업 공간을 소싱하고 같은 ROS 도메인 번호를 사용합니다.
 YOLO Python 환경에는 Jazzy ROS 패키지와 작업 공간 인터페이스가 필요합니다.
 
@@ -540,7 +569,7 @@ weights=experiments/d106/carton_defects/live_gate/adapted/weights/last.pt
 # 터미널 1
 ros2 launch sorting_vision integrated_factory.launch.py moving_mode:=off quality_gate:=true
 # 터미널 2
-.venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights"
+.venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights" --paired-frames
 # 터미널 3
 .venv/bin/python src/sorting_vision/scripts/carton_quality.py --weights "$weights" --camera wrist \
   --ros-args -r /tf:=/sorting/tf -r /tf_static:=/sorting/tf_static

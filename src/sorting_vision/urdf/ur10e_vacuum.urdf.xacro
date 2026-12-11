@@ -167,14 +167,16 @@
     <gazebo reference="wrist_rgb_optical">
       <sensor name="wrist_rgb" type="camera">
         <always_on>true</always_on>
-        <update_rate>15</update_rate>
+        <!-- Wrist RGB is for observation. Keep its rendering budget separate
+             from the overhead camera used by tracking and the quality gate. -->
+        <update_rate>8</update_rate>
         <topic>/wrist_cam/image_raw</topic>
         <gz_frame_id>wrist_rgb_optical</gz_frame_id>
         <pose>0 0 0 1.57079632679 -1.57079632679 0</pose>
         <camera>
           <camera_info_topic>/wrist_cam/camera_info</camera_info_topic>
           <horizontal_fov>1.4</horizontal_fov>
-          <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+          <image><width>320</width><height>240</height><format>R8G8B8</format></image>
           <clip><near>0.02</near><far>3.0</far></clip>
         </camera>
       </sensor>

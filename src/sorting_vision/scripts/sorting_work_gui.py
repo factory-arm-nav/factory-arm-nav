@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
     QSpinBox, QVBoxLayout, QWidget,
 )
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
@@ -42,6 +42,7 @@ class SortingWorkWindow(QWidget):
         self.query_worker = ThreadPoolExecutor(max_workers=1) if self.query_model and self.query_key else None
         self.query_future = None
         self.carton = {}
+        self.suction_check = {}
         self.pallet_snapshot = {}
         self.pallet_snapshot_at = float("-inf")
         self.confirmation = None
@@ -53,7 +54,8 @@ class SortingWorkWindow(QWidget):
         self.stop = node.create_client(Trigger, "/sort_manager/stop")
         self.fetch = {color: node.create_client(Trigger, f"/sort_manager/fetch_{color.lower()}")
                       for color in COLORS}
-        self.setWindowTitle("상자 분류 업무 화면")
+        # WSLg window decorations can lack the Korean font used by Qt widgets.
+        self.setWindowTitle("Sorting Work Panel")
         self.resize(760, 620)
 
         self.quantity = QSpinBox()
@@ -82,8 +84,12 @@ class SortingWorkWindow(QWidget):
         info.addRow("반출 진행", self.fetch_progress)
         info.addRow("팔레트 재고", self.inventory)
         info.addRow("팔레트 상자 합계", self.weights)
+        self.first_layer_status = QLabel("—")
+        info.addRow("1단 반출 대기", self.first_layer_status)
         info.addRow("현재 상자", self.current_carton)
-        info.addRow("가상 흡착력 검사", self.suction)
+        info.addRow("상자별 흡착력 검사", self.suction)
+        self.suction_capacity = QLabel("수신 대기")
+        info.addRow("가용 흡착력 (Gazebo 설정)", self.suction_capacity)
         self.command = QLineEdit()
         self.command.setPlaceholderText("예: 현재 상자 무게 / 파랑 팔레트 총무게 / 파랑 전체 반출")
         self.command.returnPressed.connect(self.submit_command)
@@ -92,15 +98,28 @@ class SortingWorkWindow(QWidget):
         query_row = QHBoxLayout()
         query_row.addWidget(self.command, 1)
         query_row.addWidget(ask)
+        self.latest_image = None
         self.image = QLabel("RGB 영상 수신 대기")
         self.image.setAlignment(Qt.AlignCenter)
         self.image.setMinimumSize(320, 240)
+        self.defect_image = QLabel()
+        self.defect_image.setAlignment(Qt.AlignCenter)
+        self.defect_caption = QLabel("최근 YOLO 불량 판정 · dent: 찌그러짐 / tear: 찢어짐")
+        self.defect_caption.setAlignment(Qt.AlignCenter)
+        defect_panel = QVBoxLayout()
+        defect_panel.addWidget(self.defect_caption)
+        defect_panel.addWidget(self.defect_image)
+        self.defect_caption.hide()
+        self.defect_image.hide()
+        cameras = QHBoxLayout()
+        cameras.addWidget(self.image, 1)
+        cameras.addLayout(defect_panel)
         layout = QVBoxLayout(self)
         layout.addLayout(controls)
         layout.addLayout(info)
         layout.addLayout(query_row)
         layout.addWidget(self.notice)
-        layout.addWidget(self.image, 1)
+        layout.addLayout(cameras, 1)
 
         status_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -109,10 +128,16 @@ class SortingWorkWindow(QWidget):
         node.create_subscription(String, "/sort_manager/current_carton", self.show_carton, status_qos)
         node.create_subscription(String, "/sort_manager/pallet_weights", self.show_pallet_weights, status_qos)
         node.create_subscription(String, "/sorting_vacuum_pick/suction_check", self.show_suction, status_qos)
-        node.create_subscription(Image, "/vision/debug_image", self.show_image, image_qos)
+        node.create_subscription(Image, "/vision/gui_preview", self.receive_image, image_qos)
+        node.create_subscription(CompressedImage, "/vision/defect_preview",
+                                 self.receive_defect_preview, image_qos)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
-        self.timer.start(25)
+        self.timer.start(10)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setTimerType(Qt.PreciseTimer)
+        self.preview_timer.timeout.connect(self.show_image)
+        self.preview_timer.start(67)
 
     def poll(self):
         if not rclpy.ok():
@@ -158,6 +183,8 @@ class SortingWorkWindow(QWidget):
         self.carton = carton
         if not carton:
             self.current_carton.setText("—")
+            self.suction_check = {}
+            self.update_suction()
             return
         color = COLORS[carton["color"]]
         track_id = carton["track_id"]
@@ -165,27 +192,44 @@ class SortingWorkWindow(QWidget):
         self.current_carton.setText(
             f'{color} · {carton["model"]} · {track} · {carton["mass_kg"]:.2f} kg (Gazebo 설정값)'
         )
+        self.update_suction()
 
     def show_pallet_weights(self, message):
         self.pallet_snapshot = json.loads(message.data)
         self.pallet_snapshot_at = monotonic()
+        pallets = self.pallet_snapshot["pallets"]
+        ready = [f'{label} {pallets[color]["count"]}개 · {self.weight_label(pallets[color])}'
+                 for color, label in COLORS.items()
+                 if pallets[color].get("first_layer_ready") and not pallets[color]["reserved"]]
+        self.first_layer_status.setText(" / ".join(ready) if ready else "—")
         self.weights.setText("   ".join(
             f"{label} {self.weight_label(self.pallet_snapshot['pallets'][color])}"
             for color, label in COLORS.items()
         ))
 
     def show_suction(self, message):
-        data = json.loads(message.data)
-        required, capacity = data["required_n"], data["capacity_n"]
-        if data["model"] is None:
+        self.suction_check = json.loads(message.data)
+        capacity = self.suction_check["capacity_n"]
+        self.suction_capacity.setText("한도 미설정" if capacity is None else f"{capacity:.1f} N")
+        self.update_suction()
+
+    def update_suction(self):
+        if not self.carton:
             self.suction.setText("—")
             return
-        if required is None:
-            self.suction.setText("상자 무게 확인 중")
+        mass = self.carton["mass_kg"]
+        check = self.suction_check
+        required = check.get("required_n")
+        # ROS topics may arrive in either order. Match both model and mass before showing a result.
+        if (check.get("model") != self.carton["model"]
+                or check.get("mass_kg") != mass or required is None):
+            self.suction.setText(f"{mass:g} kg · 검사 대기")
             return
-        result = ("검사 꺼짐" if capacity is None
-                  else f"가용 {capacity:.1f} N · {'허용' if data['permitted'] else '차단'}")
-        self.suction.setText(f"{data['model']} · 필요 {required:.1f} N · {result}")
+        if check["capacity_n"] is None:
+            result = "한도 검사 꺼짐"
+        else:
+            result = "픽 허용" if check["permitted"] else "흡착력 부족 · 픽 차단"
+        self.suction.setText(f"{mass:g} kg · 필요 흡착력 {required:.1f} N · {result}")
 
     @staticmethod
     def weight_label(pallet):
@@ -196,7 +240,7 @@ class SortingWorkWindow(QWidget):
         self.fetch_update = json.loads(message.data)
         stage = self.fetch_update["stage"]
         stages = {
-            "PARKING": "팔 대기 자세 이동", "STARTING": "반출 시작",
+            "QUEUED": "현재 분류 완료 대기", "PARKING": "팔 대기 자세 이동", "STARTING": "반출 시작",
             "ACCEPTED": "반출 승인됨", "TO_ZONE": "구역 이동",
             "ALIGN": "정렬", "LIFT": "팔레트 들기", "LEAVE_ZONE": "구역 출발",
             "TO_OUTBOUND": "출고장 이동", "DROP": "내려놓기", "RETURN": "복귀",
@@ -292,7 +336,8 @@ class SortingWorkWindow(QWidget):
             self.notice.setText("반출 가능한 팔레트나 출고장 상태를 확인할 수 없습니다.")
             return
         dialog = QMessageBox(self)
-        dialog.setWindowTitle("팔레트 반출 확인")
+        dialog.setWindowTitle("1단 완료 팔레트 반출 확인" if pallet.get("first_layer_ready")
+                              else "팔레트 반출 확인")
         dialog.setText(
             f'{COLORS[color]} {pallet["count"]}개 · 상자 합계 {self.weight_label(pallet)} (Gazebo 설정값)\n'
             "이 팔레트를 출고장으로 옮길까요?")
@@ -317,7 +362,26 @@ class SortingWorkWindow(QWidget):
             return
         self.send(self.fetch[color], Trigger.Request())
 
-    def show_image(self, message):
+    def receive_defect_preview(self, message):
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(bytes(message.data), "JPEG"):
+            return
+        # Keep the exact inspection frame visible beside the live camera.
+        self.defect_image.setPixmap(
+            pixmap.scaled(360, 270, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.defect_caption.show()
+        self.defect_image.show()
+
+    def receive_image(self, message):
+        # Drop stale previews before conversion so image traffic does not
+        # make the operator controls wait behind frame rendering.
+        self.latest_image = message
+
+    def show_image(self):
+        message = self.latest_image
+        if message is None:
+            return
+        self.latest_image = None
         try:
             pixels = self.bridge.imgmsg_to_cv2(message, desired_encoding="rgb8")
         except CvBridgeError as error:
@@ -326,7 +390,7 @@ class SortingWorkWindow(QWidget):
         height, width = pixels.shape[:2]
         source = QImage(pixels.data, width, height, pixels.strides[0], QImage.Format_RGB888)
         self.image.setPixmap(QPixmap.fromImage(source).scaled(
-            self.image.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.image.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
 
 
 def main():
@@ -339,6 +403,7 @@ def main():
         return app.exec_()
     finally:
         window.timer.stop()
+        window.preview_timer.stop()
         if window.query_worker is not None:
             window.query_worker.shutdown(wait=False, cancel_futures=True)
         node.destroy_node()

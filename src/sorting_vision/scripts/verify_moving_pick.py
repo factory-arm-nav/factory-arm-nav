@@ -4,6 +4,7 @@
 import json
 import math
 import os
+from pathlib import Path
 from time import monotonic, sleep
 
 import rclpy
@@ -12,21 +13,27 @@ from factory_interfaces.action import PickPlace
 from factory_interfaces.msg import BoxDetection
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory
-from moveit_msgs.srv import GetCartesianPath, GetPositionFK
+from moveit_msgs.msg import RobotTrajectory
+from moveit_msgs.srv import GetCartesianPath, GetPositionFK, GetStateValidity
 from rclpy.clock import Clock, ClockType
 from rclpy.action import ActionServer, GoalResponse
+from rclpy.serialization import deserialize_message
 from std_msgs.msg import Bool, Empty, Float64
 from std_srvs.srv import Trigger
 from tf2_ros import TransformException
+from trajectory_msgs.msg import JointTrajectoryPoint
 
-from hsv_overhead_node import ETA_CALIBRATION_MAX_Y, ETA_CALIBRATION_MIN_Y, ETA_LINE_Y
+from hsv_overhead_node import (
+    ETA_CALIBRATION_MAX_Y, ETA_CALIBRATION_MIN_Y, ETA_LINE_Y, ETA_Y_OFFSET, ETA_Y_SCALE,
+)
 from vacuum_pick import (
     CARTON_SIZE, CARTON_SLOTS, INVENTORY_COLORS, SIDE_TRANSFER_TCP_Z, STACK_SLOT_INDICES, TRANSFER_TCP_Z,
-    SUCTION_GAP, await_result, pallet_slot_pose,
+    MOVING_MISS_PREFIX, SUCTION_GAP, UR_JOINTS, await_result, pallet_slot_pose,
 )
 from verify_arm_week1 import ArmTrial, main
 
 BELT_SPEED = 0.10
+FACTORY_STANDBY_SPEEDUP = 1.35
 START_Y = 0.24
 CONTACT_Y = 0.12
 LIFT_START_Y = 0.062
@@ -52,9 +59,10 @@ class MovingPickTrial(ArmTrial):
             raise ValueError(f"Unsupported trial color: {self.color}")
         self.box_name = f"box_{self.color}"
         self.preview = self.mode == "moving_preview"
-        self.factory_trial = self.mode == "factory_moving"
+        self.factory_trial = self.mode in ("factory_moving", "factory_moving_continuous")
+        self.factory_continuous = self.mode == "factory_moving_continuous"
         self.continuous = self.mode == "moving_continuous"
-        self.automatic = self.mode in ("moving_auto", "moving_fallback", "moving_continuous", "factory_moving")
+        self.automatic = self.factory_trial or self.mode in ("moving_auto", "moving_fallback", "moving_continuous")
         self.goal_taken = False
         self.detection = None
         self.detections_by_color = {}
@@ -72,6 +80,14 @@ class MovingPickTrial(ArmTrial):
                 goal_callback=self.accept_moving_goal, callback_group=self.pick_group,
             )
 
+    def run_trajectory(self, stage, trajectory, samples=None):
+        if self.factory_continuous and stage == "moving pick standby":
+            # Gain preparation time without changing the joint positions or
+            # the belt-synchronized descent, contact and lift timings.
+            trajectory = self.shorten_trajectory(trajectory, FACTORY_STANDBY_SPEEDUP)
+            self.get_logger().info(f"{stage}: retimed preparation ×{FACTORY_STANDBY_SPEEDUP:.2f}")
+        return super().run_trajectory(stage, trajectory, samples=samples)
+
     def publish_inventory(self):
         # The bench sort manager owns /inventory and counts verified placements.
         pass
@@ -80,6 +96,7 @@ class MovingPickTrial(ArmTrial):
         color = request.color.lower()
         msg = self.detections_by_color.get(color)
         if (self.goal_taken or self.factory_mode != self.factory_trial or self.fault or color not in INVENTORY_COLORS
+                or msg is None or msg.track_id != request.track_id
                 or request.stop_and_pick or (not (self.sequence or self.factory_trial) and color != self.color)
                 or not any(request.slot_index in row for row in STACK_SLOT_INDICES)
                 or (not self.factory_trial and request.slot_index != 0)
@@ -100,6 +117,15 @@ class MovingPickTrial(ArmTrial):
             self.run_trial(goal)
             response.success = True
             goal.succeed()
+        except InterceptionMiss as error:
+            if self.factory_continuous:
+                # No descent trajectory or vacuum command was sent.
+                response.error = MOVING_MISS_PREFIX + str(error)
+                self.goal_taken = False
+            else:
+                self.fault = True
+                response.error = str(error)
+            goal.abort()
         except (RuntimeError, TransformException, OSError) as error:
             self.fault = True
             response.error = str(error)
@@ -135,7 +161,10 @@ class MovingPickTrial(ArmTrial):
     def send_belt(self):
         if self.factory_trial:
             # The common-world conveyor retains sole command ownership.
-            self.belt_output.publish(Bool(data=self.belt_command > 0))
+            # In continuous factory mode this heartbeat signals arm health
+            # during preparation and between cartons as well as during descent.
+            permit = not self.fault if self.factory_continuous else self.belt_command > 0
+            self.belt_output.publish(Bool(data=permit))
         else:
             self.belt_output.publish(Float64(data=self.belt_command))
 
@@ -242,9 +271,26 @@ class MovingPickTrial(ArmTrial):
                 # schedule the start of the belt-synchronized trajectory.
                 latest_eta = forecast[1]
                 start = self.scheduled_intercept(latest_eta, start_y)
+                if self.factory_continuous and self.color == "green":
+                    # The upstream speed estimate can start the arm early.
+                    # Time the existing trajectory from a fresh position on the
+                    # same track, using the conveyor's synchronized speed.
+                    stamp = seconds(msg.header.stamp)
+                    if not 0 <= sim_now - stamp <= 0.15:
+                        sleep(0.01)
+                        continue
+                    y = ETA_Y_SCALE * msg.position.y + ETA_Y_OFFSET
+                    start = stamp + (y - start_y) / BELT_SPEED
+                    if sim_now >= start:
+                        self.get_logger().info(
+                            f"Green pickup RGB phase: track={track}, y={y:.4f}, "
+                            f"stamp={stamp:.3f}, start={start:.3f}, sim_time={sim_now:.3f}."
+                        )
                 if sim_now >= start:
                     if sim_now - start > 0.10:
-                        raise InterceptionMiss("The planned intersection window was missed.")
+                        raise InterceptionMiss(
+                            f"planned start={start:.3f}s, current={sim_now:.3f}s; intersection window elapsed"
+                        )
                     return latest_eta, start
             sleep(0.01)
         forecast = self.forecast_by_color.get(self.color)
@@ -325,7 +371,7 @@ class MovingPickTrial(ArmTrial):
     def run(self):
         if self.factory_mode != self.factory_trial or self.mode not in (
                 "moving_preview", "moving_pick", "moving_auto", "moving_fallback", "moving_continuous",
-                "factory_moving"):
+                "factory_moving", "factory_moving_continuous"):
             raise RuntimeError("Moving-pick trials require an isolated bench and an explicit trial mode.")
         if self.sequence and not self.continuous:
             raise RuntimeError("The four-color sequence requires continuous conveyor mode.")
@@ -361,6 +407,57 @@ class MovingPickTrial(ArmTrial):
             raise RuntimeError(response.message)
         report.update(placed=True, placed_center=self.carton(self.box_name)[:3])
 
+    def finish_lift_at_saved_start(self, path, clearance):
+        if path.suffix != ".cdr":
+            names = json.loads(path.read_text())["segments"]
+            if not names or any(Path(name).name != name for name in names):
+                raise RuntimeError(f"{path.name}: invalid transfer manifest.")
+            path = path.parent / names[0]
+        saved = deserialize_message(path.read_bytes(), RobotTrajectory).joint_trajectory
+        if (not saved.points or len(saved.joint_names) != len(UR_JOINTS)
+                or set(saved.joint_names) != set(UR_JOINTS)):
+            raise RuntimeError(f"{path.name}: missing or invalid starting joints.")
+        sample = self.joint_sample
+        if sample is None or monotonic() - sample[0] > 1.5:
+            raise RuntimeError("Current joints are unavailable for the moving lift handoff.")
+        actual = dict(zip(UR_JOINTS, sample[1]))
+        start = [actual[name] for name in saved.joint_names]
+        delta = [end - pos for pos, end in zip(start, saved.points[0].positions)]
+        maximum = max(map(abs, delta))
+        if maximum <= 0.04:
+            return
+        if not math.isfinite(maximum) or maximum > 0.50:
+            raise RuntimeError(f"Moving lift handoff requires {maximum:.3f} rad (limit 0.50 rad).")
+
+        # Blend directly into the exact recorded joint position. Check every
+        # sampled position with the carton attached before commanding the arm.
+        joints = RobotTrajectory().joint_trajectory
+        joints.joint_names = list(saved.joint_names)
+        validity = GetStateValidity.Request(group_name="ur_manipulator")
+        validity.robot_state.is_diff = True
+        validity.robot_state.joint_state.name = list(saved.joint_names)
+        fk = GetPositionFK.Request(fk_link_names=["gripper_tcp"])
+        fk.header.frame_id = "world"
+        duration = max(1.0, maximum * 4.0)
+        steps = math.ceil(maximum / 0.012) * 2
+        for index in range(steps + 1):
+            t = index / steps
+            fraction = t * t * (3.0 - 2.0 * t)
+            positions = [pos + fraction * change for pos, change in zip(start, delta)]
+            validity.robot_state.joint_state.position = positions
+            fk.robot_state = validity.robot_state
+            if not await_result(self.state_validity.call_async(validity), 2.0).valid:
+                raise RuntimeError("Moving lift handoff would collide with the current scene.")
+            pose = await_result(self.fk.call_async(fk), 2.0)
+            if (pose.error_code.val != 1 or not pose.pose_stamped
+                    or pose.pose_stamped[0].pose.position.z < clearance - 0.012):
+                raise RuntimeError("Moving lift handoff would leave the transfer clearance.")
+            sec, nsec = divmod(round(t * duration * 1e9), 10**9)
+            joints.points.append(JointTrajectoryPoint(
+                positions=positions, time_from_start=Duration(sec=sec, nanosec=nsec)))
+        self.get_logger().info(f"moving lift handoff: matching saved start, correction {maximum:.3f} rad")
+        self.run_trajectory("moving lift handoff", RobotTrajectory(joint_trajectory=joints))
+
     def run_trial(self, goal=None):
         report = {"color": self.color, "preview": self.preview, "success": False, "placed": False}
         with self.report.open("a" if self.sequence or self.factory_trial else "x") as stream:
@@ -378,6 +475,7 @@ class MovingPickTrial(ArmTrial):
                     if len(names) != 1:
                         raise RuntimeError("Expected one matching carton on the common belt.")
                     self.box_name = names[0]
+                    self.fixed_transfer_file(self.color, layer, column)
                 report.update(carton=self.box_name, layer=layer, column=column)
                 self.wait_for(lambda: self.cartons is not None and self.joint_sample is not None
                               and self.execute.server_is_ready() and self.fk.service_is_ready()
@@ -411,9 +509,12 @@ class MovingPickTrial(ArmTrial):
                     self.wait_for(lambda: self.belt is not None
                                   and abs(self.belt[1] - BELT_SPEED) <= 0.005,
                                   "The manager or conveyor did not grant moving permission.", timeout=3)
+                report["intercept_ready_sim_time"] = self.now()
                 try:
                     eta, start = self.intercept_start(msg.track_id, start_y)
                 except RuntimeError as error:
+                    if self.factory_continuous:
+                        raise
                     if self.factory_trial:
                         # A recovery is safe only before execution, for the same carton.
                         if not isinstance(error, InterceptionMiss):
@@ -450,6 +551,10 @@ class MovingPickTrial(ArmTrial):
                     # height before running the same color-specific transfer.
                     if abs(self.tcp().translation.z - transfer_z) > 0.005:
                         self.vertical("match approved clearance", transfer_z)
+                    if self.factory_trial:
+                        saved_path = self.fixed_transfer_file(self.color, layer, column)
+                        if saved_path:
+                            self.finish_lift_at_saved_start(saved_path, transfer_z)
                     self.place_attached_carton(
                         self.box_name.removeprefix("box_"), self.color, layer, column, transfer_z, goal,
                     )
@@ -469,7 +574,9 @@ class MovingPickTrial(ArmTrial):
                 if not (self.continuous and (report["success"] or report.get("pass_through"))):
                     self.belt_command = 0.0
                 self.send_belt()
-                report["belt_command_at_result_mps"] = self.belt_command
+                report["belt_command_at_result_mps"] = (
+                    self.belt[1] if self.factory_continuous and self.belt is not None else self.belt_command
+                )
                 self.busy = False
                 self.write_result(stream, report)
 

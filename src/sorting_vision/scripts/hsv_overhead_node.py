@@ -128,6 +128,11 @@ class OverheadVision(Node):
             if BoxDetection is not None else None
         )
         self.debug = self.create_publisher(Image, "/vision/debug_image", qos_profile_sensor_data)
+        self.preview = self.create_publisher(Image, "/vision/gui_preview", qos_profile_sensor_data)
+        paired = self.declare_parameter("publish_inspection_image", False).value
+        self.inspection_image = (
+            self.create_publisher(Image, "/vision/inspection_image", 4) if paired else None
+        )
 
     def read_intrinsics(self, info):
         if info.k[0] > 0 and info.k[4] > 0:
@@ -305,11 +310,9 @@ class OverheadVision(Node):
                        if BELT_X_MIN <= detection["position"]["x"] <= BELT_X_MAX]
         detections = [detection for detection, _ in results]
         self.track(detections, stamp)
-        for detection, corners in results:
-            cv2.polylines(image, [corners.astype(np.int32)], True, (255, 255, 255), 2)
-            center = tuple(round(value) for value in detection["center_px"])
-            label = f"{detection['color']} #{detection['track_id']}"
-            cv2.putText(image, label, center, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+        if self.inspection_image is not None and detections:
+            # Forward the original, unannotated frame that produced these tracks.
+            self.inspection_image.publish(message)
         if self.shared_output is not None:
             self.publish_shared_detections(detections, timestamp)
         # Preserve the original bench topic for local inspection and scripts.
@@ -318,9 +321,25 @@ class OverheadVision(Node):
             "stamp": {"sec": timestamp.sec, "nanosec": timestamp.nanosec},
             "detections": detections,
         })))
-        debug_image = self.bridge.cv2_to_imgmsg(image, encoding="bgr8")
-        debug_image.header = message.header
-        self.debug.publish(debug_image)
+        debug_requested = self.debug.get_subscription_count() > 0
+        preview_requested = self.preview.get_subscription_count() > 0
+        if not (debug_requested or preview_requested):
+            return
+        for detection, corners in results:
+            cv2.polylines(image, [corners.astype(np.int32)], True, (255, 255, 255), 2)
+            center = tuple(round(value) for value in detection["center_px"])
+            label = f"{detection['color']} #{detection['track_id']}"
+            cv2.putText(image, label, center, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+        if debug_requested:
+            debug_image = self.bridge.cv2_to_imgmsg(image, encoding="bgr8")
+            debug_image.header = message.header
+            self.debug.publish(debug_image)
+        if preview_requested:
+            # Preserve the tracking overlay while reducing the GUI payload.
+            preview = cv2.resize(image, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            preview_image = self.bridge.cv2_to_imgmsg(preview, encoding="bgr8")
+            preview_image.header = message.header
+            self.preview.publish(preview_image)
 
 
 def main():

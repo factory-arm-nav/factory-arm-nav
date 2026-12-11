@@ -15,15 +15,15 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory
-from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, MotionPlanRequest, PlanningSceneComponents, PositionConstraint
-from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPlanningScene, GetPositionFK, GetPositionIK
+from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, MotionPlanRequest, PlanningSceneComponents, PositionConstraint, RobotTrajectory
+from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPlanningScene, GetPositionFK, GetPositionIK, GetStateValidity
 from rclpy.action import ActionClient, ActionServer, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-from rclpy.serialization import serialize_message
+from rclpy.serialization import deserialize_message, serialize_message
 from ros_gz_interfaces.msg import LogicalCameraImage
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
@@ -50,6 +50,9 @@ CARTON_SLOTS = {
 }
 STACK_SLOT_INDICES = ((0, 1, 2, 3), (6, 7, 8, 9))
 GREEN_FIRST_TRANSFER_LIMIT = 2.10
+# The short reference transfer samples are below 0.7 rad of wrist_3 travel.
+MAX_TRANSFER_WRIST_TRAVEL = 1.0
+MOVING_MISS_PREFIX = "MOVING_MISS_BEFORE_DESCENT: "
 
 
 def pallet_slot_pose(color, column, pallets=PALLETS, spacing=0.155):
@@ -115,7 +118,18 @@ class VacuumPick(Node):
         self.arm_speed = self.declare_parameter("arm_speed", 0.42).value
         if not 0.05 <= self.arm_speed <= 0.42:
             raise ValueError("arm_speed must be between 0.05 and 0.42.")
+        self.stopped_pick_speedup = self.declare_parameter("stopped_pick_speedup", 1.0).value
+        if not 1.0 <= self.stopped_pick_speedup <= 2.0:
+            raise ValueError("stopped_pick_speedup must be between 1.0 and 2.0.")
+        self.retime_stopped_pick = False
         self.factory_mode = self.declare_parameter("factory_mode", False).value
+        transfer_dir = self.declare_parameter("fixed_transfer_dir", "").value
+        self.fixed_transfer_dir = Path(transfer_dir) if transfer_dir else None
+        capture_dir = os.environ.get("SORTING_TRANSFER_CAPTURE_DIR")
+        self.transfer_capture_dir = Path(capture_dir) if capture_dir else None
+        self.transfer_capture = None
+        if self.fixed_transfer_dir is not None and not self.factory_mode:
+            raise ValueError("Fixed transfer recordings require their factory world.")
         self.suction_capacity_n = self.declare_parameter("suction_capacity_n", 0.0).value
         pressure_kpa = self.declare_parameter("suction_pressure_kpa", 0.0).value
         area_cm2 = self.declare_parameter("suction_effective_area_cm2", 0.0).value
@@ -191,6 +205,8 @@ class VacuumPick(Node):
         self.ik = self.create_client(GetPositionIK, "/compute_ik")
         self.fk = self.create_client(GetPositionFK, "/compute_fk")
         self.cartesian = self.create_client(GetCartesianPath, "/compute_cartesian_path")
+        if self.fixed_transfer_dir is not None:
+            self.state_validity = self.create_client(GetStateValidity, "/check_state_validity")
         self.tf = Buffer()
         self.tf_listener = TransformListener(self.tf, self)
         self.execute = ActionClient(self, ExecuteTrajectory, "/execute_trajectory")
@@ -363,7 +379,7 @@ class VacuumPick(Node):
             for name in UR_JOINTS
         ])
 
-    def nearby_joint_goals(self, x, y, z, yaw):
+    def nearby_joint_goals(self, x, y, z, yaw, wrist_limit=None):
         sample = self.joint_sample
         if sample is None or monotonic() - sample[0] > 1.5:
             return []
@@ -376,6 +392,9 @@ class VacuumPick(Node):
                 state = result.solution.joint_state
                 joints = dict(zip(state.name, state.position))
                 if all(name in joints for name in UR_JOINTS):
+                    if (wrist_limit is not None
+                            and abs(joints["wrist_3_joint"] - seed[UR_JOINTS.index("wrist_3_joint")]) > wrist_limit):
+                        continue
                     # Compare actual controller angles. Wrapping the difference
                     # would hide a full wrist revolution in a joint goal.
                     distance = math.dist(seed, tuple(joints[name] for name in UR_JOINTS))
@@ -396,17 +415,23 @@ class VacuumPick(Node):
         return tool_yaw + math.remainder(math.copysign(math.pi / 2, side_y) - start_angle, math.tau)
 
     def move(self, stage, x, y, z, yaw, keep_above=False, front_pick=False, descent_z=None,
-             prefer_nearby_ik=False, stop_on_tracking_error=False):
+             prefer_nearby_ik=False, stop_on_tracking_error=False, short_wrist_target=None,
+             constrain_wrist_search=True):
         self.get_logger().info(stage)
         preferred = self.front_pick_goal(x, y, z, yaw, startup=stage == STARTUP_STAGE) if front_pick else None
         goals = [preferred] if preferred is not None else [
             goal_constraints(x, y, z, yaw), goal_constraints(x, y, z, yaw + math.pi),
         ]
         if prefer_nearby_ik:
-            for joint_goal in self.nearby_joint_goals(x, y, z, yaw):
+            wrist_limit = short_wrist_target
+            if wrist_limit is None and "transfer" in stage:
+                wrist_limit = MAX_TRANSFER_WRIST_TRAVEL
+            for joint_goal in self.nearby_joint_goals(x, y, z, yaw, wrist_limit):
                 try:
                     self.plan_and_move(stage, [joint_goal], self.arm_speed, keep_above,
-                                       descent_z, single_attempt=True)
+                                       descent_z, single_attempt=True,
+                                       short_wrist_target=short_wrist_target,
+                                       constrain_wrist_search=constrain_wrist_search)
                 except MotionPlanningError:
                     continue
                 except TrajectoryTrackingError:
@@ -417,15 +442,20 @@ class VacuumPick(Node):
                 self.get_logger().info(f"{stage}: used nearby joint goal")
                 return
         try:
-            self.plan_and_move(stage, goals, self.arm_speed, keep_above, descent_z)
+            self.plan_and_move(stage, goals, self.arm_speed, keep_above, descent_z,
+                               short_wrist_target=short_wrist_target,
+                               constrain_wrist_search=constrain_wrist_search)
         except TrajectoryTrackingError:
             if stop_on_tracking_error:
                 raise
             # Replan from the measured pose at a lower speed after a controller abort.
             self.get_logger().warning(f"{stage}: replanning at lower speed.")
-            self.plan_and_move(stage, goals, min(0.13, self.arm_speed), keep_above, descent_z)
+            self.plan_and_move(stage, goals, min(0.13, self.arm_speed), keep_above, descent_z,
+                               short_wrist_target=short_wrist_target,
+                               constrain_wrist_search=constrain_wrist_search)
 
-    def plan_and_move(self, stage, goals, speed, keep_above, descent_z, single_attempt=False):
+    def plan_and_move(self, stage, goals, speed, keep_above, descent_z, single_attempt=False,
+                      short_wrist_target=None, constrain_wrist_search=True):
         request = GetMotionPlan.Request()
         request.motion_plan_request = MotionPlanRequest(
             group_name="ur_manipulator", allowed_planning_time=5.0, num_planning_attempts=3,
@@ -448,10 +478,26 @@ class VacuumPick(Node):
             height.constraint_region.primitive_poses = [ceiling]
             request.motion_plan_request.path_constraints = Constraints(position_constraints=[height])
 
+        wrist_limit = MAX_TRANSFER_WRIST_TRAVEL if short_wrist_target is None else short_wrist_target
+        if "transfer" in stage and constrain_wrist_search:
+            sample = self.joint_sample
+            if sample is None or monotonic() - sample[0] > 1.5:
+                raise MotionPlanningError(f"{stage}: current wrist angle unavailable.")
+            # Bound the planner's search around the measured wrist angle.
+            # The cumulative check below still rejects repeated backtracking.
+            wrist = JointConstraint(
+                joint_name="wrist_3_joint",
+                position=sample[1][UR_JOINTS.index("wrist_3_joint")],
+                tolerance_above=wrist_limit, tolerance_below=wrist_limit, weight=1.0,
+            )
+            request.motion_plan_request.path_constraints.joint_constraints.append(wrist)
+
         # OMPL can resolve equivalent tool orientations using very different
         # joint paths. Prefer less actual joint travel, including full wrist
         # turns, while keeping the same collision and height constraints.
         candidates = []
+        rejected_wrist = 0
+        rejected_descent = 0
         startup = stage == STARTUP_STAGE
         for _ in range(1 if single_attempt else (4 if descent_z is not None else 3)):
             if startup:
@@ -461,16 +507,32 @@ class VacuumPick(Node):
             if startup:
                 self.get_logger().info(f"UR10e startup: motion planner returned {plan.error_code.val}.")
             if plan.error_code.val == 1 and plan.trajectory.joint_trajectory.points:
+                # Retry a plan to the same waypoint if it would exceed the
+                # existing cumulative wrist limit. The execution guard remains.
+                if "transfer" in stage and not self.transfer_wrist_allowed(plan.trajectory, wrist_limit):
+                    rejected_wrist += 1
+                    self.get_logger().info(
+                        f"{stage}: skipping wrist travel {self.wrist_travel(plan.trajectory):.3f} rad "
+                        f"(limit {wrist_limit:.2f} rad)")
+                    continue
                 if descent_z is not None and not self.can_descend(plan.trajectory, descent_z):
+                    rejected_descent += 1
                     self.get_logger().info(f"{stage}: skipping endpoint without a straight descent")
                     continue
+                if short_wrist_target is not None:
+                    # The fallback has a checked short-wrist plan to the
+                    # same waypoint. Avoid waiting for a second OMPL sample.
+                    candidates = [plan]
+                    self.get_logger().info(f"{stage}: short wrist plan ready")
+                    break
                 candidates.append(plan)
                 if len(candidates) == 2:
                     break
         if not candidates:
-            if descent_z is not None:
-                raise MotionPlanningError(f"{stage}: no transfer endpoint supports straight descent.")
-            raise MotionPlanningError(f"{stage}: MoveIt planning code {plan.error_code.val}")
+            filters = f"wrist rejections={rejected_wrist}, descent rejections={rejected_descent}"
+            raise MotionPlanningError(
+                f"{stage}: no acceptable plan (last MoveIt code {plan.error_code.val}; {filters})."
+            )
         selected = min(candidates, key=lambda candidate: self.joint_travel(candidate.trajectory))
         if len(candidates) == 2:
             scores = ", ".join(f"{self.joint_travel(item.trajectory):.2f}" for item in candidates)
@@ -532,7 +594,8 @@ class VacuumPick(Node):
         waypoint.position.z = tcp_z - 0.070 * (1 - 2 * (q.x*q.x + q.y*q.y))
         try:
             self.cartesian_plan("transfer descent check", waypoint, fk.robot_state)
-        except CartesianPlanningError:
+        except CartesianPlanningError as error:
+            self.get_logger().info(str(error))
             return False
         return True
 
@@ -567,7 +630,7 @@ class VacuumPick(Node):
         self.run_trajectory(stage, self.cartesian_plan(stage, waypoint))
 
     def straight_transfer(self, stage, x, y, z, yaw, allow_half_turn=True,
-                          descent_z=None, max_travel=None):
+                          descent_z=None, max_travel=None, wrist_limit=MAX_TRANSFER_WRIST_TRAVEL):
         # Keep the clearance height and evaluate both equivalent cup
         # directions by joint travel, even if one turns the tool farther.
         try:
@@ -584,6 +647,8 @@ class VacuumPick(Node):
                 path = self.cartesian_plan(stage, waypoint)
             except CartesianPlanningError as error:
                 self.get_logger().info(str(error))
+                continue
+            if not self.transfer_wrist_allowed(path, wrist_limit):
                 continue
             if max_travel is not None and self.joint_travel(path) > max_travel:
                 continue
@@ -618,8 +683,30 @@ class VacuumPick(Node):
         request.start_state.is_diff = True
         plan = await_result(self.cartesian.call_async(request), 9.0)
         if plan.error_code.val != 1 or plan.fraction < 0.999:
+            if self.audit_scene is not None and stage in ("transfer descent check", "lower above pallet", "place"):
+                self.audit_descent_failure(stage, request, plan)
             raise CartesianPlanningError(f"{stage}: Cartesian path fraction {plan.fraction:.2f}, code {plan.error_code.val}.")
         return plan.solution
+
+    def audit_descent_failure(self, stage, request, plan):
+        # Save the exact planning inputs for inspection without moving the arm.
+        try:
+            query = GetPlanningScene.Request()
+            flags = PlanningSceneComponents
+            query.components.components = (
+                flags.ROBOT_STATE | flags.ROBOT_STATE_ATTACHED_OBJECTS | flags.WORLD_OBJECT_GEOMETRY
+                | flags.TRANSFORMS | flags.ALLOWED_COLLISION_MATRIX | flags.LINK_PADDING_AND_SCALING
+            )
+            scene = await_result(self.audit_scene.call_async(query), 2.0).scene
+            self.audit_dir.mkdir(parents=True, exist_ok=True)
+            snapshot = Path(mkdtemp(prefix="descent-", dir=self.audit_dir))
+            (snapshot / "stage.txt").write_text(f"{stage}\nfraction={plan.fraction:.6f}\n")
+            (snapshot / "request.cdr").write_bytes(serialize_message(request))
+            (snapshot / "response.cdr").write_bytes(serialize_message(plan))
+            (snapshot / "scene.cdr").write_bytes(serialize_message(scene))
+            self.get_logger().info(f"{stage}: recorded incomplete descent at {snapshot}")
+        except (OSError, RuntimeError) as error:
+            self.get_logger().warning(f"{stage}: could not record descent audit: {error}")
 
     @staticmethod
     def wrist_travel(trajectory):
@@ -628,10 +715,133 @@ class VacuumPick(Node):
         return sum(abs(a.positions[wrist] - b.positions[wrist])
                    for a, b in zip(joints.points, joints.points[1:]))
 
+    def fixed_transfer_file(self, color, layer, column):
+        if self.fixed_transfer_dir is None:
+            return None
+        path = self.fixed_transfer_dir / f"{color}_l{layer}_c{column}.cdr"
+        if path.is_file():
+            return path
+        segments = path.with_suffix(".segments.json")
+        if segments.is_file():
+            return segments
+        if self.transfer_capture_dir is None:
+            raise RuntimeError(f"No saved transfer for {color} layer={layer} column={column}.")
+
+    def save_transfer_capture(self, color, layer, column, segments):
+        stem = f"{color}_l{layer}_c{column}"
+        directory = self.transfer_capture_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        files = []
+        for index, data in enumerate(segments):
+            path = directory / f"{stem}.segment{index}.cdr"
+            path.write_bytes(data)
+            files.append(path.name)
+        manifest = directory / f"{stem}.segments.json"
+        temporary = manifest.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"segments": files}, indent=2) + "\n")
+        temporary.replace(manifest)
+
+    def replay_transfer_path(self, path, x, y, z, color=None, final_wrist_limit=0.12):
+        if path.suffix == ".cdr":
+            if color == "red":
+                self.check_recorded_wrist_limit(path, final_wrist_limit)
+            self.replay_fixed_transfer(path, x, y, z)
+            return
+        names = json.loads(path.read_text())["segments"]
+        if not names or any(Path(name).name != name for name in names):
+            raise RuntimeError(f"{path.name}: invalid transfer manifest.")
+        if color == "red":
+            # Reject the whole saved routine before starting its side move.
+            for index, name in enumerate(names):
+                limit = final_wrist_limit if index == len(names) - 1 else 0.11
+                self.check_recorded_wrist_limit(path.parent / name, limit)
+        for index, name in enumerate(names):
+            endpoint = (x, y, z) if index == len(names) - 1 else (None, None, None)
+            self.replay_fixed_transfer(path.parent / name, *endpoint)
+
+    def check_recorded_wrist_limit(self, path, limit):
+        trajectory = deserialize_message(path.read_bytes(), RobotTrajectory)
+        if not self.transfer_wrist_allowed(trajectory, limit):
+            raise RuntimeError(
+                f"{path.name}: wrist travel {self.wrist_travel(trajectory):.3f} rad "
+                f"exceeds the {limit:.2f} rad limit.")
+
+    def replay_fixed_transfer(self, path, x, y, z):
+        trajectory = deserialize_message(path.read_bytes(), RobotTrajectory)
+        joints = trajectory.joint_trajectory
+        if set(joints.joint_names) != set(UR_JOINTS) or len(joints.joint_names) != len(UR_JOINTS):
+            raise RuntimeError(f"{path.name}: unexpected joint names.")
+        if not joints.points or not self.transfer_wrist_allowed(trajectory):
+            raise RuntimeError(f"{path.name}: invalid or excessive wrist travel.")
+        sample = self.joint_sample
+        if sample is None or monotonic() - sample[0] > 1.5:
+            raise RuntimeError("Current joints are unavailable for fixed transfer.")
+        actual = dict(zip(UR_JOINTS, sample[1]))
+        start = [actual[name] for name in joints.joint_names]
+        start_error = max(abs(a - b) for a, b in zip(start, joints.points[0].positions))
+        if start_error > 0.04:
+            raise RuntimeError(f"{path.name}: saved start differs by {start_error:.3f} rad.")
+
+        # Check the existing recording in the live scene without asking
+        # MoveIt to solve a replacement trajectory.
+        fk = GetPositionFK.Request()
+        fk.header.frame_id = "world"
+        fk.fk_link_names = ["gripper_tcp"]
+        fk.robot_state.is_diff = True
+        fk.robot_state.joint_state.name = list(joints.joint_names)
+        fk.robot_state.joint_state.position = list(joints.points[-1].positions)
+        end = await_result(self.fk.call_async(fk), 5.0)
+        if end.error_code.val != 1 or not end.pose_stamped:
+            raise RuntimeError("Fixed transfer endpoint could not be checked.")
+        target = end.pose_stamped[0].pose.position
+        if x is not None and math.dist((x, y, z), (target.x, target.y, target.z)) > 0.018:
+            raise RuntimeError(f"{path.name}: saved endpoint differs from this pallet slot.")
+
+        request = GetStateValidity.Request(group_name="ur_manipulator")
+        request.robot_state.is_diff = True
+        request.robot_state.joint_state.name = list(joints.joint_names)
+        for point in joints.points:
+            request.robot_state.joint_state.position = list(point.positions)
+            result = await_result(self.state_validity.call_async(request), 2.0)
+            if not result.valid:
+                raise RuntimeError(f"{path.name}: a saved waypoint is invalid in the current scene.")
+        self.get_logger().info(f"fixed transfer: replaying {path.name}, start error {start_error:.3f} rad")
+        self.run_trajectory("fixed transfer", trajectory)
+
+    def transfer_wrist_allowed(self, trajectory, limit=MAX_TRANSFER_WRIST_TRAVEL):
+        travel = self.wrist_travel(trajectory)
+        return math.isfinite(travel) and travel <= limit
+
+    @staticmethod
+    def shorten_trajectory(trajectory, factor):
+        # A uniform change to time preserves the joint positions and interpolated path.
+        timed = deepcopy(trajectory)
+        for point in timed.joint_trajectory.points:
+            stamp = point.time_from_start
+            ns = round((stamp.sec * 10**9 + stamp.nanosec) / factor)
+            stamp.sec, stamp.nanosec = divmod(ns, 10**9)
+            point.velocities = [value * factor for value in point.velocities]
+            point.accelerations = [value * factor**2 for value in point.accelerations]
+        return timed
+
     def run_trajectory(self, stage, trajectory, samples=None):
         startup = stage == STARTUP_STAGE
         if "transfer" in stage:
-            self.get_logger().info(f"{stage}: planned wrist_3 travel {self.wrist_travel(trajectory):.2f} rad")
+            # Check the full path before submitting it. Endpoint angles alone
+            # can hide an outward turn followed by a return to the same angle.
+            travel = self.wrist_travel(trajectory)
+            self.get_logger().info(f"{stage}: planned wrist_3 travel {travel:.2f} rad")
+            if not math.isfinite(travel) or travel > MAX_TRANSFER_WRIST_TRAVEL:
+                raise RuntimeError(
+                    f"{stage}: blocked before execution: wrist_3 travels {travel:.2f} rad "
+                    f"(limit {MAX_TRANSFER_WRIST_TRAVEL:.2f} rad)."
+                )
+        if self.retime_stopped_pick and self.stopped_pick_speedup > 1.0:
+            # These plans use at most 0.42 velocity and 0.30 acceleration scaling.
+            # Acceleration scales with the square of the execution speed.
+            factor = min(self.stopped_pick_speedup, 1.0 / 0.42, math.sqrt(1.0 / 0.30))
+            trajectory = self.shorten_trajectory(trajectory, factor)
+            self.get_logger().info(f"{stage}: retimed stopped-pick trajectory ×{factor:.2f}")
         goal = await_result(self.execute.send_goal_async(
             ExecuteTrajectory.Goal(trajectory=trajectory),
         ), 5.0, "startup trajectory acceptance" if startup else "ROS response")
@@ -656,6 +866,8 @@ class VacuumPick(Node):
             raise TrajectoryTrackingError(f"{stage}: simulated controller aborted execution.")
         if result.result.error_code.val != 1:
             raise RuntimeError(f"{stage}: execution code {result.result.error_code.val}")
+        if self.transfer_capture is not None and "transfer" in stage:
+            self.transfer_capture.append(serialize_message(trajectory))
 
     def record_tcp_sample(self, samples):
         try:
@@ -940,6 +1152,7 @@ class VacuumPick(Node):
                     raise RuntimeError("Fallback station carton differs from the moving target.")
             elif self.factory_mode and goal is not None:
                 layer, column = divmod(goal.request.slot_index, 6)
+            self.fixed_transfer_file(color, layer, column)
             support_number = column + 1
             support_slot = color if support_number == 1 else f"{color}_{support_number}"
             if layer:
@@ -965,6 +1178,7 @@ class VacuumPick(Node):
         self.arm_clear.publish(Bool(data=False))
         px, _, _ = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
         started = monotonic()
+        self.retime_stopped_pick = not preview and placement is None
         rear_pallet = self.pallets[color][0] < 0.0
         transfer_z = TRANSFER_TCP_Z if rear_pallet and abs(px) <= 0.85 else SIDE_TRANSFER_TCP_Z
         # Keep the belt stopped for the entire transfer. Each
@@ -1001,20 +1215,38 @@ class VacuumPick(Node):
             response.message = str(error)
             self.get_logger().error(response.message)
         finally:
+            self.retime_stopped_pick = False
             self.busy = False
             self.publish_inventory()
         return response
 
 
     def place_attached_carton(self, slot, color, layer, column, transfer_z, goal=None):
+        # A rear pallet may require multiple recorded moves. Publish its
+        # manifest only after the entire placement succeeds.
+        capture = (self.transfer_capture_dir is not None
+                   and self.fixed_transfer_file(color, layer, column) is None)
+        self.transfer_capture = [] if capture else None
+        try:
+            self._place_attached_carton(slot, color, layer, column, transfer_z, goal)
+            if self.transfer_capture:
+                self.save_transfer_capture(color, layer, column, self.transfer_capture)
+        finally:
+            self.transfer_capture = None
+
+    def _place_attached_carton(self, slot, color, layer, column, transfer_z, goal):
         # Both pickup modes use the transfer rules from sorting_32_smooth_final.mp4.
         px, py, place_yaw = pallet_slot_pose(color, column, self.pallets, self.slot_spacing)
         rear_pallet = self.pallets[color][0] < 0.0
         place_z = PLACE_TCP_Z + layer * CARTON_SIZE[2]
         pallet_approach_z = PALLET_APPROACH_Z + layer * CARTON_SIZE[2]
         self.feedback(goal, "MOVE")
+        fixed_path = self.fixed_transfer_file(color, layer, column)
+        # Red 3 uses the successful reference's short side transfer and
+        # the recorded 0.40 rad final turn (reported to two decimal places).
+        final_wrist_limit = {"red_2": MAX_TRANSFER_WRIST_TRAVEL, "red_3": 0.405}.get(slot, 0.12)
         max_travel = {"red_5": 3.0, "green": GREEN_FIRST_TRANSFER_LIMIT}.get(slot)
-        if rear_pallet:
+        if rear_pallet and fixed_path is None:
             # Preserve the assigned side and clearance on the way behind the arm.
             side_y = math.copysign(0.58, self.pallets[color][1])
             side_yaw = self.rear_waypoint_yaw(side_y, place_yaw)
@@ -1027,22 +1259,35 @@ class VacuumPick(Node):
             else:
                 self.move("transfer around arm", 0.0, side_y, TRANSFER_TCP_Z,
                           side_yaw, keep_above=True, prefer_nearby_ik=True,
-                          stop_on_tracking_error=True)
-        if max_travel is not None:
+                          stop_on_tracking_error=True,
+                          short_wrist_target=0.11 if color == "red" else None,
+                          constrain_wrist_search=slot != "red_3")
+        if fixed_path:
+            target_z = transfer_z - 0.03 if slot in ("red_5", "green") else transfer_z
+            self.replay_transfer_path(fixed_path, px, py, target_z, color, final_wrist_limit)
+        elif max_travel is not None:
             # These two cartons require the approved straight transfer.
             # Abort with the carton attached if its checks fail.
             if not self.straight_transfer(
                 f"{color} short transfer", px, py, transfer_z - 0.03, place_yaw,
                 descent_z=pallet_approach_z, max_travel=max_travel,
+                wrist_limit=0.12 if color == "red" else MAX_TRANSFER_WRIST_TRAVEL,
             ):
                 raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
         elif color == "yellow":
             if not self.straight_transfer("yellow transfer", px, py, transfer_z, place_yaw):
                 raise RuntimeError(f"{slot}: approved straight transfer unavailable.")
         else:
+            # The blue third slot has previously accepted a transfer whose
+            # endpoint could not continue into the vertical placement.
+            check_descent = color in ("red", "green") or (color == "blue" and layer == 0 and column == 2)
             self.move("transfer", px, py, transfer_z, place_yaw, keep_above=True,
-                      descent_z=pallet_approach_z if color == "green" else None,
-                      prefer_nearby_ik=True, stop_on_tracking_error=True)
+                      descent_z=pallet_approach_z if check_descent else None,
+                      prefer_nearby_ik=True, stop_on_tracking_error=True,
+                      short_wrist_target=final_wrist_limit if color == "red" else None,
+                      # Match the successful red 3 reference's height-only
+                      # search. The same execution wrist cap still applies.
+                      constrain_wrist_search=slot != "red_3")
         self.vertical("lower above pallet", pallet_approach_z)
         self.feedback(goal, "PLACE")
         self.vertical("place", place_z)
