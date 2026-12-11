@@ -25,6 +25,7 @@ backend 파라미터
 import collections
 import json
 import math
+import re
 import threading
 import time
 from datetime import datetime
@@ -45,13 +46,34 @@ from tf2_ros import Buffer, TransformListener
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
 FETCH = '/forklift/fetch_zone'
 COLORS = ['BLUE', 'RED', 'GREEN', 'YELLOW']          # Inventory·Interlock 순서
+# 수량 지정("3개만", "두 상자", "몇 개만", "반만")과 색 없는 전부("다", "모두")
+QUANTITY = re.compile(r'(\d+|한|두|세|네|다섯|여섯|몇)\s*(개|상자|박스)|반만|절반|일부')
+ALL_WORDS = re.compile(r'전부|모두|모든|다\s*(반출|출고|옮|가져|빼)|싹')
 COLOR_KR = {'BLUE': '파랑', 'RED': '빨강', 'GREEN': '초록', 'YELLOW': '노랑'}
-KR_COLOR = {v: k for k, v in COLOR_KR.items()}
+# 질문에 나올 수 있는 색 말 ("노란 상자"처럼 활용된 말 포함)
+COLOR_WORDS = {'파랑': 'BLUE', '파란': 'BLUE', '빨강': 'RED', '빨간': 'RED', '초록': 'GREEN', '녹색': 'GREEN',
+               '노랑': 'YELLOW', '노란': 'YELLOW'}
 STAGE_KR = {'TO_ZONE': '구역으로 이동', 'ALIGN': '정렬·포크 넣기', 'LIFT': '들기', 'LEAVE_ZONE': '구역 빠져나오기',
             'TO_OUTBOUND': '출고장으로 이동', 'DROP': '내려놓기', 'RETURN': '대기점으로 복귀',
             'PAUSED_SAFETY': '안전 정지 — 기다리는 중'}
 LEVEL_KR = {0: '정보', 1: '주의', 2: '위험'}
 ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING)
+
+
+
+def fetch_rule(question, color):
+    """반출 요청이 D-105(색 하나, 팔레트 전체)에 맞는지. 어긋나면 이유, 맞으면 ''."""
+    said = {COLOR_WORDS[k] for k in COLOR_WORDS if k in question}
+    if len(said) > 1:
+        return f'색이 {len(said)}개({", ".join(COLOR_KR[c] for c in COLORS if c in said)}) — 한 번에 한 색만 반출함'
+    if said and color not in said:
+        return f'질문에 나온 색({COLOR_KR[said.pop()]})과 다른 색을 제안하려 함'
+    if QUANTITY.search(question):
+        return '수량을 지정함 — 지게차는 팔레트를 통째로 옮기므로 일부만 꺼낼 수 없음'
+    if not said and ALL_WORDS.search(question):
+        return '색을 정하지 않고 전부 반출하라고 함 — 한 색씩만 됨'
+    return ''
+
 
 SYSTEM_PROMPT = """너는 공장 시뮬레이션의 자율주행 지게차 에이전트다. 관제 담당자의 질문에 도구로 사실을 확인하고 한국어로 답한다.
 
@@ -66,7 +88,11 @@ TO_ZONE(구역으로 이동) → ALIGN(정렬·포크 넣기) → LIFT(들기) �
 2. 거리·시간·개수 같은 숫자는 도구 결과에 있는 값만 쓴다.
 3. 화면(카메라)으로 확인해야 하는 질문만 ask_camera를 쓴다. 몇 초 걸린다.
 4. 너는 지게차를 직접 움직일 수 없다. 반출을 하자는 요청이면 propose_fetch로 제안만 하고, 관제 화면에서 [승인·실행]을 눌러야 시작된다고 안내한다.
-   정지·이동·비상정지 해제 같은 다른 조작 요청은 관제 화면의 버튼을 쓰라고 안내한다.
+   반출은 "색 하나의 팔레트 전체"만 된다. 수량 지정(3개만), 색 두 개 이상, 전부 다 같은 요청이면 propose_fetch를 부르지 말고,
+   지게차는 팔레트를 통째로 옮겨서 안 된다고 설명한 뒤 어느 색부터 할지 물어본다.
+   다른 조작 요청은 못 한다고 하고, 실제로 있는 버튼만 안내한다: 관제 화면의 [비상정지](다시 누르면 해제), 조종 탭의 목적지 버튼·[대기점]·
+   [멈춤 (주행·반출 취소)]·[반출 취소]. 분류 시작·정지·수량은 분류 업무 화면에서 한다.
+   포크 조작·속도 변경·제자리 회전 버튼은 없으니 있다고 말하지 않는다.
 5. 안전 정지 판단은 안전 모니터(카메라 자세추정·라이다)와 비상정지가 한다. 너의 판단으로 안전하다고 단정하지 않는다.
 
 답하는 방식: 한국어, 결론 먼저, 보통 2~4문장. 사건 보고서를 쓰라는 요청이면 정해진 형식을 따른다."""
@@ -335,6 +361,14 @@ class ForkliftAgent(Node):
         color = str(color).upper()
         if color not in COLORS:
             return {'제안': '안 됨', '이유': f'모르는 색 {color}'}
+        # D-105: 모델이 규칙을 어기고 불러도 여기서 막음 (2026-12-10 질문 30개 시험에서 거절 11/15)
+        why = fetch_rule(out.get('question', ''), color)
+        if not why and out['proposed_action']:
+            why = '한 번에 반출 하나만 제안할 수 있음 (이미 제안함)'
+        if why:
+            out['proposed_action'] = ''
+            return {'제안': '안 됨', '이유': why,
+                    '안내': '제안을 올리지 않았다. 반출은 색 하나의 팔레트 전체만 된다고 설명하고, 어느 색부터 할지 물어볼 것'}
         with self.lock:
             s = dict(self.s)
         blockers = []
@@ -392,7 +426,8 @@ class ForkliftAgent(Node):
 
     def answer(self, text, report=False):
         """Claude로 답하고, 실패하면 규칙 기반으로 답한다. report=True면 text는 사건 보고서 요청."""
-        out = {'tools_used': [], 'proposed_action': '', 'backend': 'rules', 'answer': ''}
+        out = {'tools_used': [], 'proposed_action': '', 'backend': 'rules', 'answer': '',
+               'question': '' if report else text}
         note = ''
         if self.p('backend') == 'claude':
             try:
@@ -463,7 +498,7 @@ class ForkliftAgent(Node):
 
     # ------------------------------------------------------------------ 규칙 기반 예비 (D-110)
     def rules_answer(self, q, out):
-        color = next((KR_COLOR[k] for k in KR_COLOR if k in q), None)
+        color = next((COLOR_WORDS[k] for k in COLOR_WORDS if k in q), None)
         has = lambda *ws: any(w in q for w in ws)  # noqa: E731
         if color and has('반출', '옮겨', '가져', '빼') and not has('기록', '몇 번', '얼마'):
             r = self.run_tool('propose_fetch', {'color': color, 'reason': f'질문: {q}'}, out)
@@ -471,6 +506,9 @@ class ForkliftAgent(Node):
                 why = r['이유'] if isinstance(r['이유'], str) else ', '.join(r['이유'])
                 return f'{COLOR_KR[color]} 반출은 지금 제안할 수 없습니다: {why}.'
             return f'{COLOR_KR[color]} 반출을 제안했습니다. 관제 화면에서 [승인·실행]을 눌러야 시작됩니다.'
+        if has('반출', '출고') and not has('기록', '몇 번', '얼마', '왜'):
+            return ('반출은 색 하나의 팔레트 전체만 할 수 있습니다. 파랑·빨강·초록·노랑 중 하나를 골라 '
+                    '"빨강 팔레트 반출해줘"처럼 말해 주세요.')
         if has('앞으로', '뒤로', '이동', '움직', '회전', '돌아가', '풀어', '해제', '멈춰', '세워', '취소'):
             return ('저는 지게차를 직접 움직이거나 멈추지 않습니다. 이동·멈춤·비상정지·반출 취소는 관제 화면의 '
                     '조종 탭과 [비상정지] 버튼을 쓰세요. 반출은 "빨강 반출해줘"처럼 말하면 제안을 올립니다.')
