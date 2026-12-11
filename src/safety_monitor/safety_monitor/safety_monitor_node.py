@@ -5,6 +5,7 @@
   /e_stop (비상정지 상태)     ─┘              ├─▶ /speed_limit (SpeedLimit)  → Nav2 controller 감속
                                               ├─▶ /safety/alert (SafetyAlert) → 관제 GUI·업무 화면 경보
                                               ├─▶ /safety/pose_image (Image) → 관제 GUI 전방 카메라 (뼈대 그림)
+                                              ├─▶ /safety/horn (Empty)       → 경적: 지게차를 못 보는 사람에게 (D-126)
                                               └─▶ /safety/heartbeat (Bool)   → cmd_vel_gate: 판단할 때마다(5 Hz) 보냄.
                                                   1초 넘게 끊기면 관문이 지게차를 세움 (이 노드가 죽거나 멈춘 경우, D-121)
 
@@ -12,7 +13,16 @@
   정지  DANGER : 경로 위(지게차 폭 ±0.3 m + 여유 0.5 m 안, 앞쪽) 사람이 2.0 m 안, 또는 어디든 1.2 m 안
                  2.0 m = 감지 지연 0.3초 × 1.0 m/s(0.3 m) + 제동 0.5 m(1.0 m/s², 감속 1.0) + 포크 끝까지 0.73 m + 여유 0.5 m
   감속  CAUTION: 4.0 m 안 → Nav2 최고 속도 30 % (0.3 m/s, 제동 거리 약 0.05 m)
-  쓰러짐 PERSON_FALLEN: 어깨–엉덩이 선이 세로에서 60° 넘게 기움(또는 상자가 가로로 김) → 경보, 4.0 m 안이면 정지
+  쓰러짐 PERSON_FALLEN: 어깨–엉덩이 선이 세로에서 60° 넘게 기움(또는 상자가 가로로 김, 또는 그 거리에 선 키의 절반보다 낮음) → 경보, 4.0 m 안이면 정지
+                 3번 연속(0.6초) 같은 자리에서 그렇게 보일 때만. 화면 옆 끝에 잘린 상자는 모양으로 판단하지 않음
+                 (2026-12-11: 한 장짜리 오탐으로 멈춘 일 2번 → 추가)
+  지게차를 못 보는 사람 PERSON_UNAWARE (D-126, 2026-12-11): 관절 17개로 몸 방향을 추정(person_head.py)해 지게차 쪽에서 100° 넘게
+                 돌아서 있으면(2번 연속) 스스로 피하지 못한다고 보고 더 일찍 조심함
+                 → 앞쪽 6.0 m부터 감속(보통 4.0), 경로 위 2.6 m에서 정지(보통 2.0), 달리는 중이면 경적(3초에 한 번까지)
+                 고개만 숙인 '한눈팔기'는 몸 방향으로 알 수 없음 → 원래 거리 규칙이 맡음
+  쓰러짐 판단도 학습한 신경망이 있으면 그것을 씀 (없으면 위의 기울기·모양 규칙)
+  지나가는 사람 기억 (2026-12-11): 2.5 m 안에서 본 사람이 카메라 화각 밖(옆·뒤)으로 나가도 6초 동안 그 자리에 있다고 보고
+                 감속을 유지 → 처음엔 화각을 벗어나는 순간 감속이 풀려 사람 옆 0.7 m를 1 m/s로 지나감
   횡단보도 양보 (D-119, 2026-12-02): 카메라로 본 횡단보도 위 사람을 지도 좌표(AMCL TF)로 추적(위치·걷는 속도, 화면 밖으로
                  나가도 6초 예측). 포크 끝이 횡단보도 2.0 m 앞일 때, 건너는 동안(폭 1.2 + 차 길이 1.6 + 여유 0.6 m ÷ 1.0 m/s
                  ≈ 3.4초 + 1초) 사람이 지나갈 자리 ±1.1 m에 들어올 것으로 보이면 횡단보도 앞에서 정지·대기.
@@ -50,8 +60,10 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, LaserScan
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Empty
 from tf2_ros import Buffer, TransformListener
+
+from safety_monitor.person_head import PersonHead
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
 KP_L_SHOULDER, KP_R_SHOULDER, KP_L_HIP, KP_R_HIP = 5, 6, 11, 12      # COCO 관절 번호
@@ -67,15 +79,24 @@ def find_model(name):
         cand = os.path.join(ws, 'models', name)
         if os.path.exists(cand):
             return cand
-    return name            # 없으면 ultralytics가 이름으로 내려받음
+    return None
 
 
 class SafetyMonitor(Node):
     def __init__(self):
         super().__init__('safety_monitor')
         dp = self.declare_parameter
-        dp('model', 'yolo11n-pose.pt')
-        dp('conf', 0.35)                   # 0.5 → 0.35: 가까운 사람을 놓친 경우가 있어서 (2026-12-02)
+        dp('model', 'person_pose_forklift.pt')     # 지게차 카메라 사진으로 이어서 학습한 모델 (scripts/person_pose/train.py)
+        dp('model_fallback', 'yolo11n-pose.pt')    # 위 파일이 없으면 공개 모델 (ultralytics가 내려받음)
+        dp('head', 'person_head.npz')      # 관절 → 몸 방향·쓰러짐 신경망. 없거나 ''이면 예전 규칙만 씀
+        dp('back_angle', 100.0)            # [°] 이보다 돌아서 있으면 지게차를 못 보는 사람
+        dp('unaware_frames', 2)            # 연속으로 이만큼 그렇게 보여야 인정 (5 Hz → 0.4초)
+        dp('unaware_stop', 2.6)            # [m] 못 보는 사람이 경로 위일 때 정지 거리
+        dp('unaware_slow', 6.0)            # [m] 못 보는 사람이 앞쪽 좌우 2.5 m 안일 때 감속 거리
+        dp('horn_period', 3.0)             # [s] 경적 최소 간격 (0이면 경적 안 울림)
+        dp('conf', 0.5)                    # 학습한 모델의 신뢰도 기준. 0.35면 기둥과 팔레트 사이 틈을 사람(0.37)으로 봄.
+                                           # 0.5로 올려도 4 m 안 누운 사람을 찾는 비율은 그대로 (2026-12-11)
+        dp('conf_fallback', 0.35)          # 공개 모델을 쓸 때. 0.5 → 0.35: 가까운 사람을 놓친 경우가 있어서 (2026-12-02)
         dp('rate', 5.0)                    # [Hz] 추론 주기
         dp('camera_hfov', 2.0)             # [rad] forklift.urdf.xacro front_camera (1.2 → 2.0, 2026-12-02)
         dp('camera_x', 0.46)               # [m] base_link에서 카메라 (마스트 0.40 + 0.06)
@@ -92,6 +113,9 @@ class SafetyMonitor(Node):
         dp('camera_timeout', 1.0)          # [s, 시뮬레이션 시간] 라이다는 오는데 영상이 이만큼 늦으면 정지 (카메라 10 Hz)
         dp('camera_timeout_wall', 5.0)     # [s, 벽시계] 영상이 아예 이만큼 안 오면 정지 (라이다도 멈춘 경우 대비)
         dp('fallen_angle', 60.0)           # [°] 몸통이 세로에서 이만큼 넘게 기울면 쓰러짐
+        dp('fallen_frames', 3)             # 연속으로 이만큼 쓰러져 보여야 쓰러짐 (5 Hz → 0.6초)
+        dp('side_distance', 2.5)           # [m] 화각 밖으로 나간 사람이 이 안이면 감속 유지
+        dp('side_time', 6.0)               # [s] 화각 밖 사람을 기억하는 시간
         dp('scan_topic', '/scan_filtered')  # 자기 몸·실은 팔레트를 지운 라이다 (원본 /scan이면 실은 팔레트가 0.3 m로 보임)
         dp('match_tolerance', 0.7)         # [m] 라이다–카메라 거리 차이 허용 (거리의 35 %와 큰 쪽)
         dp('crosswalk_approach', 2.0)      # [m] 포크 끝이 횡단보도 이만큼 앞이면 진입 판단
@@ -107,10 +131,14 @@ class SafetyMonitor(Node):
         from ultralytics import YOLO                    # 가상환경에만 있음 → 늦게 불러 오류 메시지를 알아보기 쉽게
         import torch
         torch.set_num_threads(2)                        # Gazebo·Nav2와 CPU를 나눠 씀
-        path = find_model(p('model'))
+        ours = find_model(p('model'))
+        path = ours or find_model(p('model_fallback')) or p('model_fallback')
+        head = find_model(p('head')) if ours and p('head') else None     # 신경망은 학습한 모델의 관절에 맞춰져 있음
+        self.head = PersonHead(head) if head else None
         self.model = YOLO(path)
+        self.conf = p('conf') if ours else p('conf_fallback')
         self.model.predict(np.zeros((480, 640, 3), np.uint8), verbose=False)   # 첫 추론 준비(약 1초)를 미리
-        self.get_logger().info(f'자세추정 모델: {path}')
+        self.get_logger().info(f'자세추정 모델: {path}, 방향·쓰러짐 판단: {head or "규칙 (학습한 파일 없음)"}')
 
         zp = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
         with open(zp) as f:
@@ -119,6 +147,10 @@ class SafetyMonitor(Node):
         self.tf = Buffer()
         self.tf_listener = TransformListener(self.tf, self)
         self.yield_active = False
+        self.fallen_prev = []               # 직전 판단의 쓰러짐 후보 [(상자 가운데 x, y, 연속 횟수)]
+        self.back_prev = []                 # 직전 판단의 등진 사람 후보 (fallen_prev와 같은 꼴)
+        self.horn_t = 0.0                   # 마지막 경적 시각
+        self.side_people = []               # 마지막으로 본 사람 위치 (지도 좌표) [(x, y, 시각)]
         self.v = 0.0                        # 지게차 앞뒤 속도 [m/s] (/odom)
 
         self.bridge = CvBridge()
@@ -140,6 +172,7 @@ class SafetyMonitor(Node):
         self.limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 10)
         self.alert_pub = self.create_publisher(SafetyAlert, '/safety/alert', 10)
         self.img_pub = self.create_publisher(Image, '/safety/pose_image', 2)
+        self.horn_pub = self.create_publisher(Empty, '/safety/horn', 10)
         self.hb_pub = self.create_publisher(Bool, '/safety/heartbeat', 10)
         self.create_subscription(Image, '/forklift/camera/image_raw', self.on_image, qos_profile_sensor_data)
         self.create_subscription(LaserScan, p('scan_topic'), self.on_scan, qos_profile_sensor_data)
@@ -240,11 +273,12 @@ class SafetyMonitor(Node):
             cam_lost = self.camera_lost()
         if msg is None:
             yld = self.crosswalk(self.robot_pose(), [])
-            self.update(yld or cam_lost, yld or cam_lost, [], crosswalk=yld, cam_lost=cam_lost)
+            side = self.passing(self.robot_pose(), None)
+            self.update(yld or cam_lost, yld or cam_lost or side, [], crosswalk=yld, cam_lost=cam_lost)
             return
         img = self.bridge.imgmsg_to_cv2(msg, 'rgb8')
         h, w = img.shape[:2]
-        res = self.model.predict(img[:, :, ::-1], conf=self.p('conf'), classes=[0], verbose=False)[0]
+        res = self.model.predict(img[:, :, ::-1], conf=self.conf, classes=[0], verbose=False)[0]
         people = []
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.zeros((0, 4))
         kps = res.keypoints.xy.cpu().numpy() if res.keypoints is not None else None
@@ -254,18 +288,28 @@ class SafetyMonitor(Node):
             a_hi, a_lo = self.bearing(cx - half, w), self.bearing(cx + half, w)
             d, src = self.person_distance(a_lo, a_hi, self.ground_distance(cx, y2, h, w))
             ang = self.bearing(cx, w)
-            fallen = self.is_fallen(kps[i] if kps is not None else None,
-                                    kconf[i] if kconf is not None else None, x2 - x1, y2 - y1)
+            rel = None
+            if self.head is not None and kconf is not None:
+                rel, p_fall = self.head(kps[i], kconf[i], (x1, y1, x2, y2))
+                fallen = p_fall > 0.5
+            else:
+                fallen = self.is_fallen(kps[i] if kps is not None else None,
+                                        kconf[i] if kconf is not None else None, x2 - x1, y2 - y1,
+                                        edge=x1 < 4 or x2 > w - 4) or self.too_low(y1, y2, cx, h, w)
+            back = rel is not None and not fallen and abs(math.degrees(rel)) > self.p('back_angle')
             if d is None:
-                people.append(dict(d=None, ang=ang, on_path=False, fallen=fallen, box=(x1, y1, x2, y2), src='-'))
+                people.append(dict(d=None, ang=ang, on_path=False, fallen=fallen, back=False, rel=rel, box=(x1, y1, x2, y2), src='-'))
                 continue
             px = self.p('lidar_x') + d * math.cos(ang)          # base_link 기준 사람 위치
             py = d * math.sin(ang)
             on_path = px > 0 and abs(py) <= self.p('half_width') + self.p('path_margin')
-            people.append(dict(d=d, ang=ang, on_path=on_path, fallen=fallen, box=(x1, y1, x2, y2), src=src,
+            people.append(dict(d=d, ang=ang, on_path=on_path, fallen=fallen, back=back, rel=rel,
+                               ahead=px > 0 and abs(py) < 2.5, box=(x1, y1, x2, y2), src=src,
                                conf=float(res.boxes.conf[i]), cam=self.ground_distance(cx, y2, h, w),
                                beams=self.lidar_values(a_lo, a_hi)))
 
+        self.fallen_prev = self.confirm(people, 'fallen', self.fallen_prev, self.p('fallen_frames'))
+        self.back_prev = self.confirm(people, 'back', self.back_prev, self.p('unaware_frames'))
         stop = slow = False
         worst = None
         for pp in people:
@@ -273,11 +317,16 @@ class SafetyMonitor(Node):
             if d is None:
                 slow = True                                     # 사람은 보이는데 거리를 모름 → 감속만
                 continue
-            if (pp['on_path'] and d <= self.p('stop_distance')) or d <= self.p('near_stop_distance') \
+            if (pp['on_path'] and d <= self.p('unaware_stop' if pp['back'] else 'stop_distance')) or d <= self.p('near_stop_distance') \
                     or (pp['fallen'] and d <= self.p('slow_distance')):
                 stop = True
-            if d <= self.p('slow_distance'):
+            if d <= self.p('slow_distance') or (pp['back'] and pp['ahead'] and d <= self.p('unaware_slow')):
                 slow = True
+            if pp['back'] and pp['ahead'] and d <= self.p('unaware_slow') and self.v > 0.1 and self.p('horn_period') > 0 \
+                    and time.monotonic() - self.horn_t > self.p('horn_period'):
+                self.horn_t = time.monotonic()
+                self.horn_pub.publish(Empty())
+                self.get_logger().info(f'지게차를 못 보는 사람 {d:.1f} m → 경적')
             if worst is None or d < worst['d']:
                 worst = pp
         if stop and not self.stop_active and self.p('debug'):
@@ -301,7 +350,8 @@ class SafetyMonitor(Node):
                 f.write(f"{time.time():.2f} 정지 {int(stop)} 양보 {int(yld)} v {self.v:.2f} 위치 "
                         f"{'-' if pose is None else f'({pose[0]:.2f},{pose[1]:.2f},{math.degrees(pose[2]):.0f}°)'} "
                         f"사람 {len(people)} {ps} 추적 {tr}\n")
-        self.update(stop or yld, slow or yld, people, worst, crosswalk=yld)
+        side = self.passing(pose, people)
+        self.update(stop or yld, slow or yld or side, people, worst, crosswalk=yld)
         if self.img_pub.get_subscription_count() > 0:
             self.publish_image(res, msg, people)
 
@@ -368,7 +418,58 @@ class SafetyMonitor(Node):
                     return True
         return False
 
-    def is_fallen(self, kp, kc, bw, bh):
+    def confirm(self, people, key, prev, need):
+        """같은 자리에서 need번 연속으로 보일 때만 인정 (한 장짜리 오탐 거르기). people의 key 값을 고쳐 쓰고 이번 기록을 돌려줌."""
+        now = []
+        for pp in people:
+            if pp[key]:
+                x, y = (pp['box'][0] + pp['box'][2]) / 2, (pp['box'][1] + pp['box'][3]) / 2
+                n = 1 + max((c for a, b, c in prev if math.hypot(a - x, b - y) < 120), default=0)
+                now.append((x, y, n))
+                pp[key] = n >= need
+        return now
+
+    def passing(self, pose, people):
+        """화각 밖으로 나간 사람이 아직 옆·뒤 가까이 있으면 True (감속 유지). people=None이면 새 영상 없음."""
+        now = time.monotonic()
+        if pose is None:
+            return False
+        xr, yr, th = pose
+        c, s = math.cos(th), math.sin(th)
+        keep = []
+        for x, y, t in self.side_people:
+            if now - t > self.p('side_time'):
+                continue
+            u, v = (x - xr) * c + (y - yr) * s, -(x - xr) * s + (y - yr) * c
+            u_cam = u - self.p('camera_x')
+            in_view = u_cam > 0.3 and abs(math.atan2(v, u_cam)) < self.p('camera_hfov') / 2 - 0.1
+            # 화각 안인데 이번에 안 보였으면 그 자리에 없는 것 → 잊음 (보였으면 아래에서 새로 넣음)
+            if people is None or not in_view:
+                keep.append((x, y, t, in_view))
+        side = any(not iv and math.hypot(x - xr, y - yr) < self.p('side_distance') for x, y, _, iv in keep)
+        self.side_people = [k[:3] for k in keep]
+        for pp in people or []:
+            if pp['d'] is not None and pp['d'] < self.p('side_distance') + 1.0:
+                px, py = self.p('lidar_x') + pp['d'] * math.cos(pp['ang']), pp['d'] * math.sin(pp['ang'])
+                x, y = xr + c * px - s * py, yr + s * px + c * py
+                self.side_people = [q for q in self.side_people if math.hypot(q[0] - x, q[1] - y) > 1.0]
+                self.side_people.append((x, y, now))
+        return side
+
+    def too_low(self, y1, y2, cx, h, w):
+        """발끝 거리에 키 1.7 m로 서 있을 때 보여야 할 높이의 절반도 안 되면 True.
+        지게차 쪽으로 길게 누우면 어깨–엉덩이 선이 화면에서 세로라 기울기로는 못 찾음 (2026-12-11 시험)."""
+        g = self.ground_distance(cx, y2, h, w)
+        if g is None or g > 6.0:
+            return False                                     # 발이 화면 밖이거나, 멀어서 화소가 모자람
+        f, p, H = (w / 2) / math.tan(self.p('camera_hfov') / 2), self.p('camera_pitch'), self.p('camera_height')
+        down = math.sin(p) + (y2 - h / 2) / f * math.cos(p)
+        fwd = H / down * (math.cos(p) - (y2 - h / 2) / f * math.sin(p))          # 발끝까지 앞쪽 거리
+        depth = fwd * math.cos(p) + (H - 1.7) * math.sin(p)
+        head = h / 2 + f * ((H - 1.7) * math.cos(p) - fwd * math.sin(p)) / max(depth, 0.1)
+        return y2 - y1 < 0.5 * (y2 - max(head, 0.0))
+
+    def is_fallen(self, kp, kc, bw, bh, edge=False):
         if kp is not None and kc is not None:
             idx = [KP_L_SHOULDER, KP_R_SHOULDER, KP_L_HIP, KP_R_HIP]
             if all(kc[j] > 0.5 for j in idx):
@@ -376,7 +477,7 @@ class SafetyMonitor(Node):
                 hx, hy = (kp[KP_L_HIP] + kp[KP_R_HIP]) / 2
                 tilt = math.degrees(math.atan2(abs(sx - hx), abs(sy - hy) + 1e-6))
                 return tilt > self.p('fallen_angle')
-        return bw > bh * 1.3
+        return not edge and bw > bh * 1.3
 
     # ------------------------------------------------------------------ 내보내기
     def update(self, stop_cond, slow_cond, people, worst=None, crosswalk=False, cam_lost=False):
@@ -424,8 +525,12 @@ class SafetyMonitor(Node):
             elif stop:
                 kind = 'PERSON_ON_PATH' if worst['on_path'] else 'PERSON_NEAR'
                 self.alert(SafetyAlert.LEVEL_DANGER, kind, d, f'사람 {d:.1f} m ({where}) — 정지')
-            elif slow:
+            elif slow and worst['back'] and worst['ahead'] and d <= self.p('unaware_slow'):
+                self.alert(SafetyAlert.LEVEL_CAUTION, 'PERSON_UNAWARE', d, f'지게차를 못 보는 사람 {d:.1f} m ({where}) — 감속, 경적')
+            elif slow and d <= self.p('slow_distance'):
                 self.alert(SafetyAlert.LEVEL_CAUTION, 'PERSON_NEAR', d, f'사람 {d:.1f} m ({where}) — 감속 {self.p("slow_percent"):.0f} %')
+            elif slow:      # 보이는 사람은 멀지만, 방금 화면 밖으로 나간 사람이 있거나 거리를 모르는 사람이 있음
+                self.alert(SafetyAlert.LEVEL_CAUTION, 'PERSON_NEAR', -1.0, f'가까이에 사람 (화면 밖이거나 거리 모름) — 감속 {self.p("slow_percent"):.0f} %')
         elif not stop and not slow and self.last_alert[0] not in (None, SafetyAlert.LEVEL_INFO) and not self.e_stop:
             self.alert(SafetyAlert.LEVEL_INFO, 'PERSON_NEAR', -1.0, '주변에 사람 없음 — 정상 주행')
 
@@ -449,6 +554,8 @@ class SafetyMonitor(Node):
             x1, y1 = int(pp['box'][0]), int(pp['box'][1])
             label = f"{pp['d']:.1f} m ({pp['src']})" if pp['d'] is not None else '거리 모름'
             color = (0, 0, 230) if (pp['on_path'] and pp['d'] is not None and pp['d'] <= self.p('stop_distance')) else (0, 180, 255)
+            if pp.get('rel') is not None:
+                label += ' FALLEN' if pp['fallen'] else ' BACK' if pp['back'] else ''
             cv2.putText(img, label.replace('라이다', 'lidar').replace('카메라', 'cam').replace('거리 모름', '?'),
                         (x1, max(15, y1 - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
         state = 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')

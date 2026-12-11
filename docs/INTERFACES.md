@@ -38,7 +38,7 @@ uint8 LEVEL_INFO=0
 uint8 LEVEL_CAUTION=1
 uint8 LEVEL_DANGER=2
 uint8 level
-string type                     # PERSON_NEAR | PERSON_ON_PATH | PERSON_FALLEN | ESTOP | CAMERA_LOST | MONITOR_LOST
+string type                     # PERSON_NEAR | PERSON_ON_PATH | PERSON_FALLEN | PERSON_UNAWARE | ESTOP | CAMERA_LOST | MONITOR_LOST
 float32 distance                # [m], 모르면 -1
 string message                  # 화면 표시용 한국어 문장
 
@@ -150,7 +150,9 @@ float32 progress                # 0~1
 | `/forklift/agent/ask` | `AskAgent` (서비스) | 관제 GUI 에이전트 탭·터미널 → 지게차 에이전트 (D-124). 반출은 `proposed_action`으로 제안만, 사람이 승인해야 실행 |
 | `/forklift/agent/report` | `std_msgs/String` (JSON, TRANSIENT_LOCAL 최근 10개) | 지게차 에이전트 → 관제 GUI·팔 에이전트. 새 사건마다 보고서 `{incident_id, time, backend, latency_s, tools_used, report}` |
 | `/safety/pose_image` | `sensor_msgs/Image` | 안전 모니터 → 관제 GUI |
+| `/safety/horn` | `std_msgs/Empty` | 안전 모니터 → Gazebo 걷는 사람 플러그인. 지게차를 못 보는 사람에게 경적, 3초에 한 번까지 (Gazebo 이름 `/people/horn`, D-126) |
 | `/people/poses` | `geometry_msgs/PoseArray` | Gazebo 걷는 사람 플러그인 → 관제 GUI·측정 스크립트. 10 Hz, 실제 위치 (`with_person:=true`일 때만, D-125) |
+| `/people/set` (Gazebo 토픽) | `gz.msgs.Pose_V` | 학습 사진 수집 → Gazebo. 이름 `작업자\|동작\|시각`으로 사람을 원하는 자세·위치에 세움. 평소에는 안 씀 (D-126) |
 | `/people/event` | `std_msgs/String` | Gazebo 걷는 사람 플러그인 → 관제 GUI. 멈춤·비켜섬·돌발 글 |
 | `/people/surprise` | `std_msgs/Empty` | 관제 GUI [돌발 보행자] → Gazebo. 60초 안에 달리는 지게차 앞으로 한 명이 뛰어듦 |
 | `/forklift/spawn_pallet` | `SpawnPallet` (서비스) | 반출 미션 → 팔레트 스포너 (지게차 내부) |

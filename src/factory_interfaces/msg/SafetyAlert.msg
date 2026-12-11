@@ -6,6 +6,6 @@ uint8 LEVEL_INFO=0
 uint8 LEVEL_CAUTION=1
 uint8 LEVEL_DANGER=2
 uint8 level
-string type                     # PERSON_NEAR | PERSON_ON_PATH | PERSON_FALLEN | ESTOP | CAMERA_LOST | MONITOR_LOST
+string type                     # PERSON_NEAR | PERSON_ON_PATH | PERSON_FALLEN | PERSON_UNAWARE | ESTOP | CAMERA_LOST | MONITOR_LOST
 float32 distance                # [m], 모르면 -1
 string message                  # 화면 표시용 한국어 문장

@@ -4,6 +4,8 @@
             지점을 조금씩 비껴 지나고 방향을 천천히 틀어 곡선으로 걸음. 도착하면 잠깐 서서 일하다 다음 목적지로
   지게차  : 가만히 걸으면 부딪힐 것 같으면 0.3~0.7초 뒤 멈춰 서서 지게차를 봄 → 지나가면 다시 걸음.
             지게차가 먼저 멈춰 기다리면 1.5~3초 뒤 사람이 먼저 지나감 (서로 기다리며 멈춰 있지 않게)
+  시야    : 몸 방향 ±100° 안이거나 1.5 m 안(소리·기척)일 때만 지게차를 알아챔. 등지고 있으면 못 봄 (2026-12-11, D-126)
+  경적    : 7 m 안에서 경적이 울리면 열에 아홉은 듣고 6초 동안 지게차를 의식함 (한눈팔던 사람도)
   한눈팔기: 사람마다 정해진 확률로, 이번 길은 지게차를 못 보고 걸음 → 코앞에서야 놀라 멈춤 = 긴급제동 상황
   돌발    : surprise()를 부르면 닿을 수 있는 사람이 달리는 지게차 앞으로 뛰어들었다가 놀라 멈춤
 """
@@ -13,6 +15,8 @@ import random
 
 FRONT, BACK, HALF = 1.1, 0.5, 0.3        # 지게차 외곽 (Nav2 footprint) [m]
 BODY = 0.25                              # 사람 반지름 [m]
+SIGHT, SENSE = math.radians(100), 1.5    # 좌우로 보이는 각도, 안 보여도 기척으로 아는 거리 [m]
+HORN_RANGE, HORN_TIME, HORN_HEAR = 7.0, 6.0, 0.9     # 경적이 들리는 거리 [m], 의식하는 시간 [s], 들을 확률
 NODES = {
     'n1': (-8.8, 6.2), 'n2': (-6.5, 6.2), 'n3': (-4.5, 6.2), 'n4': (-1.5, 6.2), 'n5': (1.5, 6.2), 'n6': (4.6, 6.0),
     's1': (-8.8, -6.2), 's2': (-6.5, -6.2), 's3': (-4.5, -6.2), 's4': (-1.5, -6.2), 's5': (1.5, -6.2), 's6': (4.6, -6.0),
@@ -88,6 +92,7 @@ class Person:
         self.state, self.until = 'PAUSE', rng.uniform(0, 3)
         self.path, self.blind, self.danger_since, self.safe_since, self.go_until = [], False, None, None, 0.0
         self.react, self.patience, self.blocked, self.phase = 0.5, 2.0, 0.0, rng.uniform(0, 6)
+        self.alert_until = -1.0                            # 경적을 듣고 지게차를 의식하는 동안
         self.clear, self.back = 99.0, False                # back: 지게차를 본 채 뒷걸음질
 
     # ---- 길 고르기
@@ -126,6 +131,12 @@ class Person:
         self.state, self.until, self.danger_since, self.safe_since = state, until, None, None
         self.shock = until - 1.2 if state == 'STARTLED' else 0.0
 
+    def aware(self, t, robot):
+        """지금 지게차를 알아챌 수 있나: 앞쪽에 보이거나, 아주 가깝거나, 방금 경적을 들었거나."""
+        if robot is None or t < self.alert_until or self.clear < SENSE:
+            return True
+        return abs(wrap(math.atan2(robot[1] - self.y, robot[0] - self.x) - self.yaw)) < SIGHT
+
     # ---- 한 번 판단 (dt초). 이벤트 글이 있으면 돌려줌
     def step(self, t, dt, robot, others):
         ev = None
@@ -133,9 +144,10 @@ class Person:
         moving = robot is not None and abs(robot[3]) > 0.08
         turning = robot is not None and abs(robot[4]) > 0.1
         moving = moving or turning
+        aware = self.aware(t, robot)
         target, speed, face, self.back = None, 0.0, None, False
         if self.state == 'PAUSE':
-            if moving and min_future(robot, self.x, self.y, 0, 0, 2.0)[0] < 0.7:     # 서서 일하다가도 지게차가 오면 비킴
+            if moving and aware and min_future(robot, self.x, self.y, 0, 0, 2.0)[0] < 0.7:     # 서서 일하다가도 지게차가 오면 비킴
                 self.set('WAIT', t)
                 self.patience = self.rng.uniform(1.5, 3.0)
             elif t >= self.until:
@@ -163,11 +175,11 @@ class Person:
                     self.path.pop(0)
                 vx, vy = speed * math.cos(self.yaw), speed * math.sin(self.yaw)
                 fut, when = min_future(robot, self.x, self.y, vx, vy, 2.6)
-                if moving and self.blind and (c < 0.8 or (fut < 0.1 and when < 0.9)):
+                if moving and (self.blind or not aware) and (c < 0.8 or (fut < 0.1 and when < 0.9)):
                     ev = f'{self.label}: 한눈팔다 지게차를 보고 놀라 멈춤 (간격 {c:.1f} m)'
                     self.set('STARTLED', t + self.rng.uniform(1.2, 2.2))
                     speed = 0.0
-                elif moving and not self.blind and t > self.go_until and fut < 0.8 and c < 4.5:
+                elif moving and aware and not self.blind and t > self.go_until and fut < 0.8 and c < 4.5:
                     if self.danger_since is None:
                         self.danger_since, self.react = t, self.rng.uniform(0.3, 0.7)
                     elif t - self.danger_since > self.react:
@@ -271,6 +283,16 @@ class Crowd:
     def surprise(self, t):
         """돌발 요청: 60초 안에 지게차가 달리고 닿을 수 있는 사람이 있으면 뛰어듦."""
         self.want_surprise = t + 60.0
+
+    def horn(self, t, robot):
+        """지게차 경적: 들은 사람은 잠깐 지게차를 의식함."""
+        heard = []
+        for p in self.people:
+            if robot is not None and t > p.alert_until and math.hypot(p.x - robot[0], p.y - robot[1]) < HORN_RANGE \
+                    and p.rng.random() < HORN_HEAR:
+                p.alert_until, p.blind = t + HORN_TIME, False
+                heard.append(p.label)
+        return f'경적을 듣고 지게차를 의식함: {", ".join(heard)}' if heard else None
 
     def step(self, t, dt, robot):
         events = []

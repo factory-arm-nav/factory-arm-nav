@@ -49,3 +49,6 @@ rosbag*/
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+
+# 작업자 모델의 옷·얼굴 그림은 예외: 시뮬레이션 실행에 꼭 필요한 파일 (CC0, src/factory_gazebo/scripts/make_workers.py)
+!src/factory_gazebo/models/worker_*/*.jpg

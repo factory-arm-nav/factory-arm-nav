@@ -46,20 +46,18 @@
   </xacro:macro>
 
   <!-- 걷는 사람. 움직임은 plugins/people_controller.py가 정함 (길 고르기, 지게차 보고 멈추기, 돌발) -->
+  <!-- 작업자 8종 (키 1.56~1.88 m, 안전모·작업복·조끼). 만든 방법: scripts/make_workers.py -->
   <xacro:macro name="worker" params="name">
     <actor name="${name}">
-      <skin>
-        <filename>https://fuel.gazebosim.org/1.0/Mingfei/models/actor/tip/files/meshes/walk.dae</filename>
-        <scale>1.0</scale>
-      </skin>
-      <xacro:worker_animation name="stand"/>
-      <xacro:worker_animation name="walk"/>
-      <xacro:worker_animation name="run"/>
+      <skin><filename>model://${name}/walk.dae</filename></skin>
+      <xacro:worker_animation name="${name}" anim="stand"/>
+      <xacro:worker_animation name="${name}" anim="walk"/>
+      <xacro:worker_animation name="${name}" anim="run"/>
     </actor>
   </xacro:macro>
-  <xacro:macro name="worker_animation" params="name">
-    <animation name="${name}">
-      <filename>https://fuel.gazebosim.org/1.0/Mingfei/models/actor/tip/files/meshes/${name}.dae</filename>
+  <xacro:macro name="worker_animation" params="name anim">
+    <animation name="${anim}">
+      <filename>model://${name}/${anim}.dae</filename>
       <interpolate_x>true</interpolate_x>
     </animation>
   </xacro:macro>
@@ -207,6 +205,14 @@
       <xacro:worker name="worker_1"/>
       <xacro:worker name="worker_2"/>
       <xacro:worker name="worker_3"/>
+      <!-- 학습 사진을 찍을 때만 8명 모두 (환경변수 FACTORY_PEOPLE_ALL=true) -->
+      <xacro:if value="$(optenv FACTORY_PEOPLE_ALL false)">
+        <xacro:worker name="worker_4"/>
+        <xacro:worker name="worker_5"/>
+        <xacro:worker name="worker_6"/>
+        <xacro:worker name="worker_7"/>
+        <xacro:worker name="worker_8"/>
+      </xacro:if>
       <plugin filename="gz-sim-python-system-loader-system" name="gz::sim::systems::PythonSystemLoader">
         <module_name>people_controller</module_name>
       </plugin>

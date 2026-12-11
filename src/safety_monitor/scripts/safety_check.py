@@ -1,7 +1,7 @@
 """안전 반응 반복 측정 (README 7절 KPI: 사람 출현 → 정지 반응 ≤ 1.0 s, 위험 시나리오 10회 중 충돌 0회).
 
 지게차를 출고장 옆 빈 통로(x = −7 m)에서 +y 방향으로 Nav2 주행(1.0 m/s)시키고, 속도가 붙으면
-포크 끝 앞 gap[m]·옆 lat[m] 위치에 서 있는 사람(Fuel 'Standing person')을 갑자기 넣는다.
+포크 끝 앞 gap[m]·옆 lat[m] 위치에 서 있는 작업자(8명이 돌아가며)를 갑자기 넣는다.
   반응 시간  = 사람 넣기 명령을 보내기 직전 → /safety/stop = true 시각 (시뮬레이션 시간).
                사람은 명령을 보낸 뒤에 생기므로 실제 반응보다 길게 나오는 상한값 → KPI 판정은 이 값으로 함
                (명령이 끝난 뒤부터 잰 값은 reaction_min_s: 실제보다 짧을 수 있는 하한값)
@@ -36,6 +36,9 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'person_pose'))
+from actor_model import still  # noqa: E402
+
 WORLD, ROBOT = 'factory', 'forklift'
 # 기둥(−6, ±5)·출고장 팔레트에서 회전 반경(1.14 m)보다 떨어진 구간
 START = (-7.0, -3.0, math.pi / 2)
@@ -43,8 +46,6 @@ END = (-7.0, 4.0, math.pi / 2)      # 가장 먼 사람(y 약 2.3)에서 1.7 m �
 TRIGGER_Y = -2.0          # 지게차가 이 y를 지나고 속도가 붙으면 사람을 넣음
 FORK_TIP = 1.1            # base_link → 포크 끝 [m] (Nav2 footprint와 같음)
 PERSON_R = 0.25
-# 서 있는 사람 (Gazebo Fuel 공개 모델, 처음 한 번 인터넷에서 받아 ~/.gz/fuel에 저장됨)
-SKIN = 'https://fuel.gazebosim.org/1.0/openrobotics/models/standing person/3/files/meshes/standing.dae'
 CASES = [(g, l) for g in (1.6, 2.0, 2.4, 2.8, 3.2) for l in (0.0, 0.3)]
 
 
@@ -122,10 +123,10 @@ def gz_service(srv, reqtype, req):
                           capture_output=True, text=True)
 
 
-def spawn_person(name, x, y, yaw):
-    # actor는 실행 중에 지울 수 없음(Gazebo) → 서 있는 사람 메시를 모델로 넣음 (발이 원점)
+def spawn_person(name, x, y, yaw, skin):
+    # actor는 실행 중에 지울 수 없음(Gazebo) → 서 있는 자세로 굳힌 작업자를 모델로 넣음 (발이 원점)
     sdf = f'''<?xml version="1.0"?><sdf version="1.9"><model name="{name}"><static>true</static>
-<pose>{x} {y} 0 0 0 {yaw}</pose><link name="link"><visual name="v"><geometry><mesh><uri>{SKIN}</uri></mesh></geometry>
+<pose>{x} {y} 0 0 0 {yaw}</pose><link name="link"><visual name="v"><geometry><mesh><uri>{skin}</uri></mesh></geometry>
 </visual></link></model></sdf>'''
     # create 서비스는 접수만 하고 먼저 답한 뒤 파일을 읽음 → 여기서 지우면 사람이 안 생김. remove_person에서 지움
     path = os.path.join(tempfile.gettempdir(), f'{name}.sdf')
@@ -192,6 +193,7 @@ def main():
     for k in range(a.n):
         gap, lat = CASES[(k + a.start) % len(CASES)]
         name = f'safety_person_{k}'
+        skin = still(f'worker_{k % 8 + 1}')           # 미리 만들어 둠 (넣는 순간에 만들면 반응 시간에 섞임)
         print(f'{k + 1:2d}. 사람: 포크 끝 앞 {gap} m, 옆 {lat} m — 출발점으로 이동', flush=True)
         if not drive_to(nav, w, START):
             print('    출발점 도착 실패 → 한 번 더', flush=True)
@@ -209,7 +211,7 @@ def main():
                 px = x + (FORK_TIP + gap) * math.cos(yaw) - lat * math.sin(yaw)
                 py = y + (FORK_TIP + gap) * math.sin(yaw) + lat * math.cos(yaw)
                 n_stop = len(w.stop_events)
-                rec['spawned'] = spawn_person(name, px, py, wrap(yaw + math.pi))
+                rec['spawned'] = spawn_person(name, px, py, wrap(yaw + math.pi), skin)
                 s2 = w.state()
                 t_sp, t_after = s[3], s2[3]
                 rec['speed_at_spawn'] = round(s[4], 2)

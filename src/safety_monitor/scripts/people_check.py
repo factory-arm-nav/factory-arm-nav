@@ -23,6 +23,7 @@ from nav2_simple_commander.robot_navigator import BasicNavigator
 from rclpy.executors import SingleThreadedExecutor
 from sensor_msgs.msg import Image
 from std_msgs.msg import Empty, String
+from factory_interfaces.msg import SafetyAlert
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from safety_check import Watch, clearance, pose_msg  # noqa: E402
@@ -45,6 +46,9 @@ def main():
                           lambda m: people.__setitem__(slice(None), [(p.position.x, p.position.y) for p in m.poses]), 10)
     w.create_subscription(String, '/people/event', lambda m: events.append((w.state()[3] if w.state() else 0, m.data)), 10)
     w.create_subscription(Image, '/safety/pose_image', lambda m: frame.__setitem__(0, m), 2)
+    fallen = []
+    w.create_subscription(SafetyAlert, '/safety/alert',
+                          lambda m: fallen.append(m.message) if m.type == 'PERSON_FALLEN' else None, 10)
     ask = w.create_publisher(Empty, '/people/surprise', 10)
     ex = SingleThreadedExecutor()
     ex.add_node(w)
@@ -65,6 +69,7 @@ def main():
     stops, close, low, hit, touch = [], [], 9.0, 0, 0
     touching, v_hist = False, []
     dist, prev = 0.0, None
+    near_t, near_fast, near_v, last_t = 0.0, 0.0, 0.0, t0      # 1 m 안에 사람이 있던 시간, 그중 0.5 m/s 넘게 달린 시간, 최고 속도
     if a.shots:
         os.makedirs(a.shots, exist_ok=True)
 
@@ -95,6 +100,9 @@ def main():
         gaps = [clearance(x, y, yaw, *p) for p in list(people)]
         g = min(gaps)
         low = min(low, g)
+        if g < 1.0:
+            near_t, near_fast, near_v = near_t + t - last_t, near_fast + (t - last_t) * (v > 0.5), max(near_v, v)
+        last_t = t
         if g < 0 and not touching:
             touching = True
             touch += 1
@@ -135,11 +143,13 @@ def main():
            'goals_ok': goal_ok, 'goals_fail': goal_fail, 'stops': len(stops), 'hard_stops': len(hard),
            'surprise': sum('뛰어듦' in e for e in text), 'surprise_cancel': sum('취소' in e for e in text),
            'saw_and_stopped': sum('보고 멈춤' in e for e in text), 'careless': sum('한눈팔다' in e for e in text),
-           'min_gap_m': round(low, 2), 'contact': touch, 'collision': hit, 'contacts': close, 'stop_list': stops}
+           'min_gap_m': round(low, 2), 'near_s': round(near_t, 1), 'near_fast_s': round(near_fast, 1), 'near_vmax': round(near_v, 2),
+           'fallen_alerts': len(fallen), 'contact': touch, 'collision': hit, 'contacts': close, 'stop_list': stops}
     print(f'\n== 요약 ({a.minutes:g}분, RTF {out["rtf"]}) ==')
     print(f'주행        : {dist:.0f} m, 도착 {goal_ok} / 실패 {goal_fail}')
     print(f'사람        : 보고 멈춤 {out["saw_and_stopped"]}회, 한눈팔다 놀람 {out["careless"]}회, 돌발 {out["surprise"]}회 (취소 {out["surprise_cancel"]})')
     print(f'안전 정지   : {len(stops)}회 (그중 0.3 m/s 넘게 달리다 급정지 {len(hard)}회)')
+    print(f'사람 1 m 안 : {near_t:.0f}초, 그중 0.5 m/s 넘게 {near_fast:.1f}초 (최고 {near_v:.2f} m/s), 쓰러짐 경보 {len(fallen)}번')
     print(f'최소 간격   : {low:.2f} m, 접촉 {touch}회, 충돌 {hit}회')
     if a.o:
         with open(a.o, 'w') as f:

@@ -4,19 +4,23 @@
                 <module_name>people_controller</module_name></plugin>
   받기  /world/factory/dynamic_pose/info : 지게차 실제 위치 (사람이 '눈으로 보는' 지게차)
         /people/surprise (gz.msgs.Empty) : 돌발 보행자 요청
+        /people/horn (gz.msgs.Empty)     : 지게차 경적 → 가까운 사람이 지게차를 의식함
+        /people/set (gz.msgs.Pose_V)     : 사람을 직접 놓기 (학습 사진용). 이름 = 'worker_1|walk|2.31'(동작|동작 시각).
+                                           한 번 받으면 그 뒤로 스스로 걷지 않음
   보냄  /people/poses (gz.msgs.Pose_V, 10 Hz): 사람 실제 위치 (관제 GUI 지도 표시·시험용)
         /people/event (gz.msgs.StringMsg): 멈춤·비켜섬·돌발 글 (관제 GUI 표시)
   ROS 연결은 forklift_navigation/launch/sim_nav.launch.py 의 make_bridge_config
 환경변수 FACTORY_PEOPLE_SEED: 같은 길을 다시 보고 싶을 때 씨앗 번호 (안 정하면 매번 다름, 시작할 때 번호를 출력)
 """
 import datetime
+import json
 import math
 import os
 import sys
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from gz.math7 import Pose3d  # noqa: E402
+from gz.math7 import Pose3d, Quaterniond, Vector3d  # noqa: E402
 from gz.msgs10.empty_pb2 import Empty  # noqa: E402
 from gz.msgs10.pose_v_pb2 import Pose_V  # noqa: E402
 from gz.msgs10.stringmsg_pb2 import StringMsg  # noqa: E402
@@ -24,20 +28,33 @@ from gz.sim8 import Actor, K_NULL_ENTITY, World, world_entity  # noqa: E402
 from gz.transport13 import AdvertiseMessageOptions, Node, SubscribeOptions  # noqa: E402
 from people_brain import Crowd  # noqa: E402
 
-NAMES = ['worker_1', 'worker_2', 'worker_3']
-HZ, HIP = 30.0, 1.0                     # 움직이는 주기, actor 원점(엉덩이) 높이 [m]
+NAMES = ['worker_1', 'worker_2', 'worker_3']            # 스스로 걷는 사람
+EXTRA = [f'worker_{i}' for i in range(4, 9)]            # 학습 사진용 (FACTORY_PEOPLE_ALL=true일 때만 world에 있음)
+HZ = 30.0                               # 움직이는 주기
 # 동작 파일의 길이[s]와, 1 m 걸을 때 넘길 동작 시간[s] (발이 미끄러져 보이지 않게)
 LENGTH = {'walk': 5.79, 'run': 7.87, 'stand': 8.29}
 PER_M = {'walk': 0.85, 'run': 0.45}
+
+
+def hips(name):
+    """동작별 엉덩이 높이 [m]: 사람마다 다리 길이가 달라 발이 바닥에 닿는 높이가 다름."""
+    with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'models', name, 'worker.json')) as f:
+        return json.load(f)['hip']
+
+
+def gz_vec(p):
+    return Vector3d(p.x, p.y, p.z)
 
 
 class People:
     def __init__(self):
         self.actors, self.crowd = {}, None
         self.next_t, self.last_t, self.pub_t = 0.0, None, 0.0
-        self.anim = {n: ['stand', 0.0] for n in NAMES}
+        self.anim = {n: ['stand', 0.0] for n in NAMES + EXTRA}
+        self.hip = {n: hips(n) for n in NAMES}
         self.lock = threading.Lock()
-        self.robot, self.prev, self.ask = None, None, False
+        self.robot, self.prev, self.ask, self.horn = None, None, False, False
+        self.manual = None
 
     def configure(self, entity, sdf, ecm, event_mgr):
         seed = os.environ.get('FACTORY_PEOPLE_SEED', '')
@@ -47,12 +64,20 @@ class People:
         opts.msgs_per_sec = 20
         self.node.subscribe(Pose_V, '/world/factory/dynamic_pose/info', self.on_pose, opts)
         self.node.subscribe(Empty, '/people/surprise', self.on_surprise)
+        self.node.subscribe(Empty, '/people/horn', self.on_horn)
+        self.node.subscribe(Pose_V, '/people/set', self.on_set)
         self.pub = self.node.advertise('/people/poses', Pose_V, AdvertiseMessageOptions())
         self.pub_event = self.node.advertise('/people/event', StringMsg, AdvertiseMessageOptions())
         print(f'[people] 걷는 사람 {len(NAMES)}명 시작, 씨앗 {self.crowd.seed}', flush=True)
 
     def on_surprise(self, _msg):
         self.ask = True
+
+    def on_horn(self, _msg):
+        self.horn = True
+
+    def on_set(self, msg):
+        self.manual = [(*p.name.split('|'), p.position, p.orientation) for p in msg.pose]
 
     def on_pose(self, msg):
         for ps in msg.pose:
@@ -80,15 +105,28 @@ class People:
         self.last_t, self.next_t = t, t + 1 / HZ - 1e-6
         if not self.actors:
             world = World(world_entity(ecm))
-            for n in NAMES:
+            for n in NAMES + EXTRA:
                 e = world.actor_by_name(ecm, n)
                 if e != K_NULL_ENTITY:
                     self.actors[n] = Actor(e)
+        if self.manual is not None:
+            for n, name, at, pos, q in self.manual:
+                a = self.actors.get(n)
+                if a is None:
+                    continue
+                if self.anim[n][0] != name:
+                    self.anim[n] = [name, 0.0]
+                    a.set_animation_name(ecm, name)
+                a.set_animation_time(ecm, datetime.timedelta(seconds=float(at)))
+                a.set_trajectory_pose(ecm, Pose3d(gz_vec(pos), Quaterniond(q.w, q.x, q.y, q.z)))
+            return
         with self.lock:
             robot, ask, self.ask = self.robot, self.ask, False
         if ask:
             self.crowd.surprise(t)
-        for e in self.crowd.step(t, dt, robot):
+        horn, self.horn = self.horn, False
+        heard = self.crowd.horn(t, robot) if horn else None
+        for e in ([heard] if heard else []) + self.crowd.step(t, dt, robot):
             print(f'[people] {t:.1f}s {e}', flush=True)
             self.pub_event.publish(StringMsg(data=e))
         for p in self.crowd.people:
@@ -103,7 +141,7 @@ class People:
             step = dt if name == 'stand' else p.v * dt * PER_M[name] * (-1 if p.back else 1)     # 뒷걸음질은 거꾸로 재생
             an[1] = (an[1] + step) % LENGTH[name]
             a.set_animation_time(ecm, datetime.timedelta(seconds=an[1]))
-            a.set_trajectory_pose(ecm, Pose3d(p.x, p.y, HIP, 0, 0, p.yaw))
+            a.set_trajectory_pose(ecm, Pose3d(p.x, p.y, self.hip[p.name][name], 0, 0, p.yaw))
         if t - self.pub_t >= 0.1 or t < self.pub_t:
             self.pub_t = t
             m = Pose_V()

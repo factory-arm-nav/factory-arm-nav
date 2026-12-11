@@ -15,7 +15,7 @@ import time
 LOG_DIR = os.path.expanduser('~/.cache/factory_amr_nav')
 
 # 이 프로젝트의 시뮬레이션 launch로 볼 패키지 (다른 프로젝트의 ros2 launch는 건드리지 않음)
-OUR_LAUNCH_PKGS = ('factory_bringup', 'forklift_navigation')
+OUR_LAUNCH_PKGS = ('factory_bringup', 'forklift_navigation', 'sorting_vision')
 
 
 def find_external(exclude_pgids=()):
