@@ -39,12 +39,11 @@ PLAN_ORDER = ['walkway', 'outbound', 'standby', 'zone', 'conveyor', 'camera', 'b
 class MapView(QWidget):
     goal_clicked = Signal(float, float)   # 지도를 두 번 누른 곳의 world 좌표
 
-    def __init__(self, zone: dict, shapes, walkers, bounds, photo=None, parent=None):
+    def __init__(self, zone: dict, shapes, bounds, photo=None, parent=None):
         super().__init__(parent)
         self.setMinimumSize(640, 560)
         self._zone = zone
         self._shapes = shapes
-        self._walkers = walkers
         self._bounds = bounds          # 화면에 보일 world 범위 (방 + 여백)
         self._photo = photo            # (QImage, (x_min, y_min, x_max, y_max)) 또는 None
         self.mode = 'plan'
@@ -55,7 +54,7 @@ class MapView(QWidget):
         self._path = []
         self._trail = []
         self.show_people = False   # 사람(시뮬레이션 정답 위치) 표시
-        self._sim_t = None
+        self._people = []         # [(x, y, yaw)] /people/poses
         self._static = None        # 배경·팔레트·이름표를 미리 그려 둔 그림 (크기·배경이 바뀔 때만 다시 그림)
         self._static_key = None
         self._map_version = 0
@@ -112,8 +111,8 @@ class MapView(QWidget):
         label = QRectF(lc.x() - 92, lc.y() - 14, 184, 28)
         return body.united(label).toAlignedRect()
 
-    def set_sim_time(self, t: float):
-        self._sim_t = t
+    def set_people(self, people):
+        self._people = people
         if self.show_people:
             self.update()
 
@@ -222,11 +221,6 @@ class MapView(QWidget):
                 p.setBrush(QColor('#333'))
                 p.drawEllipse(self._px(sh.cx, sh.cy), sh.sx / 2 * self._scale(), sh.sy / 2 * self._scale())
 
-        # 보행자 경로 (점선)
-        p.setPen(QPen(QColor(198, 40, 40, 150), 1.6, Qt.DashLine))
-        for w in self._walkers:
-            p.drawLine(self._px(w.x1, w.y1), self._px(w.x2, w.y2))
-
         # 이름표
         for sh in self._shapes:
             _, _, txt = PLAN_STYLE.get(sh.kind, (None, None, None))
@@ -332,11 +326,10 @@ class MapView(QWidget):
             for a, b in zip(self._trail, self._trail[1:]):
                 p.drawLine(self._px(*a), self._px(*b))
 
-        # 사람: world 파일의 걷는 경로 + 시뮬레이션 시각으로 계산한 '정답 위치' (시뮬레이션에서만 가능)
-        if self.show_people and self._sim_t is not None and self._sim_t > 0:
+        # 사람: Gazebo가 알려 주는 '정답 위치' (시뮬레이션에서만 가능)
+        if self.show_people and self._people:
             sc = self._scale()
-            for w in self._walkers:
-                x, y, yaw = w.pose_at(self._sim_t)
+            for x, y, yaw in self._people:
                 c = self._px(x, y)
                 p.setPen(QPen(QColor('#6a1b9a'), 1.5))
                 p.setBrush(QColor(156, 39, 176, 90))                     # 사람 주변 0.5 m
@@ -346,9 +339,8 @@ class MapView(QWidget):
                 head = self._px(x + 0.12 * math.cos(yaw), y + 0.12 * math.sin(yaw))
                 p.setBrush(QColor('#f3d1b5'))                            # 머리 (보는 방향 쪽)
                 p.drawEllipse(head, 0.1 * sc, 0.1 * sc)
-            if self._walkers:
-                x, y, _ = self._walkers[0].pose_at(self._sim_t)
-                self._label(p, x + 0.9, y + 0.55, '사람 (시뮬레이션 정답)', '#6a1b9a', 8, True, bg=True)
+            x, y, _ = self._people[0]
+            self._label(p, x + 0.9, y + 0.55, '사람 (시뮬레이션 정답)', '#6a1b9a', 8, True, bg=True)
 
         # 인터록: 지게차가 작업 중인 통로의 팔레트 → 빨간 굵은 테두리 + '팔 금지'
         for color in self._interlock:

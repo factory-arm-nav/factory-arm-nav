@@ -27,13 +27,14 @@ from dataclasses import dataclass
 import numpy as np
 import rclpy
 from factory_interfaces.msg import Inventory, SafetyAlert
+from geometry_msgs.msg import PoseArray
 from nav_msgs.msg import OccupancyGrid, Path
 from sensor_msgs.msg import Image
 from PySide6.QtCore import QObject, Signal
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from builtin_interfaces.msg import Time as TimeMsg
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Empty, String
 from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformListener
 
@@ -59,6 +60,8 @@ class RosQtBridge(QObject):
     time_reset = Signal()                    # 시뮬레이션 시간이 뒤로 감 (다시 시작) → 화면의 자취·경로 지우기
     e_stop_state = Signal(bool)              # /e_stop 현재 값 (어느 화면에서 눌러도 같이 보임)
     pose_image = Signal(object)              # /safety/pose_image: np.ndarray (행, 열, 3) BGR — 자세추정 그림
+    people_received = Signal(object)         # [(x, y, yaw), ...] 걷는 사람 실제 위치 (시뮬레이션에만 있음)
+    people_event = Signal(str)               # 사람이 멈춤·비켜섬·뛰어듦 글
 
     def __init__(self, node_name: str, robot_frame: str = 'base_link', map_frame: str = 'map',
                  pose_rate_hz: float = 10.0, odom_frame: str = 'odom'):
@@ -113,6 +116,11 @@ class RosQtBridge(QObject):
         n.create_subscription(Bool, '/e_stop', lambda m: self.e_stop_state.emit(bool(m.data)), latched)
         n.create_subscription(Image, '/safety/pose_image', self._on_pose_image, qos_profile_sensor_data)
 
+        # 시뮬레이션의 걷는 사람 (factory_gazebo/plugins/people_controller.py)
+        n.create_subscription(PoseArray, '/people/poses', self._on_people, 10)
+        n.create_subscription(String, '/people/event', lambda m: self.people_event.emit(m.data), 10)
+        self._surprise_pub = n.create_publisher(Empty, '/people/surprise', 10)
+
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, n)
         n.create_timer(self._pose_period, self._poll_pose)
@@ -142,6 +150,15 @@ class RosQtBridge(QObject):
         if self.node is not None:
             self._e_stop_pub.publish(Bool(data=bool(on)))
 
+    def surprise_person(self):
+        """돌발 보행자: 60초 안에 가까운 사람이 달리는 지게차 앞으로 뛰어든다 (긴급제동 시험)."""
+        if self.node is not None:
+            self._surprise_pub.publish(Empty())
+
+    def _on_people(self, msg: PoseArray):
+        self.people_received.emit([(p.position.x, p.position.y, 2 * math.atan2(p.orientation.z, p.orientation.w))
+                                   for p in msg.poses])
+
     def _on_pose_image(self, msg: Image):
         if msg.encoding not in ('bgr8', 'rgb8'):
             return
@@ -159,7 +176,7 @@ class RosQtBridge(QObject):
         self.path_received.emit([(p.pose.position.x, p.pose.position.y) for p in msg.poses])
 
     def _poll_pose(self):
-        if self._sim_stamp is not None:     # 10 Hz (사람 위치 계산에도 씀)
+        if self._sim_stamp is not None:     # 10 Hz
             self.sim_time.emit(self._sim_stamp.sec + self._sim_stamp.nanosec * 1e-9)
         try:
             t = self._tf_buffer.lookup_transform(self._map_frame, self._robot_frame, rclpy.time.Time())

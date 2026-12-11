@@ -45,33 +45,23 @@
     </model>
   </xacro:macro>
 
-  <!-- 두 점 사이를 왕복하는 사람: 걷는 시간·방향은 거리와 속도로 계산, 끝에서 0.8초 동안 돌아섬 -->
-  <xacro:macro name="walker" params="name x1 y1 x2 y2 speed">
-    <xacro:property name="walk_dist" value="${sqrt((x2-x1)**2 + (y2-y1)**2)}"/>
-    <xacro:property name="t1" value="${walk_dist/speed}"/>
-    <xacro:property name="go" value="${atan2(y2-y1, x2-x1)}"/>
-    <xacro:property name="back" value="${atan2(y1-y2, x1-x2)}"/>
+  <!-- 걷는 사람. 움직임은 plugins/people_controller.py가 정함 (길 고르기, 지게차 보고 멈추기, 돌발) -->
+  <xacro:macro name="worker" params="name">
     <actor name="${name}">
       <skin>
         <filename>https://fuel.gazebosim.org/1.0/Mingfei/models/actor/tip/files/meshes/walk.dae</filename>
         <scale>1.0</scale>
       </skin>
-      <animation name="walk">
-        <filename>https://fuel.gazebosim.org/1.0/Mingfei/models/actor/tip/files/meshes/walk.dae</filename>
-        <interpolate_x>true</interpolate_x>
-      </animation>
-      <script>
-        <loop>true</loop>
-        <auto_start>true</auto_start>
-        <trajectory id="0" type="walk">
-          <waypoint><time>0</time><pose>${x1} ${y1} 1.0 0 0 ${go}</pose></waypoint>
-          <waypoint><time>${t1}</time><pose>${x2} ${y2} 1.0 0 0 ${go}</pose></waypoint>
-          <waypoint><time>${t1+0.8}</time><pose>${x2} ${y2} 1.0 0 0 ${back}</pose></waypoint>
-          <waypoint><time>${2*t1+0.8}</time><pose>${x1} ${y1} 1.0 0 0 ${back}</pose></waypoint>
-          <waypoint><time>${2*t1+1.6}</time><pose>${x1} ${y1} 1.0 0 0 ${go}</pose></waypoint>
-        </trajectory>
-      </script>
+      <xacro:worker_animation name="stand"/>
+      <xacro:worker_animation name="walk"/>
+      <xacro:worker_animation name="run"/>
     </actor>
+  </xacro:macro>
+  <xacro:macro name="worker_animation" params="name">
+    <animation name="${name}">
+      <filename>https://fuel.gazebosim.org/1.0/Mingfei/models/actor/tip/files/meshes/${name}.dae</filename>
+      <interpolate_x>true</interpolate_x>
+    </animation>
   </xacro:macro>
 
   <world name="factory">
@@ -211,15 +201,15 @@
     </include>
 
     <!-- ===================================================================
-         걷는 사람 3명 (안전 시험용, with_person=true일 때만)
+         걷는 사람 3명 (안전 시험용, with_person=true일 때만). 처음에는 원점에 있다가 첫 물리 스텝에 제자리로 감
          =================================================================== -->
     <xacro:if value="$(arg with_person)">
-      <!-- 횡단보도: 대기점·출고장 ↔ 분류 셀 사이 지게차 경로를 가로지름 (안전 시험의 주 대상) -->
-      <xacro:walker name="worker_crosswalk" x1="-4.5" y1="-5.4" x2="-4.5" y2="5.4" speed="1.0"/>
-      <!-- 북쪽 통로: 랙 앞을 따라 걸음 -->
-      <xacro:walker name="worker_north" x1="-9.0" y1="6.2" x2="4.5" y2="6.2" speed="1.1"/>
-      <!-- 남쪽 통로: 반대 방향에서 출발 -->
-      <xacro:walker name="worker_south" x1="4.5" y1="-6.2" x2="-9.0" y2="-6.2" speed="0.9"/>
+      <xacro:worker name="worker_1"/>
+      <xacro:worker name="worker_2"/>
+      <xacro:worker name="worker_3"/>
+      <plugin filename="gz-sim-python-system-loader-system" name="gz::sim::systems::PythonSystemLoader">
+        <module_name>people_controller</module_name>
+      </plugin>
     </xacro:if>
   </world>
 </sdf>

@@ -96,8 +96,8 @@ class ControlWindow(QMainWindow):
         self._pose = None
         self._fetch_active = False      # 반출 미션 진행 중 (누가 시작했든)
         self._fetch_ready = False       # 반출 미션 서버가 떠 있음
-        shapes, walkers = load_layout()
-        self.map_view = MapView(self.zone, shapes, walkers, room_bounds(shapes), load_photo())
+        shapes = load_layout()
+        self.map_view = MapView(self.zone, shapes, room_bounds(shapes), load_photo())
 
         # ---- 지도 위: 배경 고르기 ----
         bg_bar = QHBoxLayout()
@@ -115,7 +115,7 @@ class ControlWindow(QMainWindow):
                 rb.setChecked(True)
         bg_bar.addSpacing(20)
         self.chk_people = QCheckBox('사람 표시 (시뮬레이션 정답 위치)')
-        self.chk_people.setToolTip('world 파일의 걷는 경로와 시뮬레이션 시간으로 계산한 위치입니다.\n'
+        self.chk_people.setToolTip('Gazebo가 알려 주는 걷는 사람의 실제 위치입니다.\n'
                                    '실제 공장에는 없는 정보라, 2주차에 지게차 카메라·라이다로 찾은 사람을 따로 표시합니다.')
         self.chk_people.toggled.connect(lambda on: self.map_view.set_show_people(on))
         bg_bar.addWidget(self.chk_people)
@@ -172,7 +172,8 @@ class ControlWindow(QMainWindow):
         bridge.e_stop_state.connect(self._on_e_stop)
         bridge.pose_image.connect(self._on_pose_image)
         bridge.time_reset.connect(self._on_time_reset)
-        bridge.sim_time.connect(self.map_view.set_sim_time)
+        bridge.people_received.connect(self.map_view.set_people)
+        bridge.people_event.connect(self._on_people_event)
         bridge.sim_time.connect(self._on_sim_time)
         self.cmd.nav_started.connect(self._on_nav_started)
         self.cmd.nav_feedback.connect(self._on_nav_feedback)
@@ -359,6 +360,18 @@ class ControlWindow(QMainWindow):
         g.addWidget(self.chk_stop_on_close, 4, 0, 1, 3)
         v.addWidget(box)
 
+        pbox = QGroupBox('걷는 사람 (사람 포함으로 시작했을 때)')
+        pv = QVBoxLayout(pbox)
+        self.btn_surprise = QPushButton('돌발 보행자 (긴급제동 시험)')
+        self.btn_surprise.setToolTip('60초 안에, 가까이 있는 사람이 달리는 지게차 앞으로 뛰어듭니다.\n'
+                                     '지게차가 달리고 있지 않으면 달릴 때까지 기다립니다.')
+        self.btn_surprise.clicked.connect(self._on_surprise)
+        pv.addWidget(self.btn_surprise)
+        self.lbl_people = QLabel('사람 움직임: —')
+        self.lbl_people.setWordWrap(True)
+        pv.addWidget(self.lbl_people)
+        v.addWidget(pbox)
+
         note = QLabel('• 사람 포함·Gazebo 창 설정은 시작할 때 정해집니다. 바꾸면 [다시 시작]을 누르세요.\n'
                       '• 터미널 등 다른 곳에서 띄운 시뮬레이션도 [종료]로 끌 수 있습니다.\n'
                       '  관제 GUI가 그 실행 안에서 떠 있었다면 GUI 창도 같이 닫힙니다.\n'
@@ -402,6 +415,15 @@ class ControlWindow(QMainWindow):
             return
         self.cmd.clear_tour()
         self._send(f'지도 지점 ({x:.1f}, {y:.1f})', x, y, yaw)
+
+    def _on_surprise(self):
+        self.bridge.surprise_person()
+        self.lbl_people.setText('사람 움직임: 돌발 요청함 (지게차가 달릴 때 뛰어듭니다)')
+
+    def _on_people_event(self, text):
+        self.lbl_people.setText(f'사람 움직임: {text}')
+        if '돌발' in text or '놀라' in text:
+            self.statusBar().showMessage(text, 5000)
 
     def _on_sim_time(self, t):
         if int(t) != getattr(self, '_title_sec', None):   # 창 제목은 1초에 한 번만

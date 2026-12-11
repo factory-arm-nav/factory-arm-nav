@@ -42,32 +42,6 @@ class Shape:
     height: float = 0.0
 
 
-@dataclass
-class WalkerRoute:
-    name: str
-    x1: float
-    y1: float
-    x2: float
-    y2: float
-    waypoints: list = None   # [(시각 s, x, y, 방향 rad), ...] world 파일의 trajectory 그대로
-    loop: bool = True
-
-    def pose_at(self, t: float):
-        """시뮬레이션 시각 t에서 사람 위치 (x, y, 방향). actor는 시각 0에 출발해 경로를 반복한다."""
-        wps = self.waypoints
-        if not wps:
-            return self.x1, self.y1, 0.0
-        period = wps[-1][0]
-        if self.loop and period > 0:
-            t = t % period
-        t = max(wps[0][0], min(t, wps[-1][0]))
-        for (t0, x0, y0, a0), (t1, x1, y1, a1) in zip(wps, wps[1:]):
-            if t0 <= t <= t1:
-                r = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
-                return x0 + (x1 - x0) * r, y0 + (y1 - y0) * r, a1 if r > 0.5 else a0
-        return wps[-1][1], wps[-1][2], wps[-1][3]
-
-
 def _nums(text):
     return [float(v) for v in text.split()]
 
@@ -79,9 +53,9 @@ def world_sdf_text(with_person: bool = True) -> str:
 
 
 def load_layout():
-    """(구조물 목록, 보행자 경로 목록)을 돌려준다."""
-    world = ET.fromstring(world_sdf_text(with_person=True)).find('world')
-    shapes, walkers = [], []
+    """구조물 목록을 돌려준다."""
+    world = ET.fromstring(world_sdf_text(with_person=False)).find('world')
+    shapes = []
     for m in world.findall('model'):
         name = m.get('name')
         pose = _nums(m.findtext('pose', '0 0 0 0 0 0'))
@@ -95,13 +69,7 @@ def load_layout():
             continue
         sx, sy, sz = _nums(box.text)
         shapes.append(Shape(name, kind[0], kind[1], pose[0], pose[1], sx, sy, pose[5], sz))
-    for a in world.findall('actor'):
-        wps = [(float(w.findtext('time')), *_nums(w.findtext('pose'))) for w in a.findall('.//waypoint')]
-        if len(wps) >= 2:
-            loop = (a.findtext('.//script/loop', 'true').strip().lower() == 'true')
-            walkers.append(WalkerRoute(a.get('name'), wps[0][1], wps[0][2], wps[1][1], wps[1][2],
-                                       [(w[0], w[1], w[2], w[6]) for w in wps], loop))
-    return shapes, walkers
+    return shapes
 
 
 # 방 범위: 벽 바깥쪽 끝 (도면·사진 배경의 화면 범위로 씀)

@@ -1,0 +1,300 @@
+"""걷는 사람의 판단 (Gazebo와 무관한 순수 Python → 시뮬레이션 없이 시험 가능: scripts/people_test.py)
+
+  길      : 통로·횡단보도·작업 구역의 지점들을 이은 그물에서 목적지를 무작위로 고르고, 그때마다 다른 길로 감.
+            지점을 조금씩 비껴 지나고 방향을 천천히 틀어 곡선으로 걸음. 도착하면 잠깐 서서 일하다 다음 목적지로
+  지게차  : 가만히 걸으면 부딪힐 것 같으면 0.3~0.7초 뒤 멈춰 서서 지게차를 봄 → 지나가면 다시 걸음.
+            지게차가 먼저 멈춰 기다리면 1.5~3초 뒤 사람이 먼저 지나감 (서로 기다리며 멈춰 있지 않게)
+  한눈팔기: 사람마다 정해진 확률로, 이번 길은 지게차를 못 보고 걸음 → 코앞에서야 놀라 멈춤 = 긴급제동 상황
+  돌발    : surprise()를 부르면 닿을 수 있는 사람이 달리는 지게차 앞으로 뛰어들었다가 놀라 멈춤
+"""
+import heapq
+import math
+import random
+
+FRONT, BACK, HALF = 1.1, 0.5, 0.3        # 지게차 외곽 (Nav2 footprint) [m]
+BODY = 0.25                              # 사람 반지름 [m]
+NODES = {
+    'n1': (-8.8, 6.2), 'n2': (-6.5, 6.2), 'n3': (-4.5, 6.2), 'n4': (-1.5, 6.2), 'n5': (1.5, 6.2), 'n6': (4.6, 6.0),
+    's1': (-8.8, -6.2), 's2': (-6.5, -6.2), 's3': (-4.5, -6.2), 's4': (-1.5, -6.2), 's5': (1.5, -6.2), 's6': (4.6, -6.0),
+    'c1': (-4.5, 4.0), 'c2': (-4.5, 1.6), 'c3': (-4.5, -1.6), 'c4': (-4.5, -4.0),     # 횡단보도
+    'w1': (-7.0, 3.4), 'w2': (-6.6, 0.4), 'w3': (-7.0, -2.6),                         # 출고장 앞
+    'm1': (-2.6, 3.6), 'm2': (-2.6, -3.6),                                            # 분류 셀 서쪽
+    'e1': (2.5, 4.3), 'e2': (2.4, 0.0), 'e3': (2.5, -4.3), 'e4': (5.0, 3.4), 'e5': (5.0, -4.0)}   # 동쪽
+EDGES = ('n1-n2 n2-n3 n3-n4 n4-n5 n5-n6 s1-s2 s2-s3 s3-s4 s4-s5 s5-s6 n3-c1 c1-c2 c2-c3 c3-c4 c4-s3 '
+         'w1-n2 w1-c1 w1-c2 w1-w2 w2-c2 w2-c3 w2-w3 w3-c3 w3-c4 w3-s2 m1-c1 m1-c2 m1-n4 m1-e1 m2-c4 m2-c3 m2-s4 m2-e3 '
+         'e1-n5 e1-e4 e1-e2 e2-e3 e3-s5 e3-e5 e4-n6 e5-s6').split()
+# 사람이 들어가지 않는 곳 (x0, x1, y0, y1): 벽 안쪽은 ROOM, 나머지는 world 파일의 구조물 + 분류 셀·팔레트·출고장
+ROOM = (-9.7, 5.7, -7.7, 7.7)
+BLOCKS = [(-9.5, -3.5, 7.0, 7.8), (1.5, 5.5, 7.0, 7.8), (-9.5, -3.5, -7.8, -7.0), (1.5, 5.5, -7.8, -7.0),
+          (-6.2, -5.8, 4.8, 5.2), (-6.2, -5.8, -5.2, -4.8), (3.3, 3.7, 2.8, 3.2), (3.3, 3.7, -3.2, -2.8),
+          (4.6, 6.0, -2.0, 1.0), (-9.9, -9.6, -4.4, -3.6), (-1.0, 1.35, -2.0, 2.6), (-8.65, -7.95, -1.85, 1.85)]
+
+
+def wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def clearance(robot, px, py):
+    """지게차 외곽과 사람 몸 사이 간격 [m]. robot = (x, y, yaw, v, w) 또는 None."""
+    if robot is None:
+        return 99.0
+    dx, dy = px - robot[0], py - robot[1]
+    c, s = math.cos(robot[2]), math.sin(robot[2])
+    u, v = dx * c + dy * s, -dx * s + dy * c
+    ox, oy = max(-BACK - u, 0.0, u - FRONT), max(abs(v) - HALF, 0.0)
+    return math.hypot(ox, oy) - BODY
+
+
+def min_future(robot, px, py, vx, vy, horizon):
+    """지금처럼 움직일 때 앞으로 horizon초 동안 (가장 좁은 간격, 그 시각)."""
+    best, when = clearance(robot, px, py), 0.0
+    if robot is None:
+        return best, when
+    x, y, yaw, v, w = robot
+    dt = 0.2
+    for i in range(1, int(horizon / dt) + 1):
+        yaw += w * dt
+        x += v * math.cos(yaw) * dt
+        y += v * math.sin(yaw) * dt
+        c = clearance((x, y, yaw, v, w), px + vx * i * dt, py + vy * i * dt)
+        if c < best:
+            best, when = c, i * dt
+    return best, when
+
+
+def push_out(x, y, margin=0.3):
+    """벽·구조물 안으로 들어간 위치를 가장 가까운 바깥으로 밀어냄."""
+    x = min(max(x, ROOM[0] + margin), ROOM[1] - margin)
+    y = min(max(y, ROOM[2] + margin), ROOM[3] - margin)
+    for x0, x1, y0, y1 in BLOCKS:
+        x0, x1, y0, y1 = x0 - margin, x1 + margin, y0 - margin, y1 + margin
+        if x0 < x < x1 and y0 < y < y1:
+            d = {(x0, y): x - x0, (x1, y): x1 - x, (x, y0): y - y0, (x, y1): y1 - y}
+            x, y = min(d, key=d.get)
+    return x, y
+
+
+def line_free(x0, y0, x1, y1):
+    n = max(2, int(math.hypot(x1 - x0, y1 - y0) / 0.2))
+    return all(push_out(*p, 0.2) == p for p in ((x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n) for i in range(n + 1)))
+
+
+class Person:
+    def __init__(self, name, node, speed, careless, rng):
+        self.name, self.rng, self.base, self.careless = name, rng, speed, careless
+        self.label = name.replace('worker_', '작업자 ')      # 화면에 보일 이름
+        self.x, self.y = NODES[node]
+        self.node, self.yaw, self.v = node, rng.uniform(-3, 3), 0.0
+        self.state, self.until = 'PAUSE', rng.uniform(0, 3)
+        self.path, self.blind, self.danger_since, self.safe_since, self.go_until = [], False, None, None, 0.0
+        self.react, self.patience, self.blocked, self.phase = 0.5, 2.0, 0.0, rng.uniform(0, 6)
+        self.clear, self.back = 99.0, False                # back: 지게차를 본 채 뒷걸음질
+
+    # ---- 길 고르기
+    def plan(self, avoid=None):
+        rng = self.rng
+        here = min(NODES, key=lambda k: math.hypot(NODES[k][0] - self.x, NODES[k][1] - self.y)
+                   + (0 if line_free(self.x, self.y, *NODES[k]) else 50))
+        goal = rng.choice([k for k, p in NODES.items() if math.hypot(p[0] - self.x, p[1] - self.y) > 3.5])
+        cost = {}
+        for e in EDGES:                      # 길이에 매번 다른 배율 → 같은 목적지도 다른 길
+            a, b = e.split('-')
+            w = math.dist(NODES[a], NODES[b]) * rng.uniform(0.6, 1.7)
+            if avoid and min(math.dist(NODES[a], avoid), math.dist(NODES[b], avoid)) < 2.0:
+                w += 20
+            cost.setdefault(a, []).append((b, w))
+            cost.setdefault(b, []).append((a, w))
+        q, seen = [(0.0, here, [here])], set()
+        while q:
+            d, k, p = heapq.heappop(q)
+            if k == goal:
+                break
+            if k in seen:
+                continue
+            seen.add(k)
+            for b, w in cost[k]:
+                heapq.heappush(q, (d + w, b, p + [b]))
+        if len(p) > 1 and line_free(self.x, self.y, *NODES[p[1]]):
+            p = p[1:]
+        self.path = [push_out(NODES[k][0] + rng.uniform(-0.45, 0.45), NODES[k][1] + rng.uniform(-0.45, 0.45), 0.45)
+                     for k in p]
+        self.node = goal
+        self.blind = rng.random() < self.careless
+        self.cruise = self.base * rng.uniform(0.85, 1.15)
+
+    def set(self, state, until=0.0):
+        self.state, self.until, self.danger_since, self.safe_since = state, until, None, None
+        self.shock = until - 1.2 if state == 'STARTLED' else 0.0
+
+    # ---- 한 번 판단 (dt초). 이벤트 글이 있으면 돌려줌
+    def step(self, t, dt, robot, others):
+        ev = None
+        self.clear = c = clearance(robot, self.x, self.y)
+        moving = robot is not None and abs(robot[3]) > 0.08
+        turning = robot is not None and abs(robot[4]) > 0.1
+        moving = moving or turning
+        target, speed, face, self.back = None, 0.0, None, False
+        if self.state == 'PAUSE':
+            if moving and min_future(robot, self.x, self.y, 0, 0, 2.0)[0] < 0.7:     # 서서 일하다가도 지게차가 오면 비킴
+                self.set('WAIT', t)
+                self.patience = self.rng.uniform(1.5, 3.0)
+            elif t >= self.until:
+                self.plan()
+                self.set('WALK')
+        if self.state == 'DASH':
+            target, speed = self.dash_point(robot), 1.9
+            near = math.hypot(target[0] - self.x, target[1] - self.y) < 0.3
+            if near or c < 1.0 or t > self.until:
+                ev = f'{self.label}: 지게차 앞에서 놀라 멈춤 (간격 {c:.1f} m)'
+                self.set('STARTLED', t + 2.5)
+        if self.state == 'STARTLED':
+            target, speed = None, 0.0
+            face = robot
+            if t >= self.until or (moving and c < 0.6 and t > self.shock):     # 굳어 있다가도 계속 다가오면 물러남
+                self.blind = False
+                self.patience = self.rng.uniform(1.0, 2.0)
+                self.set('WAIT', t)                        # 정신 차리고 비켜선 뒤 다시 걸음
+        if self.state == 'WALK':
+            if not self.path:
+                self.set('PAUSE', t + self.rng.uniform(2, 8))
+            else:
+                target, speed = self.path[0], self.cruise * (1 + 0.08 * math.sin(0.7 * t + self.phase))
+                if math.hypot(target[0] - self.x, target[1] - self.y) < (0.45 if len(self.path) > 1 else 0.2):
+                    self.path.pop(0)
+                vx, vy = speed * math.cos(self.yaw), speed * math.sin(self.yaw)
+                fut, when = min_future(robot, self.x, self.y, vx, vy, 2.6)
+                if moving and self.blind and (c < 0.8 or (fut < 0.1 and when < 0.9)):
+                    ev = f'{self.label}: 한눈팔다 지게차를 보고 놀라 멈춤 (간격 {c:.1f} m)'
+                    self.set('STARTLED', t + self.rng.uniform(1.2, 2.2))
+                    speed = 0.0
+                elif moving and not self.blind and t > self.go_until and fut < 0.8 and c < 4.5:
+                    if self.danger_since is None:
+                        self.danger_since, self.react = t, self.rng.uniform(0.3, 0.7)
+                    elif t - self.danger_since > self.react:
+                        ev = f'{self.label}: 지게차를 보고 멈춤 (간격 {c:.1f} m)'
+                        self.set('WAIT', t)
+                        self.patience, speed = self.rng.uniform(1.5, 3.0), 0.0
+                else:
+                    self.danger_since = None
+        if self.state == 'WAIT':
+            target, speed, face = None, 0.0, robot
+            stand, _ = min_future(robot, self.x, self.y, 0, 0, 2.5)
+            if robot is not None and (c < 0.8 or turning and c < 1.3):     # 너무 가까움(돌 때는 포크가 휘두름) → 물러남
+                away = self.away(robot)
+                target, speed, self.back = (self.x + math.cos(away), self.y + math.sin(away)), 0.9, True
+            elif moving and stand < 0.6:                          # 서 있으면 치일 자리 → 지게차 길에서 옆으로 비켜섬
+                side = math.copysign(1, -math.sin(robot[2]) * (self.x - robot[0]) + math.cos(robot[2]) * (self.y - robot[1]))
+                target = (self.x - side * math.sin(robot[2]), self.y + side * math.cos(robot[2]))
+                speed, self.back = 0.9, True
+            th = math.atan2(self.path[0][1] - self.y, self.path[0][0] - self.x) if self.path else self.yaw
+            walk, _ = min_future(robot, self.x, self.y, self.base * math.cos(th), self.base * math.sin(th), 2.6)
+            if (moving and walk > 1.0) or not moving:
+                self.safe_since = self.safe_since or t
+                if t - self.safe_since > (0.6 if moving else self.patience):
+                    self.go_until = t + (0.0 if moving else 4.0)
+                    ev = f'{self.label}: {"지게차가 지나가서" if moving else "지게차가 기다려 줘서"} 다시 걸음'
+                    self.set('WALK')
+            else:
+                self.safe_since = None
+        self.move(dt, target, speed, face, robot, others, t)
+        return ev
+
+    def away(self, robot):
+        """0.5 m 움직였을 때 (지금 + 1초 뒤) 지게차와 가장 멀어지는 방향. 벽·구조물 쪽은 뺌."""
+        def gain(a):
+            q = (self.x + 0.5 * math.cos(a), self.y + 0.5 * math.sin(a))
+            return min_future(robot, *q, 0, 0, 1.0)[0] + 0.3 * clearance(robot, *q) if push_out(*q) == q else -9.0
+        return max((i * math.pi / 8 for i in range(16)), key=gain)
+
+    def dash_point(self, robot):
+        """지게차 진행 방향으로 포크 끝 앞 1.3 m."""
+        d = FRONT + 1.3
+        return push_out(robot[0] + d * math.cos(robot[2]), robot[1] + d * math.sin(robot[2]))
+
+    def move(self, dt, target, speed, face, robot, others, t):
+        acc = 1.6 if speed > self.v else 3.5
+        self.v += max(-acc * dt, min(acc * dt, speed - self.v))
+        if target is None or self.back:
+            want = math.atan2(face[1] - self.y, face[0] - self.x) if face is not None else self.yaw
+            if self.v < 0.15 or self.back:
+                self.yaw = wrap(self.yaw + max(-2.5 * dt, min(2.5 * dt, wrap(want - self.yaw))))
+        else:
+            want = math.atan2(target[1] - self.y, target[0] - self.x)
+            if self.state == 'WALK':
+                far = math.hypot(target[0] - self.x, target[1] - self.y) > 1.0
+                want += 0.14 * math.sin(0.5 * t + 2 * self.phase) if far else 0.0     # 살짝 휘며 걸음
+                for o in others:                                                    # 마주 오는 사람은 오른쪽으로 비킴
+                    dx, dy = o.x - self.x, o.y - self.y
+                    if math.hypot(dx, dy) < 1.4 and abs(wrap(math.atan2(dy, dx) - self.yaw)) < 0.9:
+                        want -= 0.7
+                if self.clear < 1.0 and robot is not None:                            # 서 있는 지게차는 돌아감
+                    away = math.atan2(self.y - robot[1], self.x - robot[0])
+                    if abs(wrap(want - away)) > math.pi / 2:
+                        want = away + math.copysign(math.pi / 2, wrap(want - away))
+            turn = 5.0 if self.state in ('DASH', 'WAIT') else 2.4
+            err = wrap(want - self.yaw)
+            self.yaw = wrap(self.yaw + max(-turn * dt, min(turn * dt, err)))
+            if abs(err) > 1.0:
+                self.v = min(self.v, 0.35)                 # 크게 돌 때는 거의 제자리에서
+        go = math.atan2(target[1] - self.y, target[0] - self.x) if self.back else self.yaw
+        nx, ny = push_out(self.x + self.v * math.cos(go) * dt, self.y + self.v * math.sin(go) * dt)
+        nc = clearance(robot, nx, ny)
+        if nc < 0.5 and nc < self.clear:                   # 지게차로 걸어 들어가지 않음
+            nx, ny, self.v = self.x, self.y, 0.0
+        d = math.hypot(nx - self.x, ny - self.y)
+        if d > 2.0 * dt:                                   # 구조물 밖으로 밀려날 때도 순간 이동하지 않음
+            nx, ny = self.x + (nx - self.x) * 2.0 * dt / d, self.y + (ny - self.y) * 2.0 * dt / d
+        for o in others:
+            if math.hypot(nx - o.x, ny - o.y) < 0.5 and math.hypot(nx - o.x, ny - o.y) < math.hypot(self.x - o.x, self.y - o.y):
+                nx, ny, self.v = self.x, self.y, 0.0
+        moved = math.hypot(nx - self.x, ny - self.y)
+        self.blocked = self.blocked + dt if self.state == 'WALK' and moved < 0.15 * dt else 0.0
+        if self.blocked > 3.0:                             # 막혔으면 다른 길로
+            self.blocked = 0.0
+            self.plan(avoid=robot[:2] if robot else None)
+            o = min(others, key=lambda o: math.hypot(o.x - self.x, o.y - self.y), default=None)
+            if o is not None and math.hypot(o.x - self.x, o.y - self.y) < 0.8:      # 사람끼리 막힘 → 서로 물러남
+                a = math.atan2(self.y - o.y, self.x - o.x) + self.rng.uniform(-0.6, 0.6)
+                self.path.insert(0, push_out(self.x + 1.2 * math.cos(a), self.y + 1.2 * math.sin(a), 0.45))
+        self.x, self.y, self.v = nx, ny, (moved / dt if moved < self.v * dt * 0.5 else self.v)
+
+
+class Crowd:
+    def __init__(self, names, seed=None):
+        self.seed = seed if seed is not None else random.randrange(10 ** 6)
+        rng = random.Random(self.seed)
+        # (출발 지점, 걷는 속도, 한눈팔 확률)
+        setup = [('c1', 1.1, 0.15), ('n5', 1.25, 0.3), ('s4', 0.95, 0.45)]
+        self.people = [Person(n, *setup[i % 3], random.Random(rng.random())) for i, n in enumerate(names)]
+        self.want_surprise = None
+
+    def surprise(self, t):
+        """돌발 요청: 60초 안에 지게차가 달리고 닿을 수 있는 사람이 있으면 뛰어듦."""
+        self.want_surprise = t + 60.0
+
+    def step(self, t, dt, robot):
+        events = []
+        if self.want_surprise is not None:
+            if t > self.want_surprise:
+                self.want_surprise = None
+                events.append('돌발 취소: 60초 동안 달리는 지게차 근처에 사람이 없었음')
+            elif robot is not None and robot[3] > 0.4 and abs(robot[4]) < 0.3:
+                best = None
+                for p in self.people:
+                    for i in range(2, 21):                 # 지게차가 i*0.2초 뒤 있을 곳 앞까지 1.9 m/s로 갈 수 있나
+                        d = robot[3] * i * 0.2 + FRONT + 1.3
+                        q = (robot[0] + d * math.cos(robot[2]), robot[1] + d * math.sin(robot[2]))
+                        if math.dist(q, (p.x, p.y)) <= 1.9 * i * 0.2 - 0.3 and push_out(*q) == q \
+                                and line_free(p.x, p.y, *q):
+                            if best is None or i < best[0]:
+                                best = (i, p)
+                            break
+                if best:
+                    best[1].set('DASH', t + best[0] * 0.2 + 1.0)
+                    self.want_surprise = None
+                    events.append(f'돌발: {best[1].label}, 지게차 앞으로 뛰어듦')
+        for p in self.people:
+            e = p.step(t, dt, robot, [o for o in self.people if o is not p])
+            if e:
+                events.append(e)
+        return events

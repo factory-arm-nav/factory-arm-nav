@@ -112,6 +112,13 @@ def make_bridge_config(base_file, robot_description):
             topic = plugin.findtext(tag)
             entries.append({'ros_topic_name': topic, 'gz_topic_name': topic,
                             'ros_type_name': ros_type, 'gz_type_name': gz_type, 'direction': direction})
+    if os.environ.get('FACTORY_WITH_PERSON') == 'true':      # 걷는 사람 (factory_gazebo/plugins/people_controller.py)
+        for topic, ros_type, gz_type, direction in (
+                ('/people/poses', 'geometry_msgs/msg/PoseArray', 'gz.msgs.Pose_V', 'GZ_TO_ROS'),
+                ('/people/event', 'std_msgs/msg/String', 'gz.msgs.StringMsg', 'GZ_TO_ROS'),
+                ('/people/surprise', 'std_msgs/msg/Empty', 'gz.msgs.Empty', 'ROS_TO_GZ')):
+            entries.append({'ros_topic_name': topic, 'gz_topic_name': topic,
+                            'ros_type_name': ros_type, 'gz_type_name': gz_type, 'direction': direction})
     tmp = tempfile.NamedTemporaryFile('w', prefix='forklift_bridge_', suffix='.yaml', delete=False)
     yaml.safe_dump(entries, tmp, sort_keys=False, allow_unicode=True)
     tmp.close()
