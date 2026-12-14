@@ -130,15 +130,18 @@ class SafetyMonitor(Node):
 
         from ultralytics import YOLO                    # 가상환경에만 있음 → 늦게 불러 오류 메시지를 알아보기 쉽게
         import torch
-        torch.set_num_threads(2)                        # Gazebo·Nav2와 CPU를 나눠 씀
+        self.device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+        if self.device == 'cpu':
+            torch.set_num_threads(2)                    # CPU PC에서는 Gazebo·Nav2와 CPU를 나눠 씀
         ours = find_model(p('model'))
         path = ours or find_model(p('model_fallback')) or p('model_fallback')
         head = find_model(p('head')) if ours and p('head') else None     # 신경망은 학습한 모델의 관절에 맞춰져 있음
         self.head = PersonHead(head) if head else None
         self.model = YOLO(path)
         self.conf = p('conf') if ours else p('conf_fallback')
-        self.model.predict(np.zeros((480, 640, 3), np.uint8), verbose=False)   # 첫 추론 준비(약 1초)를 미리
-        self.get_logger().info(f'자세추정 모델: {path}, 방향·쓰러짐 판단: {head or "규칙 (학습한 파일 없음)"}')
+        self.model.predict(np.zeros((480, 640, 3), np.uint8), device=self.device, verbose=False)   # 첫 추론 준비를 미리
+        dev_name = f'{self.device} ({torch.cuda.get_device_name(0)})' if self.device.startswith('cuda') else 'cpu'
+        self.get_logger().info(f'자세추정 모델: {path}, 장치: {dev_name}, 방향·쓰러짐 판단: {head or "규칙 (학습한 파일 없음)"}')
 
         zp = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
         with open(zp) as f:
@@ -278,7 +281,7 @@ class SafetyMonitor(Node):
             return
         img = self.bridge.imgmsg_to_cv2(msg, 'rgb8')
         h, w = img.shape[:2]
-        res = self.model.predict(img[:, :, ::-1], conf=self.conf, classes=[0], verbose=False)[0]
+        res = self.model.predict(img[:, :, ::-1], conf=self.conf, classes=[0], device=self.device, verbose=False)[0]
         people = []
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.zeros((0, 4))
         kps = res.keypoints.xy.cpu().numpy() if res.keypoints is not None else None

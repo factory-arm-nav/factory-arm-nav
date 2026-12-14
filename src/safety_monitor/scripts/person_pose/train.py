@@ -212,13 +212,15 @@ def main():
     if a.what == 'base':
         table({'공개 모델 + 규칙': score(predict(PUB, a.split), rule)})
     elif a.what == 'yolo':
+        import torch
         from ultralytics import YOLO
+        dev = '0' if torch.cuda.is_available() else 'cpu'
         # 앞부분(특징 뽑는 층)은 공개 모델 그대로 두고 뒤만 배움: 사진이 적어 통째로 배우면 이 작업자들만 외움
         # 색(h, s, v)을 크게 바꿔 정해진 작업복·안전모 색에만 맞춰지지 않게 함
         # 사람 없는 사진(empty_scenes.py)은 라벨 파일 없이 넣으면 '아무도 없음'으로 배움
         for f in glob.glob(os.path.join(DATA, 'empty', 'train', '*.jpg')):
             shutil.copy(f, os.path.join(DATA, 'images', 'train', 'empty_' + os.path.basename(f)))
-        r = YOLO(OURS if a.more else PUB).train(data=os.path.join(DATA, 'data.yaml'), epochs=a.epochs, imgsz=640, batch=16, device='cpu', workers=4,
+        r = YOLO(OURS if a.more else PUB).train(data=os.path.join(DATA, 'data.yaml'), epochs=a.epochs, imgsz=640, batch=16, device=dev, workers=4,
                             freeze=10, optimizer='AdamW', lr0=5e-4 if a.more else 1e-3, lrf=0.05, warmup_epochs=1, hsv_h=0.4, hsv_s=0.7, hsv_v=0.4,
                             mosaic=0.5, close_mosaic=4, scale=0.3, translate=0.05, erasing=0.0, plots=False, seed=0,
                             project=os.path.join(DATA, 'runs'), name='yolo', exist_ok=True)
