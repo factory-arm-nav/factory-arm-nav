@@ -300,8 +300,8 @@ rosdep install --from-paths src --ignore-src -y
 colcon build --symlink-install && source install/setup.bash
 
 # 4) 켜고 끄기는 스크립트 하나로 (대부분 이것만 쓰면 됨)
-./factory.sh start             # 전체: 분류 로봇팔 + 지게차 + 관제 GUI + 업무 화면 (준비 약 50초)
-./factory.sh start --person    # 걷는 사람 3명 포함 → 관제 GUI 시뮬레이션 탭에 [돌발 보행자]
+./factory.sh start             # 전체: 분류 로봇팔 + 지게차 + 걷는 사람 3명 + 관제 GUI + 업무 화면 (준비 약 50초)
+./factory.sh start --no-person # 걷는 사람 없이 (가벼움)
 ./factory.sh start --forklift  # 지게차만 (준비 약 15초)
 ./factory.sh sort 4            # 상자 4개 분류
 ./factory.sh fetch BLUE        # 파랑 팔레트 반출

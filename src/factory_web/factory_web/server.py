@@ -67,7 +67,7 @@ class WebBridge(Node):
                           started=time.time(), epoch=0, sim=dict(phase='idle', message='', t=0.0))
         self.fetch_job = None                            # 반출 단계 기록을 새로 시작할 때 판단
         self.map_png = None
-        self.jpeg = {}                                   # 'pose' | 'vision' → (bytes, 받은 시각)
+        self.jpeg = {}                                   # 'pose' | 'vision' | 'cell' → (bytes, 받은 시각)
         self.last_img_t = {}
 
         zp = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
@@ -77,7 +77,10 @@ class WebBridge(Node):
             pallets={c: dict(x=p['center']['x'], y=p['center']['y'], yaw=p['center']['yaw'], aisle=p.get('aisle'))
                      for c, p in z['pallets'].items()},
             outbound=z['outbound']['slots'], standby=z['standby'], walkways=z.get('walkways', {}),
-            landmarks=z.get('landmarks', {}))
+            landmarks=z.get('landmarks', {}),
+            # 분류 셀 장비 (factory_gazebo/worlds/factory.sdf.xacro의 자리 표시와 같은 값). 라이다 지도에는 점으로만 보여서 그림으로 덧그림
+            cell=dict(conveyor=dict(x=0.85, y=0.5, sx=0.5, sy=4.0), reject=dict(x=0.85, y=-1.78, sx=0.45, sy=0.35),
+                      arm=dict(x=0.0, y=0.0, r=0.25), feed_y=2.5))
 
         n = self
         n.create_subscription(Inventory, '/inventory', self.on_inventory, 10)
@@ -92,6 +95,7 @@ class WebBridge(Node):
         n.create_subscription(PoseArray, '/people/poses', self.on_people, 10)
         n.create_subscription(Image, '/safety/pose_image', lambda m: self.on_image('pose', m), qos_profile_sensor_data)
         n.create_subscription(Image, '/vision/debug_image', lambda m: self.on_image('vision', m), qos_profile_sensor_data)
+        n.create_subscription(Image, '/cell_cam/image_raw', lambda m: self.on_image('cell', m), qos_profile_sensor_data)
 
         self.estop_pub = n.create_publisher(Bool, '/e_stop', LATCHED)
         self.surprise_pub = n.create_publisher(Empty, '/people/surprise', 10)
@@ -168,14 +172,27 @@ class WebBridge(Node):
     def on_map(self, m):
         w, h = m.info.width, m.info.height
         g = np.array(m.data, dtype=np.int16).reshape(h, w)
-        img = np.full((h, w), 14, np.uint8)             # 모름 (어두운 화면에 맞춘 회색 단계)
-        img[g == 0] = 36                                 # 빈 곳
-        img[g >= 50] = 150                               # 벽·장애물
-        # 아는 칸(빈 곳·벽)만 남기고 잘라 화면에 크게 (여유 4칸)
-        rows, cols = np.nonzero(g >= 0)
+        # 라이다로 만든 지도는 점이 흩어져 보기 어려움 → 도면처럼 다시 그림
+        #   모름 = 투명, 바닥 = 어두운 남색, 벽 = 밝은 선. 작은 점(물건·잡음 5칸 미만)은 지우고 3배로 키워 부드럽게
+        known = g >= 0
+        wall = (g >= 50).astype(np.uint8)
+        n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(wall, connectivity=8)
+        keep = np.zeros(n_lab, bool)
+        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= 5
+        wall = keep[lab].astype(np.uint8)
+        rows, cols = np.nonzero(known)                   # 아는 칸만 남기고 잘라 화면에 크게 (여유 4칸)
         r0, c0 = (max(0, rows.min() - 4), max(0, cols.min() - 4)) if len(rows) else (0, 0)
         r1, c1 = (min(h, rows.max() + 5), min(w, cols.max() + 5)) if len(rows) else (h, w)
-        img = np.flipud(img[r0:r1, c0:c1])               # 행 0 = 지도 위쪽 (y 최대)
+        known, wall = np.flipud(known[r0:r1, c0:c1]), np.flipud(wall[r0:r1, c0:c1])   # 행 0 = 지도 위쪽 (y 최대)
+        k = 3
+        big = lambda a: cv2.resize(a.astype(np.float32), None, fx=k, fy=k, interpolation=cv2.INTER_NEAREST)  # noqa: E731
+        floor_a = cv2.GaussianBlur(big(known), (3, 3), 0)
+        wall_a = cv2.GaussianBlur(big(cv2.dilate(wall, np.ones((2, 2), np.uint8))), (3, 3), 0)
+        img = np.zeros(floor_a.shape + (4,), np.float32)                     # BGRA
+        img[..., :3] = np.array([40, 31, 24], np.float32)                    # 바닥 (BGR)
+        img[..., :3] = img[..., :3] * (1 - wall_a[..., None]) + np.array([228, 208, 186], np.float32) * wall_a[..., None]
+        img[..., 3] = np.maximum(floor_a * 255, wall_a * 255)
+        img = img.clip(0, 255).astype(np.uint8)
         ok, png = cv2.imencode('.png', img)
         if ok:
             res = m.info.resolution
@@ -265,7 +282,7 @@ class WebBridge(Node):
                 pass
         log = open(os.path.expanduser('~/.cache/factory_amr_nav/web_restart.log'), 'w')
         sh = self.factory_sh
-        cmd = f'"{sh}" stop; "{sh}" start --no-gui{" --person" if person else ""}'
+        cmd = f'"{sh}" stop; "{sh}" start --no-gui{" --person" if person else " --no-person"}'
         env = dict(os.environ, FACTORY_KEEP_WEB='1')    # factory.sh stop이 이 웹 서버까지 끄지 않게
         self.restart_proc = subprocess.Popen(['bash', '-c', cmd], stdout=log, stderr=subprocess.STDOUT,
                                              stdin=subprocess.DEVNULL, start_new_session=True, env=env)

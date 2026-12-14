@@ -29,6 +29,7 @@ let lastStage = null, lastIdx = -1;
 let alertKey = '';
 let lastEpoch = null, simPhase = null;
 let shuttingDown = false;
+let view = 'map';                // 지도 칸 탭: 'map' | 'sort'
 
 // ------------------------------------------------------------ 통신
 function connect() {
@@ -113,6 +114,7 @@ function render() {
   renderSort(inv);
   renderFetch();
   renderAlerts();
+  if (view === 'sort') renderSortStats(inv);
   if (S.map && S.map.v !== mapV) loadMap();
 }
 
@@ -314,7 +316,7 @@ function drawMap(ts) {
   };
   const px = (v) => v * dpr;
 
-  g.imageSmoothingEnabled = false;
+  g.imageSmoothingEnabled = true;
   if (rot) {
     g.save(); g.translate(ox, oy + m.w * sc); g.rotate(-Math.PI / 2);
     g.drawImage(mapImg, 0, 0, m.w * sc, m.h * sc); g.restore();
@@ -357,6 +359,18 @@ function drawMap(ts) {
       g.fillStyle = 'rgba(148,170,210,.06)'; g.fillRect(x1, y1, x2 - x1, y2 - y1);
       g.strokeStyle = 'rgba(148,170,210,.3)'; g.lineWidth = px(1); g.strokeRect(x1, y1, x2 - x1, y2 - y1);
       label(g, [(x1 + x2) / 2, y1 - px(9)], LANDMARK_KO[name] || name, px(10), 'rgba(140,155,180,.85)');
+    }
+    // 분류 셀 장비 (라이다 지도에선 점으로만 보임)
+    if (layout.cell) {
+      const cv_ = layout.cell.conveyor, rj = layout.cell.reject, arm = layout.cell.arm;
+      rect(g, P, cv_.x, cv_.y, 0, cv_.sx, cv_.sy, 'rgba(148,170,210,.16)', 'rgba(148,170,210,.55)', null, dpr);
+      rect(g, P, rj.x, rj.y, 0, rj.sx, rj.sy, 'rgba(244,63,94,.18)', 'rgba(244,63,94,.6)', null, dpr);
+      const [ax, ay] = P(arm.x, arm.y);
+      g.fillStyle = 'rgba(234,240,250,.85)'; g.beginPath(); g.arc(ax, ay, Math.max(px(4), arm.r * k), 0, Math.PI * 2); g.fill();
+      g.setLineDash([px(3), px(4)]); g.strokeStyle = 'rgba(234,240,250,.18)'; g.lineWidth = px(1);
+      g.beginPath(); g.arc(ax, ay, 1.3 * k, 0, Math.PI * 2); g.stroke(); g.setLineDash([]);
+      label(g, P(cv_.x, cv_.y + cv_.sy / 2 + 0.35), '컨베이어', px(10), 'rgba(234,240,250,.7)');
+      label(g, P(arm.x - 1.0, arm.y + 1.1), '분류 셀', px(11), 'rgba(234,240,250,.8)', true);
     }
     // 출고장 칸
     const busy = S.inventory ? 4 - S.inventory.outbound_free : 0;
@@ -492,7 +506,7 @@ function roundRect(g, x, y, w, h, r) {
 
 function frame(ts) {
   try {
-    if (!document.hidden) drawMap(ts);
+    if (!document.hidden) { if (view === 'map') drawMap(ts); else if (cellMode() === 'draw') drawCell(ts); }
   } catch (e) {                                    // 한 번 실패해도 다음 그림은 계속 그림
     if (!frame.warned) { console.error('지도 그리기 실패', e); frame.warned = true; }
   }
@@ -500,14 +514,40 @@ function frame(ts) {
 }
 
 // ------------------------------------------------------------ 카메라
+function feed(imgId, emptyId, key, done) {         // 한 장 받아 바꿔 끼움 (실패하면 '영상 없음')
+  const probe = new Image();
+  probe.onload = () => { $(imgId).src = probe.src; $(emptyId).style.display = 'none'; done(); };
+  probe.onerror = () => { $(emptyId).style.display = 'grid'; done(); };
+  probe.src = `/cam/${key}.jpg?t=${Date.now()}`;
+}
+// 분류 셀: 천장 카메라 실영상이 기본, '도식'을 고르거나 카메라가 안 오면 그림으로
+let cellPick = 'cam', cellCamOk = false;
+const cellMode = () => (cellPick === 'cam' && cellCamOk ? 'cam' : 'draw');
+function showCellMode() {
+  const m = cellMode();
+  $('sv-cell').hidden = m !== 'cam';
+  $('cell').hidden = m !== 'draw';
+  $('sv-cell-label').textContent = m === 'cam' ? 'CELL · 천장 카메라 (5 m)'
+    : (cellPick === 'cam' ? '위에서 본 분류 셀 · 도식 (천장 카메라 영상 없음)' : '위에서 본 분류 셀 · 도식');
+}
+function feedCell(done) {
+  const probe = new Image();
+  probe.onload = () => { $('sv-cell').src = probe.src; cellCamOk = true; showCellMode(); done(); };
+  probe.onerror = () => { cellCamOk = false; showCellMode(); done(); };
+  probe.src = `/cam/cell.jpg?t=${Date.now()}`;
+}
+document.querySelectorAll('#sv-mode button').forEach((b) => b.onclick = () => {
+  document.querySelectorAll('#sv-mode button').forEach((u) => u.classList.toggle('on', u === b));
+  cellPick = b.dataset.mode;
+  showCellMode();
+});
 function camLoop() {
-  const img = $('cam');
   const next = () => setTimeout(camLoop, 200);
   if (document.hidden) return next();
-  const probe = new Image();
-  probe.onload = () => { img.src = probe.src; $('cam-empty').style.display = 'none'; next(); };
-  probe.onerror = () => { $('cam-empty').style.display = 'grid'; next(); };
-  probe.src = `/cam/${cam}.jpg?t=${Date.now()}`;
+  let left = view === 'sort' ? 3 : 1;
+  const one = () => { if (--left === 0) next(); };
+  feed('cam', 'cam-empty', cam, one);
+  if (view === 'sort') { feed('sv-cam', 'sv-cam-empty', 'vision', one); feedCell(one); }
 }
 const CAM_LABEL = { pose: 'FRONT · 자세추정', vision: 'SORT · 색 분류 비전' };
 document.querySelectorAll('#cam-tabs button').forEach((t) => t.onclick = () => {
@@ -515,6 +555,128 @@ document.querySelectorAll('#cam-tabs button').forEach((t) => t.onclick = () => {
   cam = t.dataset.cam;
   $('cam-label').textContent = CAM_LABEL[cam];
 });
+
+// ------------------------------------------------------------ 분류 셀 탭
+document.querySelectorAll('#view-tabs button').forEach((t) => t.onclick = () => {
+  document.querySelectorAll('#view-tabs button').forEach((u) => u.classList.toggle('on', u === t));
+  view = t.dataset.view;
+  $('view-map').hidden = view !== 'map';
+  $('view-sort').hidden = view !== 'sort';
+  $('legend-map').style.visibility = view === 'map' ? 'visible' : 'hidden';
+  if (S && view === 'sort') renderSortStats(S.inventory);
+});
+
+function renderSortStats(inv) {
+  const c = S.carton && typeof S.carton === 'object' && S.carton.color ? S.carton : null;
+  const w = S.weights && S.weights.pallets ? Object.values(S.weights.pallets).reduce((a, p) => a + (Number(p.total_kg) || 0), 0) : null;
+  const st = inv ? inv.sort_state : null;
+  const items = [
+    ['분류 상태', st ? (SORT_KO[st] || st) : '—'],
+    ['진행', inv ? `${inv.processed} / ${inv.target}` : '—'],
+    ['컨베이어 정지', inv ? `${inv.conveyor_stops}회` : '—'],
+    ['미분류(불량함)', inv ? `${inv.unsorted}개` : '—'],
+    ['현재 상자', c ? `${KO[c.color] || c.color}${c.mass_kg != null ? ' ' + Number(c.mass_kg).toFixed(1) + 'kg' : ''}${c.track_id != null ? ' #' + c.track_id : ''}` : '—'],
+    ['팔레트 총무게', w != null ? `${w.toFixed(1)} kg` : '—'],
+  ];
+  $('sv-stats').innerHTML = items.map(([k, v]) => `<div class="sv-stat"><span>${k}</span><b>${esc(v)}</b></div>`).join('');
+}
+
+// 분류 셀을 위에서 본 그림: 상자는 왼쪽(투입) → 오른쪽(불량함)으로 흐름, 위쪽이 컨베이어
+function drawCell(ts) {
+  const cv = $('cell');
+  const r = cv.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(r.width * dpr), H = Math.round(r.height * dpr);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const g = cv.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, W, H);
+  if (!S || !layout || !layout.cell || W < 40 || H < 40) return;
+  const px = (v) => v * dpr;
+  const Y0 = -2.3, Y1 = 2.9, X0 = -1.15, X1 = 1.5;               // 보이는 범위 [m]
+  const k = Math.min((W - px(40)) / (Y1 - Y0), (H - px(50)) / (X1 - X0));
+  const ox = (W - (Y1 - Y0) * k) / 2, oy = (H - (X1 - X0) * k) / 2 + px(14);
+  const P = (x, y) => [ox + (Y1 - y) * k, oy + (X1 - x) * k];
+  const inv = S.inventory, run = inv && inv.sort_state === 'RUNNING';
+  const { conveyor: cvy, reject: rj, arm } = layout.cell;
+
+  // 바닥 격자 0.5 m
+  g.lineWidth = 1;
+  for (let y = Math.ceil(Y0 * 2) / 2; y <= Y1; y += 0.5) {
+    g.strokeStyle = 'rgba(148,170,210,.06)'; g.beginPath(); g.moveTo(...P(X0, y)); g.lineTo(...P(X1, y)); g.stroke();
+  }
+  for (let x = Math.ceil(X0 * 2) / 2; x <= X1; x += 0.5) {
+    g.strokeStyle = 'rgba(148,170,210,.06)'; g.beginPath(); g.moveTo(...P(x, Y0)); g.lineTo(...P(x, Y1)); g.stroke();
+  }
+  // 컨베이어 + 움직이는 줄무늬
+  const [bx1, by1] = P(cvy.x + cvy.sx / 2, cvy.y + cvy.sy / 2), [bx2, by2] = P(cvy.x - cvy.sx / 2, cvy.y - cvy.sy / 2);
+  g.fillStyle = '#1A2436'; g.fillRect(bx1, by1, bx2 - bx1, by2 - by1);
+  g.save(); g.beginPath(); g.rect(bx1, by1, bx2 - bx1, by2 - by1); g.clip();
+  const step = 0.2 * k, off = run ? ((ts / 1000) * 0.1 * k) % step : 0;     // 벨트 0.1 m/s
+  g.strokeStyle = 'rgba(148,170,210,.18)'; g.lineWidth = px(2);
+  for (let u = bx1 - step + off; u < bx2; u += step) { g.beginPath(); g.moveTo(u, by1); g.lineTo(u, by2); g.stroke(); }
+  // 카메라 구역(y +0.35 ~ +1.45)과 추적 구간(y +0.35 ~ −0.35)
+  const zone = (ya, yb, fill, stroke, text) => {
+    const [u1] = P(0, ya), [u2] = P(0, yb);
+    g.fillStyle = fill; g.fillRect(u1, by1, u2 - u1, by2 - by1);
+    g.setLineDash([px(4), px(3)]); g.strokeStyle = stroke; g.lineWidth = px(1.2); g.strokeRect(u1, by1, u2 - u1, by2 - by1); g.setLineDash([]);
+    return [(u1 + u2) / 2, text];
+  };
+  const camZ = zone(1.45, 0.35, 'rgba(56,189,248,.08)', 'rgba(56,189,248,.6)', '카메라');
+  const trkZ = zone(0.35, -0.35, run ? 'rgba(255,138,31,.16)' : 'rgba(255,138,31,.07)', 'rgba(255,138,31,.7)', '추적 구간');
+  g.restore();
+  g.strokeStyle = 'rgba(148,170,210,.5)'; g.lineWidth = px(1.5); g.strokeRect(bx1, by1, bx2 - bx1, by2 - by1);
+  label(g, [camZ[0], by1 - px(10)], camZ[1], px(11), '#7DD3FC', true);
+  label(g, [trkZ[0], by1 - px(10)], trkZ[1], px(11), '#FFB347', true);
+  const [fx] = P(0, layout.cell.feed_y);
+  label(g, [fx + px(22), (by1 + by2) / 2], '투입', px(11), 'rgba(234,240,250,.75)', true);
+  // 흐름 화살표
+  g.strokeStyle = 'rgba(234,240,250,.5)'; g.lineWidth = px(2);
+  const ay_ = by1 - px(30), [axs] = P(0, 2.4), [axe] = P(0, 1.7);
+  g.beginPath(); g.moveTo(axs, ay_); g.lineTo(axe, ay_); g.lineTo(axe - px(7), ay_ - px(5)); g.moveTo(axe, ay_); g.lineTo(axe - px(7), ay_ + px(5)); g.stroke();
+  label(g, [axe + px(70), ay_], '상자 흐름 0.1 m/s', px(10), 'rgba(140,155,180,.9)');
+  // 불량함
+  rect(g, P, rj.x, rj.y, 0, rj.sx, rj.sy, 'rgba(244,63,94,.22)', 'rgba(244,63,94,.8)', null, dpr);
+  label(g, P(rj.x - 0.4, rj.y), `불량함 ${inv ? inv.unsorted : 0}`, px(11), '#FDA4AF', true);
+  // 로봇팔: 받침대 + 작업 반경 1.3 m
+  const [ax, ay] = P(arm.x, arm.y);
+  g.setLineDash([px(3), px(5)]); g.strokeStyle = 'rgba(234,240,250,.16)'; g.lineWidth = px(1);
+  g.beginPath(); g.arc(ax, ay, 1.3 * k, 0, Math.PI * 2); g.stroke(); g.setLineDash([]);
+  g.save(); g.shadowColor = run ? '#FF8A1F' : 'transparent'; g.shadowBlur = px(14);
+  g.fillStyle = '#EAF0FA'; g.beginPath(); g.arc(ax, ay, arm.r * k, 0, Math.PI * 2); g.fill(); g.restore();
+  g.fillStyle = '#0B1220'; g.beginPath(); g.arc(ax, ay, arm.r * k * 0.45, 0, Math.PI * 2); g.fill();
+  label(g, P(arm.x + 0.42, arm.y), 'UR10e', px(11), 'rgba(234,240,250,.85)', true);
+  // 팔레트: 1단 4칸 × 2단. 칸이 차면 색, 2단까지 차면 가운데 흰 점
+  COLORS.forEach((c, i) => {
+    const p = layout.pallets[c];
+    if (!p) return;
+    const n = inv ? inv.counts[i] : 0, present = !inv || inv.pallet_present[i];
+    const blocked = S.interlock && S.interlock.blocked[i], reserved = inv && inv.reserved[i];
+    rect(g, P, p.x, p.y, p.yaw, 0.6, 0.4, present ? 'rgba(255,255,255,.04)' : null, HEX[c], present ? null : [px(3), px(3)], dpr);
+    const cs = Math.cos(p.yaw), sn = Math.sin(p.yaw);
+    for (let col = 0; col < 4; col++) {
+      const along = (col - 1.5) * 0.155;
+      const cx = p.x + cs * along, cy = p.y + sn * along;
+      const filled = n > col, double = n > col + 4;
+      rect(g, P, cx, cy, p.yaw + Math.PI / 2, 0.2, 0.13, filled ? HEX[c] : 'rgba(255,255,255,.05)', filled ? null : 'rgba(255,255,255,.12)', null, dpr);
+      if (double) { const [u, v] = P(cx, cy); g.fillStyle = '#fff'; g.beginPath(); g.arc(u, v, px(3), 0, Math.PI * 2); g.fill(); }
+    }
+    if (blocked) hatch(g, P, p.x, p.y, p.yaw, 0.6, 0.4, dpr);
+    const kg = S.weights && S.weights.pallets && S.weights.pallets[c] ? Number(S.weights.pallets[c].total_kg || 0) : null;
+    // 이름표: 파랑·노랑은 바깥 옆, 빨강·초록은 같은 줄 바깥쪽 (서로 안 겹치게)
+    const side = p.y >= 0 ? 1 : -1;
+    const [lx, ly] = p.x < -0.3 ? [p.x, p.y + side * 0.95] : [p.x, p.y + side * 0.75];
+    label(g, P(lx, ly), `${KO[c]} ${n}/8${kg != null ? ` · ${kg.toFixed(1)}kg` : ''}${reserved ? ' · 반출' : ''}${blocked ? ' · 팔 금지' : ''}`, px(11), HEX[c], true);
+  });
+  // 근처에 온 지게차
+  if (S.robot) {
+    const [x, y, yaw] = S.robot;
+    if (x > X0 - 1.2 && x < X1 + 1.2 && y > Y0 - 1.2 && y < Y1 + 1.2) {
+      const corners = [[-0.5, -0.3], [1.1, -0.3], [1.1, 0.3], [-0.5, 0.3]].map(([a, b]) => P(x + a * Math.cos(yaw) - b * Math.sin(yaw), y + a * Math.sin(yaw) + b * Math.cos(yaw)));
+      g.fillStyle = 'rgba(255,138,31,.85)'; g.beginPath(); corners.forEach(([u, v], j) => (j ? g.lineTo(u, v) : g.moveTo(u, v))); g.closePath(); g.fill();
+    }
+  }
+}
 
 // ------------------------------------------------------------ 채팅
 function addMsg(who, html) {

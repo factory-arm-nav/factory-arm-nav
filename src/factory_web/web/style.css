@@ -264,6 +264,23 @@ button:disabled { opacity: .38; cursor: not-allowed; }
 .shutdown.show { display: grid; }
 .shutdown small { display: block; margin-top: 8px; font-size: 13px; font-weight: 500; color: var(--soft); }
 
+/* ───────── 지도 / 분류 셀 탭 */
+.seg.big button { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; font-size: 14px; font-weight: 700; }
+.seg.big svg { width: 16px; height: 16px; }
+.seg.big button.on svg { color: var(--accent2); }
+.view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.view[hidden] { display: none; }
+.sortview { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.sv-box { position: relative; border-radius: 12px; overflow: hidden; background: #060A13; border: 1px solid var(--line); min-height: 0; }
+.sv-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.sv-box canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.sv-box canvas[hidden], .sv-box img[hidden] { display: none; }
+.sv-mode { position: absolute; top: 10px; right: 10px; z-index: 2; }
+.sv-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.sv-stat { padding: 10px 12px; border-radius: 11px; background: rgba(255,255,255,.03); border: 1px solid var(--line); min-width: 0; }
+.sv-stat span { display: block; font-size: 11px; color: var(--soft); }
+.sv-stat b { display: block; margin-top: 3px; font-family: var(--mono); font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 /* 글자가 두 줄로 깨지지 않게 */
 .dot-chip, .btn, .estop, .brand h1 { white-space: nowrap; }
 
@@ -273,6 +290,8 @@ button:disabled { opacity: .38; cursor: not-allowed; }
   .grid { flex: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: none;
     grid-template-areas: "map map" "pal sort" "cam chat" "alert chat"; }
   .map-wrap { flex: none; height: clamp(420px, 62vh, 760px); }
+  .sortview { flex: none; height: clamp(560px, 80vh, 900px); }
+  .sv-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .chat-panel { min-height: 420px; }
   .alert-panel { min-height: 220px; }
   .kpis { grid-template-columns: repeat(3, 1fr); }
@@ -283,5 +302,6 @@ button:disabled { opacity: .38; cursor: not-allowed; }
 @media (max-width: 900px) {
   .grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "map" "pal" "sort" "cam" "alert" "chat"; }
   .kpis { grid-template-columns: repeat(2, 1fr); }
+  .sortview { height: auto; grid-template-rows: none; } .sv-box { height: 320px; }
   .top { flex-wrap: wrap; } .status { margin-left: 0; }
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 공장 시뮬레이션을 명령 하나로 켜고 끈다. (설치·빌드는 README 8절)
 #
-#   ./factory.sh start             전체: 분류 로봇팔 + 지게차 + 관제 GUI + 업무 화면
-#   ./factory.sh start --person    걷는 사람 3명 포함 (관제 GUI 시뮬레이션 탭에 [돌발 보행자])
+#   ./factory.sh start             전체: 분류 로봇팔 + 지게차 + 걷는 사람 3명 + 관제 GUI + 업무 화면
+#   ./factory.sh start --no-person 걷는 사람 없이 (가벼움)
 #   ./factory.sh start --forklift  지게차만 (가벼움)
 #       --window  Gazebo 3D 창도 보기 (느림)      --no-gui  화면 없이
 #   ./factory.sh gui               관제 GUI만 (이미 켜진 시뮬레이션에 연결), gui all이면 업무 화면도
@@ -73,9 +73,9 @@ open_gui() {
 }
 
 start() {
-  local person=false headless=true gui=1 all=1
+  local person=true headless=true gui=1 all=1
   for a in "$@"; do case "$a" in
-    --person) person=true;; --forklift) all=0;; --window) headless=false;; --no-gui) gui=0;;
+    --person) person=true;; --no-person) person=false;; --forklift) all=0;; --window) headless=false;; --no-gui) gui=0;;
     *) echo "모르는 옵션: $a"; exit 1;; esac; done
   [ -n "$(procs)" ] && { echo "이미 켜져 있습니다. 먼저 ./factory.sh stop"; procs; exit 1; }
   fastdds shm clean >/dev/null 2>&1

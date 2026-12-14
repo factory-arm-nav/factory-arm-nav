@@ -54,6 +54,10 @@ def launch_factory(context):
          "direction": "GZ_TO_ROS", "qos_profile": "CLOCK"},
         {"service_name": "/world/factory/create", "ros_type_name": "ros_gz_interfaces/srv/SpawnEntity",
          "gz_req_type_name": "gz.msgs.EntityFactory", "gz_rep_type_name": "gz.msgs.Boolean"},
+        # Overhead sorting-cell camera for the web dashboard (factory_web, 분류 셀 tab).
+        {"ros_topic_name": "/cell_cam/image_raw", "gz_topic_name": "/cell_cam/image_raw",
+         "ros_type_name": "sensor_msgs/msg/Image", "gz_type_name": "gz.msgs.Image",
+         "direction": "GZ_TO_ROS"},
     ]))
     own_launch = Path(get_package_share_directory("sorting_vision")) / "launch"
     forklift_launch = Path(get_package_share_directory("forklift_navigation")) / "launch"

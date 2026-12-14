@@ -73,12 +73,16 @@
 <main class="grid">
   <section class="panel map-panel">
     <div class="p-head">
-      <h2><svg><use href="#i-map"/></svg>공장 지도</h2>
-      <div class="legend">
+      <div class="seg big" id="view-tabs">
+        <button class="on" data-view="map"><svg><use href="#i-map"/></svg>공장 지도</button>
+        <button data-view="sort"><svg><use href="#i-belt"/></svg>분류 셀</button>
+      </div>
+      <div class="legend" id="legend-map">
         <span><i class="lg lg-robot"></i>지게차</span><span><i class="lg lg-path"></i>경로</span>
         <span><i class="lg lg-person"></i>사람</span><span><i class="lg lg-block"></i>팔 금지</span>
       </div>
     </div>
+    <div class="view" id="view-map">
     <div class="map-wrap">
       <canvas id="map"></canvas>
       <div class="hud">
@@ -93,6 +97,23 @@
       <div class="fetch-title"><span class="swatch" id="fetch-swatch"></span><span id="fetch-text">반출 대기 중</span></div>
       <div class="fetch-hist" id="fetch-hist"></div>
       <button class="btn ghost sm" id="cancel">반출 취소</button>
+    </div>
+    </div>
+    <div class="view" id="view-sort" hidden>
+      <div class="sortview">
+        <div class="sv-box">
+          <img id="sv-cell" alt="분류 셀 천장 카메라">
+          <canvas id="cell" hidden></canvas>
+          <div class="cam-tag"><span class="rec"></span><span id="sv-cell-label">CELL · 천장 카메라 (5 m)</span></div>
+          <div class="seg sv-mode" id="sv-mode"><button class="on" data-mode="cam">실영상</button><button data-mode="draw">도식</button></div>
+        </div>
+        <div class="sv-box">
+          <img id="sv-cam" alt="분류 비전 영상">
+          <div class="cam-tag"><span class="rec"></span><span>SORT · 컨베이어 카메라 · 색 분류</span></div>
+          <div class="cam-empty" id="sv-cam-empty">분류 비전 영상 없음</div>
+        </div>
+      </div>
+      <div class="sv-stats" id="sv-stats"></div>
     </div>
   </section>
 

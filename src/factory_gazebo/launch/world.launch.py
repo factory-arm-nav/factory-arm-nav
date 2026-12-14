@@ -23,6 +23,9 @@ COMMON_BRIDGE = [
      'gz_type_name': 'gz.msgs.Clock', 'direction': 'GZ_TO_ROS'},
     {'service_name': '/world/factory/create', 'ros_type_name': 'ros_gz_interfaces/srv/SpawnEntity',
      'gz_req_type_name': 'gz.msgs.EntityFactory', 'gz_rep_type_name': 'gz.msgs.Boolean'},
+    # 분류 셀 천장 카메라 → 웹 관제 '분류 셀' 탭
+    {'ros_topic_name': '/cell_cam/image_raw', 'gz_topic_name': '/cell_cam/image_raw',
+     'ros_type_name': 'sensor_msgs/msg/Image', 'gz_type_name': 'gz.msgs.Image', 'direction': 'GZ_TO_ROS'},
 ]
 
 
