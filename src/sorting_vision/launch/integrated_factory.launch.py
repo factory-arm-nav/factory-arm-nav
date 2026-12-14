@@ -28,9 +28,12 @@ def launch_factory(context):
     files = TemporaryDirectory(prefix="sorting_factory_")
     # Keep the generated world and bridge config alive for the launch.
     directory = Path(files.name)
+    wsl_gpu = os.path.exists("/dev/dxg") and bool(os.environ.get("DISPLAY"))
     xml = subprocess.check_output(
         ["xacro", str(share / "worlds/factory.sdf.xacro")],
-        env=dict(os.environ, FACTORY_WITH_PERSON=person), text=True,
+        env=dict(os.environ, FACTORY_WITH_PERSON=person,
+                 FACTORY_CELL_CAM_HZ="60" if wsl_gpu else "2",
+                 FACTORY_OVERVIEW_CAM_HZ="30" if wsl_gpu else "1"), text=True,
     )
     root = ET.fromstring(xml)
     world = root.find("world")
@@ -54,8 +57,11 @@ def launch_factory(context):
          "direction": "GZ_TO_ROS", "qos_profile": "CLOCK"},
         {"service_name": "/world/factory/create", "ros_type_name": "ros_gz_interfaces/srv/SpawnEntity",
          "gz_req_type_name": "gz.msgs.EntityFactory", "gz_rep_type_name": "gz.msgs.Boolean"},
-        # Overhead sorting-cell camera for the web dashboard (factory_web, 분류 셀 tab).
+        # Overhead sorting-cell and whole-factory cameras for the web dashboard.
         {"ros_topic_name": "/cell_cam/image_raw", "gz_topic_name": "/cell_cam/image_raw",
+         "ros_type_name": "sensor_msgs/msg/Image", "gz_type_name": "gz.msgs.Image",
+         "direction": "GZ_TO_ROS"},
+        {"ros_topic_name": "/factory_cam/image_raw", "gz_topic_name": "/factory_cam/image_raw",
          "ros_type_name": "sensor_msgs/msg/Image", "gz_type_name": "gz.msgs.Image",
          "direction": "GZ_TO_ROS"},
     ]))
@@ -98,7 +104,6 @@ def launch_factory(context):
             return [EmitEvent(event=Shutdown(reason="Factory clock startup check failed"))]
         return robot_launches
 
-    wsl_gpu = os.path.exists("/dev/dxg") and bool(os.environ.get("DISPLAY"))
     gz_cmd = ["gz", "sim", "-r", "-s"] + ([] if wsl_gpu else ["--headless-rendering"]) + [str(world_path)]
     gz_env = {}
     if wsl_gpu:

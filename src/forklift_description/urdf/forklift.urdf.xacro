@@ -272,8 +272,8 @@
       <gz_frame_id>base_scan</gz_frame_id>
       <lidar>
         <scan><horizontal>
-          <samples>270</samples><resolution>1</resolution>
-          <min_angle>-2.356</min_angle><max_angle>2.356</max_angle>
+          <samples>360</samples><resolution>1</resolution>
+          <min_angle>-3.14159</min_angle><max_angle>3.14159</max_angle>
         </horizontal></scan>
         <!-- 최소 거리 0.25 m: 0.12로 두면 자기 포크 섕크·마스트·캐리지가 0.12 ~ 0.21 m에 잡혀
              collision_monitor가 "외곽 안에 장애물"로 보고 모든 속도를 0으로 만듦 (Nav2 주행 불가).
@@ -289,7 +289,7 @@
   <gazebo reference="camera_link">
     <sensor name="front_camera" type="camera">
       <always_on>true</always_on>
-      <update_rate>10</update_rate>
+      <update_rate>$(optenv FACTORY_CAM_HZ 10)</update_rate>
       <topic>forklift/camera/image_raw</topic>
       <gz_frame_id>camera_optical_frame</gz_frame_id>
       <camera>

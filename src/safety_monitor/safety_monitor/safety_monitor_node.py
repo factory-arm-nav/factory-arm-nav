@@ -59,8 +59,10 @@ from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from nav_msgs.msg import Odometry
+from geometry_msgs.msg import PoseArray
 from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import Bool, Empty
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
 from safety_monitor.person_head import PersonHead
@@ -154,6 +156,8 @@ class SafetyMonitor(Node):
         self.back_prev = []                 # 직전 판단의 등진 사람 후보 (fallen_prev와 같은 꼴)
         self.horn_t = 0.0                   # 마지막 경적 시각
         self.side_people = []               # 마지막으로 본 사람 위치 (지도 좌표) [(x, y, 시각)]
+        self.last_people = []               # GPU 실시간 영상 덧그리기용 최근 검출 결과
+        self.cell_intrusion = False         # 분류 셀(UR10e 반경 1.55 m) 작업자 침입 여부
         self.v = 0.0                        # 지게차 앞뒤 속도 [m/s] (/odom)
 
         self.bridge = CvBridge()
@@ -181,6 +185,8 @@ class SafetyMonitor(Node):
         self.create_subscription(LaserScan, p('scan_topic'), self.on_scan, qos_profile_sensor_data)
         self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
         self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
+        self.create_subscription(PoseArray, '/people/poses', self.on_people_poses, 10)
+        self.sort_stop_cli = self.create_client(Trigger, '/sort_manager/stop')
         self.stop_pub.publish(Bool(data=False))
         self.create_timer(1.0 / p('rate'), self.step)
         self.get_logger().info(f'안전 모니터 시작: 경로 위 {p("stop_distance")} m·어디든 {p("near_stop_distance")} m 정지, '
@@ -192,10 +198,29 @@ class SafetyMonitor(Node):
             self.image = msg
             self.last_image_t = time.monotonic()
             self.last_image_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            people = list(self.last_people)
+        if self.device.startswith('cuda') and self.img_pub.get_subscription_count() > 0:
+            self.publish_live_image(msg, people)
 
     def on_scan(self, msg):
         self.scan = msg
         self.last_scan_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def on_people_poses(self, msg):
+        """분류 셀(UR10e 원점 반경 1.55 m) 작업자 침입 감시 → 침입 시 경보 + 분류 일시정지."""
+        dists = [math.hypot(p.position.x, p.position.y) for p in msg.poses]
+        near = min(dists) if dists else 99.0
+        intruded = near <= 1.55
+        if intruded and not self.cell_intrusion:
+            self.cell_intrusion = True
+            self.alert(SafetyAlert.LEVEL_DANGER, 'CELL_INTRUSION', near,
+                       f'분류 셀(로봇팔 구역) 작업자 침입 ({near:.1f} m) — 분류 일시정지', force=True)
+            if self.sort_stop_cli.service_is_ready():
+                self.sort_stop_cli.call_async(Trigger.Request())
+        elif not intruded and self.cell_intrusion:
+            self.cell_intrusion = False
+            self.alert(SafetyAlert.LEVEL_INFO, 'CELL_INTRUSION', -1.0,
+                       '분류 셀 작업자 이탈 — 안전 구역 해제', force=True)
 
     def camera_lost(self):
         """영상이 끊겼는지. 시뮬레이션 시간으로 비교하고, 라이다도 안 오면 벽시계로."""
@@ -354,8 +379,10 @@ class SafetyMonitor(Node):
                         f"{'-' if pose is None else f'({pose[0]:.2f},{pose[1]:.2f},{math.degrees(pose[2]):.0f}°)'} "
                         f"사람 {len(people)} {ps} 추적 {tr}\n")
         side = self.passing(pose, people)
+        with self.lock:
+            self.last_people = list(people)
         self.update(stop or yld, slow or yld or side, people, worst, crosswalk=yld)
-        if self.img_pub.get_subscription_count() > 0:
+        if not self.device.startswith('cuda') and self.img_pub.get_subscription_count() > 0:
             self.publish_image(res, msg, people)
 
     # ------------------------------------------------------------------ 횡단보도 양보
@@ -549,6 +576,26 @@ class SafetyMonitor(Node):
         m.header.frame_id = 'base_link'
         m.level, m.type, m.distance, m.message = level, kind, float(dist), text
         self.alert_pub.publish(m)
+
+    def publish_live_image(self, msg, people):
+        """GPU PC용: 5 Hz 추론 결과를 유지하면서 카메라 원본 프레임마다 실시간으로 덧그려 발행."""
+        import cv2
+        img = self.bridge.imgmsg_to_cv2(msg, 'bgr8').copy()
+        for pp in people:
+            x1, y1, x2, y2 = [int(v) for v in pp['box']]
+            color = (0, 0, 230) if (pp['on_path'] and pp['d'] is not None and pp['d'] <= self.p('stop_distance')) else (0, 180, 255)
+            cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+            label = f"{pp['d']:.1f} m ({pp['src']})" if pp['d'] is not None else '거리 모름'
+            if pp.get('rel') is not None:
+                label += ' FALLEN' if pp['fallen'] else ' BACK' if pp['back'] else ''
+            cv2.putText(img, label.replace('라이다', 'lidar').replace('카메라', 'cam').replace('거리 모름', '?'),
+                        (x1, max(15, y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        state = 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')
+        cv2.putText(img, state, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                    (0, 0, 230) if state == 'STOP' else ((0, 180, 255) if state == 'SLOW' else (0, 200, 0)), 2)
+        out = self.bridge.cv2_to_imgmsg(img, 'bgr8')
+        out.header = msg.header
+        self.img_pub.publish(out)
 
     def publish_image(self, res, msg, people):
         import cv2

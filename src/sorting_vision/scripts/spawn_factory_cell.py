@@ -2,6 +2,7 @@
 """Load the sorting equipment into the existing factory world."""
 import argparse
 from math import atan, cos, isfinite, sin, tan
+import os
 from pathlib import Path
 from time import monotonic, sleep
 import xml.etree.ElementTree as ET
@@ -219,14 +220,19 @@ def main():
                 size.text = "4.0 0.4 0.1"
         elif name not in {"overhead_camera", "conveyor_stands"}:
             continue
-        if name == "overhead_camera" and args.reject_bin == "true":
-            # Widen the tracked view while retaining the inspection camera's
-            # original center, height and pixel scale for the learned detector.
-            camera = model.find(".//sensor[@name='overhead_rgb']/camera")
-            fov = camera.find("horizontal_fov")
-            width = camera.find("image/width")
-            fov.text = str(2 * atan(tan(float(fov.text) / 2) * 1200 / int(width.text)))
-            width.text = "1200"
+        if name == "overhead_camera":
+            if os.path.exists("/dev/dxg") and os.environ.get("DISPLAY"):
+                rate_el = model.find(".//sensor[@name='overhead_rgb']/update_rate")
+                if rate_el is not None:
+                    rate_el.text = "60"
+            if args.reject_bin == "true":
+                # Widen the tracked view while retaining the inspection camera's
+                # original center, height and pixel scale for the learned detector.
+                camera = model.find(".//sensor[@name='overhead_rgb']/camera")
+                fov = camera.find("horizontal_fov")
+                width = camera.find("image/width")
+                fov.text = str(2 * atan(tan(float(fov.text) / 2) * 1200 / int(width.text)))
+                width.text = "1200"
         if name == "conveyor_stands":
             link = model.find("link")
             for child in list(link):

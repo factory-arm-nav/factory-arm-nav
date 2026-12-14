@@ -194,8 +194,10 @@ def forklift_actions(context, params_file, standby):
     nav2_dir = get_package_share_directory('nav2_bringup')
 
     # 지게차 모델 (URDF): robot_state_publisher와 Gazebo 스폰에 같이 씀
+    wsl_gpu = os.path.exists('/dev/dxg') and bool(os.environ.get('DISPLAY'))
     robot_description = subprocess.run(
         ['xacro', os.path.join(desc_dir, 'urdf', 'forklift.urdf.xacro')],
+        env=dict(os.environ, FACTORY_CAM_HZ='60' if wsl_gpu else '10'),
         capture_output=True, text=True, check=True).stdout
 
     actions = []

@@ -45,13 +45,15 @@ def iou(a, b):
 
 def predict(model, split):
     """사진마다 (정답, [검출 (상자, 신뢰도, 관절, 관절 신뢰도)])."""
+    import torch
     from ultralytics import YOLO
+    dev = 'cuda:0' if torch.cuda.is_available() else 'cpu'
     net, out = YOLO(model), []
     for m in load(split):
-        r = net.predict(cv2.imread(os.path.join(DATA, 'images', split, m['name'] + '.jpg')), conf=CONF.get(os.path.basename(model), 0.35), classes=[0], verbose=False)[0]
+        r = net.predict(cv2.imread(os.path.join(DATA, 'images', split, m['name'] + '.jpg')), conf=CONF.get(os.path.basename(model), 0.35), classes=[0], device=dev, verbose=False)[0]
         k = r.keypoints
-        out.append((m['people'], [(b, float(c), k.xy[i].numpy(), k.conf[i].numpy())
-                                  for i, (b, c) in enumerate(zip(r.boxes.xyxy.numpy(), r.boxes.conf))] if len(r.boxes) else []))
+        out.append((m['people'], [(b, float(c), k.xy[i].cpu().numpy(), k.conf[i].cpu().numpy())
+                                  for i, (b, c) in enumerate(zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu()))] if len(r.boxes) else []))
     return out
 
 

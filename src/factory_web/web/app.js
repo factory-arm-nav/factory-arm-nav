@@ -114,6 +114,8 @@ function render() {
   renderSort(inv);
   renderFetch();
   renderAlerts();
+  renderReports();
+  tickDemo();
   if (view === 'sort') renderSortStats(inv);
   if (S.map && S.map.v !== mapV) loadMap();
 }
@@ -192,6 +194,7 @@ function renderPallets(inv) {
     el.querySelector('.pal-tags').innerHTML = tags.join('');
     el.querySelector('button').disabled = !inv || n === 0 || !!inv.reserved[i] || busy;
   });
+  checkProactiveFetch(inv, busy);
   $('outbound').textContent = inv ? `출고장 빈 칸 ${inv.outbound_free} / 4` : '출고장 —';
   const blocked = il && il.blocked.some(Boolean);
   $('interlock').className = 'interlock' + (blocked ? ' blocked' : '');
@@ -273,9 +276,87 @@ function renderAlerts() {
   alertKey = key;
   const LV = ['정보', '감속', '정지'];
   list.innerHTML = al.map((a, i) =>
-    `<li class="l${a.level}${fresh && i === 0 ? ' fresh' : ''}"><span class="lv">${LV[a.level] || a.level}</span>`
-    + `<span>${esc(a.message)}${a.distance > 0 ? ` <small style="color:var(--faint)">${a.distance.toFixed(1)} m</small>` : ''}</span>`
+    `<li class="l${a.level}${fresh && i === 0 ? ' fresh' : ''}${a.snap ? ' has-snap' : ''}" data-idx="${i}"><span class="lv">${LV[a.level] || a.level}</span>`
+    + `<span>${esc(a.message)}${a.distance > 0 ? ` <small style="color:var(--faint)">${a.distance.toFixed(1)} m</small>` : ''}${a.snap ? '<span class="snap-badge">사진</span>' : ''}</span>`
     + `<span class="t">${hms(a.t)}</span></li>`).join('');
+  list.querySelectorAll('li.has-snap').forEach((li) => li.onclick = () => {
+    const a = al[Number(li.dataset.idx)];
+    if (!a || !a.snap) return;
+    $('snap-title').textContent = `[${LV[a.level] || a.level}] ${a.message}`;
+    $('snap-sub').textContent = `${hms(a.t)}${a.distance > 0 ? ` · 거리 ${a.distance.toFixed(1)} m` : ''}`;
+    $('snap-img').src = `/snap/${a.snap}.jpg`;
+    $('snap-modal').hidden = false;
+  });
+}
+
+// ------------------------------------------------------------ 자동 사건 보고서 (/forklift/agent/report)
+const seenReports = new Set();
+function renderReports() {
+  const reps = (S && S.reports) || [];
+  reps.forEach((r) => {
+    const k = `${r.incident_id}:${r.time}`;
+    if (seenReports.has(k)) return;
+    seenReports.add(k);
+    const meta = `${r.backend === 'claude' ? 'Claude' : '규칙 기반'} · ${r.latency_s != null ? r.latency_s + 's' : ''}`;
+    addMsg('bot', `<b>[자동 사건 보고서 #${esc(r.incident_id ?? '')}]</b>\n${esc(r.report)}<span class="meta">${esc(meta)}</span>`);
+  });
+}
+
+// ------------------------------------------------------------ 능동형 만차 출고 추천
+const proactiveAsked = {};
+function checkProactiveFetch(inv, busy) {
+  if (!inv) return;
+  COLORS.forEach((c, i) => {
+    const n = inv.counts[i] || 0;
+    if (n < 6) { proactiveAsked[c] = false; return; }
+    if (proactiveAsked[c] || busy || inv.reserved[i] || !inv.pallet_present[i] || inv.outbound_free <= 0 || S.e_stop) return;
+    proactiveAsked[c] = true;
+    const msg = addMsg('bot',
+      `<b>[자동 추천]</b> ${KO[c]} 팔레트가 <b>${n}/8개</b>로 곧 꽉 찹니다. 지금 출고장으로 반출할까요?`
+      + `<div class="approve"><button class="btn primary sm" data-ok="${c}">${KO[c]} 반출 승인</button>`
+      + `<button class="btn ghost sm" data-no>나중에</button></div>`);
+    const ok = msg.querySelector('[data-ok]');
+    ok.onclick = async () => {
+      const res = await run(ok, 'fetch', { color: c });
+      msg.querySelector('.approve').textContent = res.ok ? '승인함 ✓' : '반출 실패';
+    };
+    msg.querySelector('[data-no]').onclick = () => { msg.querySelector('.approve').textContent = '보류함'; };
+  });
+}
+
+// ------------------------------------------------------------ 원클릭 운영 브리핑
+function buildBriefing() {
+  const now = new Date().toLocaleString('ko-KR');
+  const inv = S && S.inventory;
+  const hist = (S && S.fetch_hist) || [];
+  const done = hist.filter((h) => h.result === 'DONE');
+  const avgSec = done.length ? (done.reduce((a, h) => a + (h.sec || 0), 0) / done.length).toFixed(1) + '초' : '—';
+  const ac = (S && S.alert_count) || [0, 0, 0];
+  const upMin = S && S.started ? Math.floor((Date.now() / 1000 - S.started) / 60) : 0;
+  const lines = [
+    `# 공장 관제 운영 브리핑`,
+    `- 작성 시각: ${now} (가동 ${upMin}분)`,
+    `- 비상정지: ${S && S.e_stop ? '발동 중' : '해제'} · 지게차 위치: ${S && S.robot ? `(${S.robot[0].toFixed(2)}, ${S.robot[1].toFixed(2)} m)` : '미확인'}`,
+    ``,
+    `## 1. 분류 셀 현황`,
+    inv ? `- 상태: ${SORT_KO[inv.sort_state] || inv.sort_state} · 진행: ${inv.processed}/${inv.target}개 · 미분류: ${inv.unsorted}개 · 컨베이어 정지: ${inv.conveyor_stops}회`
+        : `- 분류 관리자 연결 없음`,
+    inv ? `- 색별 재고: ${COLORS.map((c, i) => `${KO[c]} ${inv.counts[i]}/8`).join(' · ')} (출고장 빈 칸 ${inv.outbound_free}/4)` : '',
+    ``,
+    `## 2. 지게차 반출 기록`,
+    `- 완료: ${done.length}회 / 전체 ${hist.length}회 (평균 소요: ${avgSec})`,
+    ...(hist.length ? hist.slice(-8).reverse().map((h) => `  - [${hms(h.t)}] ${KO[h.color] || h.color}: ${STAGE_KO[h.result] || h.result}${h.sec ? ` (${dur(h.sec)})` : ''}`) : ['  - 기록 없음']),
+    ``,
+    `## 3. 안전 경보 요약`,
+    `- 감속: ${ac[1]}회 · 정지: ${ac[2]}회 · 정보: ${ac[0]}회`,
+    ...((S && S.alerts && S.alerts.length)
+      ? S.alerts.slice(0, 10).map((a) => `  - [${hms(a.t)}] ${['정보', '감속', '정지'][a.level] || a.level}: ${a.message}${a.distance > 0 ? ` (${a.distance.toFixed(1)} m)` : ''}`)
+      : ['  - 최근 경보 없음']),
+    ...((S && S.reports && S.reports.length)
+      ? ['', '## 4. 자동 사건 보고서', ...S.reports.slice(-3).map((r) => `### 사건 #${r.incident_id ?? ''} (${r.time || ''})\n${r.report}`)]
+      : []),
+  ];
+  return lines.filter((l) => l !== '').join('\n');
 }
 
 // ------------------------------------------------------------ 지도
@@ -321,6 +402,24 @@ function drawMap(ts) {
     g.save(); g.translate(ox, oy + m.w * sc); g.rotate(-Math.PI / 2);
     g.drawImage(mapImg, 0, 0, m.w * sc, m.h * sc); g.restore();
   } else g.drawImage(mapImg, ox, oy, m.w * sc, m.h * sc);
+
+  // 아차사고(Near-miss) 히트맵
+  if (heatOn && S.hotspots && S.hotspots.length) {
+    S.hotspots.forEach(([hx, hy, lv]) => {
+      const [u, v] = P(hx, hy);
+      const rad = px(lv >= 2 ? 22 : 15);
+      const grd = g.createRadialGradient(u, v, 0, u, v, rad);
+      if (lv >= 2) {
+        grd.addColorStop(0, 'rgba(239,68,68,.42)');
+        grd.addColorStop(1, 'rgba(239,68,68,0)');
+      } else {
+        grd.addColorStop(0, 'rgba(250,204,21,.28)');
+        grd.addColorStop(1, 'rgba(250,204,21,0)');
+      }
+      g.fillStyle = grd;
+      g.beginPath(); g.arc(u, v, rad, 0, Math.PI * 2); g.fill();
+    });
+  }
 
   // 1 m 격자 (5 m마다 진하게)
   g.lineWidth = 1;
@@ -513,13 +612,22 @@ function frame(ts) {
   requestAnimationFrame(frame);
 }
 
-// ------------------------------------------------------------ 카메라
-function feed(imgId, emptyId, key, done) {         // 한 장 받아 바꿔 끼움 (실패하면 '영상 없음')
-  const probe = new Image();
-  probe.onload = () => { $(imgId).src = probe.src; $(emptyId).style.display = 'none'; done(); };
-  probe.onerror = () => { $(emptyId).style.display = 'grid'; done(); };
-  probe.src = `/cam/${key}.jpg?t=${Date.now()}`;
+// ------------------------------------------------------------ 카메라 (MJPEG 즉시 스트리밍)
+const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const camStream = {};
+function setStream(imgId, emptyId, key, active) {
+  const el = $(imgId);
+  const want = active && !document.hidden ? key : null;
+  if (camStream[imgId] === want && (!want || el.naturalWidth > 0)) return;
+  camStream[imgId] = want;
+  if (!want) { el.src = BLANK_IMG; return; }
+  el.onload = () => { if (emptyId) $(emptyId).style.display = 'none'; };
+  el.onerror = () => { if (emptyId) $(emptyId).style.display = 'grid'; camStream[imgId] = null; };
+  el.src = `/cam/${want}.mjpg?t=${Date.now()}`;
 }
+// 공장 지도: 전체 천장 CCTV 실영상이 기본, '관제 도면'을 고르거나 영상이 없으면 도면으로
+let mapPick = 'cam', mapCamOk = false;
+const mapMode = () => (mapPick === 'cam' && mapCamOk ? 'cam' : 'map');
 // 분류 셀: 천장 카메라 실영상이 기본, '도식'을 고르거나 카메라가 안 오면 그림으로
 let cellPick = 'cam', cellCamOk = false;
 const cellMode = () => (cellPick === 'cam' && cellCamOk ? 'cam' : 'draw');
@@ -529,31 +637,50 @@ function showCellMode() {
   $('cell').hidden = m !== 'draw';
   $('sv-cell-label').textContent = m === 'cam' ? 'CELL · 천장 카메라 (5 m)'
     : (cellPick === 'cam' ? '위에서 본 분류 셀 · 도식 (천장 카메라 영상 없음)' : '위에서 본 분류 셀 · 도식');
+  syncCams();
 }
-function feedCell(done) {
-  const probe = new Image();
-  probe.onload = () => { $('sv-cell').src = probe.src; cellCamOk = true; showCellMode(); done(); };
-  probe.onerror = () => { cellCamOk = false; showCellMode(); done(); };
-  probe.src = `/cam/cell.jpg?t=${Date.now()}`;
+function syncCams() {
+  const cams = (S && S.cams) || {};
+  const ok = (k) => cams[k] != null && cams[k] < 5;
+  mapCamOk = ok('factory');
+  const mm = mapMode();
+  $('map-cam').hidden = mm !== 'cam';
+  $('map').hidden = mm !== 'map';
+  if (mm === 'cam') $('map-empty').style.display = 'none';
+  cellCamOk = ok('cell');
+  const m = cellMode();
+  $('sv-cell').hidden = m !== 'cam';
+  $('cell').hidden = m !== 'draw';
+  $('sv-cell-label').textContent = m === 'cam' ? 'CELL · 천장 카메라 (5 m)'
+    : (cellPick === 'cam' ? '위에서 본 분류 셀 · 도식 (천장 카메라 영상 없음)' : '위에서 본 분류 셀 · 도식');
+  $('cam-empty').style.display = ok(cam) ? 'none' : 'grid';
+  $('sv-cam-empty').style.display = ok('vision') ? 'none' : 'grid';
+  setStream('map-cam', null, 'factory', view === 'map' && mm === 'cam');
+  setStream('cam', 'cam-empty', cam, ok(cam));
+  setStream('sv-cam', 'sv-cam-empty', 'vision', view === 'sort' && ok('vision'));
+  setStream('sv-cell', null, 'cell', view === 'sort' && m === 'cam');
 }
+document.querySelectorAll('#map-mode button').forEach((b) => b.onclick = () => {
+  document.querySelectorAll('#map-mode button').forEach((u) => u.classList.toggle('on', u === b));
+  mapPick = b.dataset.mode;
+  syncCams();
+});
 document.querySelectorAll('#sv-mode button').forEach((b) => b.onclick = () => {
   document.querySelectorAll('#sv-mode button').forEach((u) => u.classList.toggle('on', u === b));
   cellPick = b.dataset.mode;
   showCellMode();
 });
+document.addEventListener('visibilitychange', syncCams);
 function camLoop() {
-  const next = () => setTimeout(camLoop, 100);
-  if (document.hidden) return next();
-  let left = view === 'sort' ? 3 : 1;
-  const one = () => { if (--left === 0) next(); };
-  feed('cam', 'cam-empty', cam, one);
-  if (view === 'sort') { feed('sv-cam', 'sv-cam-empty', 'vision', one); feedCell(one); }
+  syncCams();
+  setInterval(syncCams, 1000);
 }
 const CAM_LABEL = { pose: 'FRONT · 자세추정', vision: 'SORT · 색 분류 비전' };
 document.querySelectorAll('#cam-tabs button').forEach((t) => t.onclick = () => {
   document.querySelectorAll('#cam-tabs button').forEach((u) => u.classList.toggle('on', u === t));
   cam = t.dataset.cam;
   $('cam-label').textContent = CAM_LABEL[cam];
+  syncCams();
 });
 
 // ------------------------------------------------------------ 분류 셀 탭
@@ -564,6 +691,7 @@ document.querySelectorAll('#view-tabs button').forEach((t) => t.onclick = () => 
   $('view-sort').hidden = view !== 'sort';
   $('legend-map').style.visibility = view === 'map' ? 'visible' : 'hidden';
   if (S && view === 'sort') renderSortStats(S.inventory);
+  syncCams();
 });
 
 function renderSortStats(inv) {
@@ -739,11 +867,232 @@ $('power').onclick = async () => {
   $('shutdown').classList.add('show');
 };
 
+// ------------------------------------------------------------ 원클릭 자동 시연 모드
+let demo = null;
+function setViewTab(v) {
+  view = v;
+  document.querySelectorAll('#view-tabs button').forEach((u) => u.classList.toggle('on', u.dataset.view === v));
+  $('view-map').hidden = v !== 'map';
+  $('view-sort').hidden = v !== 'sort';
+  $('legend-map').style.visibility = v === 'map' ? 'visible' : 'hidden';
+  if (S && v === 'sort') renderSortStats(S.inventory);
+  syncCams();
+}
+function updateDemoBar() {
+  $('demo-bar').hidden = !demo;
+  $('demo-btn').disabled = !!demo;
+  if (!demo) return;
+  $('demo-msg').textContent = demo.msg;
+  document.querySelectorAll('#demo-steps span').forEach((el) => {
+    const s = Number(el.dataset.s);
+    el.className = s < demo.step ? 'ok' : (s === demo.step ? 'act' : '');
+  });
+}
+function stopDemo(note) {
+  if (!demo) return;
+  demo = null;
+  updateDemoBar();
+  if (note) toast(note);
+}
+async function startDemo() {
+  if (demo) return;
+  if (!S || !S.inventory) { toast('시뮬레이션 연결 후 실행하세요', true); return; }
+  if (S.e_stop) { toast('비상정지를 먼저 해제하세요', true); return; }
+  const inv = S.inventory;
+  const f = S.fetch, busy = f && f.stage && !END.has(f.stage);
+  if (busy) { toast('진행 중인 반출이 끝난 뒤 시작하세요', true); return; }
+  demo = { step: 1, msg: '상자 4개 추적 픽 분류 시작 중…', targetDone: (inv.processed || 0) + 4, surprised: false, fallenDone: false, fetchColor: 'BLUE', startedAt: Date.now() };
+  updateDemoBar();
+  setViewTab('sort');
+  addMsg('bot', '<b>[자동 시연 시작]</b> ① 상자 4개 분류 → ② 팔레트 반출 → ③ 돌발 보행자 긴급제동 → ④ 복귀 중 쓰러진 작업자 감지 → ⑤ 완료 순서로 진행합니다.');
+  const r = await api('sort', { count: 4 });
+  if (!r.ok) { stopDemo('시연 시작 실패: ' + (r.message || '')); return; }
+  demo.msg = '로봇팔이 움직이는 상자 4개를 추적 픽으로 분류 중…';
+  updateDemoBar();
+}
+async function tickDemo() {
+  if (!demo || !S) return;
+  const inv = S.inventory;
+  const f = S.fetch || {};
+  const stage = f.stage || '';
+  if (demo.step === 1 && inv) {
+    const rem = Math.max(0, (inv.target || 0) - (inv.processed || 0));
+    demo.msg = `분류 진행 중 (${inv.processed}/${inv.target}) · 남은 상자 ${rem}개`;
+    updateDemoBar();
+    if (inv.sort_state === 'DONE' || (inv.processed >= demo.targetDone && inv.sort_state !== 'RUNNING')) {
+      // 가장 많이 쌓인 색(파랑 우선) 선택
+      let best = 'BLUE', bestN = inv.counts[0] || 0;
+      COLORS.forEach((c, i) => { if ((inv.counts[i] || 0) > bestN) { best = c; bestN = inv.counts[i]; } });
+      if (bestN <= 0) { stopDemo('반출할 상자가 없어 시연을 종료합니다'); return; }
+      demo.fetchColor = best;
+      demo.step = 2;
+      demo.msg = `분류 완료! ${KO[best]} 팔레트(${bestN}개) 반출 요청 중…`;
+      updateDemoBar();
+      setViewTab('map');
+      addMsg('bot', `<b>[시연 2단계]</b> 분류 완료! <b>${KO[best]} 팔레트(${bestN}개)</b>를 출고장으로 반출합니다.`);
+      const r = await api('fetch', { color: best });
+      if (!r.ok) { stopDemo('반출 시작 실패: ' + (r.message || '')); return; }
+      demo.msg = `${KO[best]} 팔레트 반출 진행 중 (${STAGE_KO[stage] || '이동'})`;
+      updateDemoBar();
+    }
+  } else if (demo.step === 2) {
+    demo.msg = `${KO[demo.fetchColor]} 반출 · ${STAGE_KO[stage] || stage || '시작 중'}`;
+    updateDemoBar();
+    if (!demo.surprised && (stage === 'TO_OUTBOUND' || (stage === 'TO_ZONE' && S.speed > 0.3))) {
+      demo.surprised = true;
+      demo.step = 3;
+      demo.msg = '주행 중 돌발 보행자 투입! 긴급제동 · 사건 보고서 확인 중…';
+      updateDemoBar();
+      addMsg('bot', '<b>[시연 3단계]</b> 주행 중인 지게차 앞으로 <b>돌발 보행자</b>를 투입했습니다. 자세추정 기반 감속·긴급정지를 확인하세요.');
+      api('surprise');
+    } else if (stage === 'DONE') {
+      demo.step = 4;
+      updateDemoBar();
+      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 반출 → 출고까지 전 과정을 완료했습니다! 상단 [브리핑] 버튼으로 결과를 확인하세요.');
+      stopDemo('자동 시연 완료!');
+    }
+  } else if (demo.step === 3) {
+    demo.msg = `① 돌발 보행자 대응 · 현재 단계: ${STAGE_KO[stage] || stage}`;
+    updateDemoBar();
+    if (!demo.fallenDone && stage === 'RETURN' && S.speed > 0.15) {
+      demo.fallenDone = true;
+      demo.step = 4;
+      demo.msg = '② 복귀 경로에 쓰러진 작업자 배치! 자세추정 정지 · 8초 뒤 자동 구조…';
+      updateDemoBar();
+      addMsg('bot', '<b>[시연 4단계]</b> 지게차 복귀 경로 앞 2.6 m에 <b>쓰러진 작업자</b>를 배치했습니다. <code>PERSON_FALLEN</code> 긴급정지 후 8초 뒤 자동 구조됩니다.');
+      api('fallen', { on: true, auto_clear_sec: 8 });
+    } else if (stage === 'DONE') {
+      demo.step = 5;
+      updateDemoBar();
+      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 반출 → 돌발 보행자 긴급제동 → 복귀까지 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
+      stopDemo('자동 시연 완료!');
+    } else if (stage === 'FAILED' || stage === 'CANCELED') {
+      stopDemo('반출 중단으로 시연을 종료했습니다');
+    }
+  } else if (demo.step === 4) {
+    demo.msg = `② 쓰러진 작업자 대응 중 · ${STAGE_KO[stage] || stage}`;
+    updateDemoBar();
+    if (stage === 'DONE') {
+      demo.step = 5;
+      updateDemoBar();
+      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 반출 → ① 돌발 보행자 → ② 복귀 중 쓰러진 작업자 감지 → 복귀까지 전 과정을 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
+      stopDemo('자동 시연 완료!');
+    } else if (stage === 'FAILED' || stage === 'CANCELED') {
+      api('fallen', { on: false });
+      stopDemo('반출 중단으로 시연을 종료했습니다');
+    }
+  }
+}
+
+let heatOn = true;
+$('heat-btn').onclick = () => {
+  heatOn = !heatOn;
+  $('heat-btn').textContent = heatOn ? '히트맵 ON' : '히트맵 OFF';
+  if (heatOn && mapMode() === 'cam') {
+    document.querySelector('#map-mode button[data-mode="map"]').click();
+  }
+};
+$('snap-close').onclick = () => { $('snap-modal').hidden = true; };
+$('snap-modal').onclick = (e) => { if (e.target === $('snap-modal')) $('snap-modal').hidden = true; };
 $('estop').onclick = () => run($('estop'), 'estop', { on: !(S && S.e_stop) });
+$('demo-btn').onclick = startDemo;
+$('demo-stop').onclick = () => stopDemo('자동 시연을 중단했습니다');
+let lastBriefMd = '';
+function renderBriefingHtml() {
+  const now = new Date().toLocaleString('ko-KR');
+  const inv = S && S.inventory;
+  const hist = (S && S.fetch_hist) || [];
+  const done = hist.filter((h) => h.result === 'DONE');
+  const avgSec = done.length ? dur(done.reduce((a, h) => a + (h.sec || 0), 0) / done.length) : '—';
+  const ac = (S && S.alert_count) || [0, 0, 0];
+  const upMin = S && S.started ? Math.floor((Date.now() / 1000 - S.started) / 60) : 0;
+  $('brief-sub').textContent = `${now} · 가동 ${upMin}분 · 지게차 ${S && S.robot ? `(${S.robot[0].toFixed(2)}, ${S.robot[1].toFixed(2)} m)` : '미확인'} · 비상정지 ${S && S.e_stop ? '발동' : '해제'}`;
+
+  const kpis = `
+    <div class="bf-kpis">
+      <div class="bf-kpi"><span>분류 진행</span><b>${inv ? `${inv.processed}/${inv.target}` : '—'}</b><small>${inv ? `${SORT_KO[inv.sort_state] || inv.sort_state} · 미분류 ${inv.unsorted} · 정지 ${inv.conveyor_stops}회` : '미연결'}</small></div>
+      <div class="bf-kpi"><span>반출 완료</span><b>${done.length}<small style="display:inline;font-size:13px"> / ${hist.length}회</small></b><small>평균 소요 ${avgSec}</small></div>
+      <div class="bf-kpi"><span>안전 정지 / 감속</span><b>${ac[2]}<small style="display:inline;font-size:13px"> / ${ac[1]}회</small></b><small>정보 경보 ${ac[0]}회</small></div>
+      <div class="bf-kpi"><span>출고장 여유</span><b>${inv ? `${inv.outbound_free} / 4` : '—'}</b><small>빈 칸 기준</small></div>
+    </div>`;
+
+  const pals = inv ? `
+    <div class="bf-sec">
+      <h4><span>색별 팔레트 재고</span><span>총 ${inv.counts.reduce((a, b) => a + b, 0)}개 적재</span></h4>
+      <div class="bf-pals">${COLORS.map((c, i) => {
+        const n = inv.counts[i] || 0;
+        return `<div class="bf-pal"><div class="bf-pal-top"><span style="color:${HEX[c]}">${KO[c]}</span><span>${n} / 8</span></div>`
+          + `<div class="bf-bar"><i style="width:${Math.min(100, n / 8 * 100)}%;background:${HEX[c]}"></i></div></div>`;
+      }).join('')}</div>
+    </div>` : '';
+
+  const fetches = `
+    <div class="bf-sec">
+      <h4><span>반출 이력</span><span>최근 ${Math.min(hist.length, 6)}건</span></h4>
+      <ul class="bf-list">${hist.length ? hist.slice(-6).reverse().map((h) =>
+        `<li><span class="bf-tag ${h.result === 'DONE' ? 'ok' : 'bad'}">${esc(STAGE_KO[h.result] || h.result)}</span>`
+        + `<b style="color:${HEX[h.color] || '#fff'}">${esc(KO[h.color] || h.color)} 팔레트</b>`
+        + `<span>${h.sec ? `소요 ${dur(h.sec)}` : ''}</span><span class="bf-time">${hms(h.t)}</span></li>`).join('')
+        : '<li><span style="color:var(--faint)">반출 기록 없음</span></li>'}</ul>
+    </div>`;
+
+  // 같은 메시지가 연달아 찍힌 경보는 깔끔하게 1줄로 묶고 최근 6건만
+  const rawAl = (S && S.alerts) || [];
+  const compactAl = [];
+  rawAl.forEach((a) => {
+    const prev = compactAl[compactAl.length - 1];
+    if (prev && prev.level === a.level && prev.type === a.type) { prev.n += 1; return; }
+    compactAl.push({ ...a, n: 1 });
+  });
+  const alerts = `
+    <div class="bf-sec">
+      <h4><span>최근 안전 경보</span><span>연속 중복 요약</span></h4>
+      <ul class="bf-list">${compactAl.length ? compactAl.slice(0, 6).map((a) => {
+        const cls = a.level >= 2 ? 'bad' : (a.level === 1 ? 'warn' : 'info');
+        const lv = ['정보', '감속', '정지'][a.level] || a.level;
+        return `<li><span class="bf-tag ${cls}">${lv}</span><span>${esc(a.message)}${a.n > 1 ? ` <small style="color:var(--soft)">(×${a.n})</small>` : ''}</span><span class="bf-time">${hms(a.t)}</span></li>`;
+      }).join('') : '<li><span style="color:var(--faint)">최근 경보 없음</span></li>'}</ul>
+    </div>`;
+
+  const reps = (S && S.reports) || [];
+  const cleanRep = (txt) => String(txt || '').split('\n').filter((l) => !l.includes('API 인증 정보 없음') && !l.includes('규칙 기반 보고서는')).join('\n').trim();
+  const reports = reps.length ? `
+    <div class="bf-sec">
+      <h4><span>자동 사건 보고서</span><span>총 ${reps.length}건</span></h4>
+      ${reps.slice(-3).reverse().map((r) => {
+        const lines = cleanRep(r.report).split('\n').map((l) => l.replace(/^-\s*/, ''));
+        return `<div class="bf-inc"><div class="bf-inc-head"><span>사건 #${esc(r.incident_id ?? '')}</span><span class="bf-time">${esc((r.time || '').slice(11, 19))}</span></div>`
+          + lines.map((l) => `<p>${esc(l)}</p>`).join('') + `</div>`;
+      }).join('')}
+    </div>` : '';
+
+  lastBriefMd = buildBriefing();
+  $('brief-body').innerHTML = kpis + pals + fetches + alerts + reports;
+}
+
+$('brief-btn').onclick = () => {
+  renderBriefingHtml();
+  $('brief-modal').hidden = false;
+};
+$('brief-close').onclick = () => { $('brief-modal').hidden = true; };
+$('brief-modal').onclick = (e) => { if (e.target === $('brief-modal')) $('brief-modal').hidden = true; };
+$('brief-copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(lastBriefMd); toast('브리핑을 클립보드에 복사했습니다'); }
+  catch { toast('복사 실패', true); }
+};
+$('brief-dl').onclick = () => {
+  const blob = new Blob([lastBriefMd], { type: 'text/markdown;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `factory_briefing_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.md`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
 $('sort-start').onclick = () => run($('sort-start'), 'sort', { count: Number($('sort-n').value) });
 $('sort-stop').onclick = () => run($('sort-stop'), 'sort_stop');
 $('cancel').onclick = () => { if (confirm('진행 중인 반출을 취소할까요?')) run($('cancel'), 'cancel'); };
 $('surprise').onclick = () => run($('surprise'), 'surprise');
+$('fallen').onclick = () => run($('fallen'), 'fallen', {});
 document.querySelectorAll('.step-btn').forEach((b) => b.onclick = () => {
   const n = $('sort-n');
   n.value = Math.max(1, Math.min(48, Number(n.value || 0) + Number(b.dataset.d)));

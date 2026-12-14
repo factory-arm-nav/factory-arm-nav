@@ -42,6 +42,8 @@
     <span class="dot-chip" id="chip-cam"><i></i><b>카메라</b></span>
   </div>
   <div class="clock"><span id="clock">--:--:--</span><small id="uptime">가동 0분</small></div>
+  <button class="btn primary" id="demo-btn" title="분류 4개 → 파랑 반출 → 돌발 보행자 긴급제동 → 출고 완료 자동 시연">자동 시연</button>
+  <button class="btn ghost" id="brief-btn" title="현재 운영 KPI·재고·반출·안전 경보 요약 리포트">브리핑</button>
   <div class="menu-wrap">
     <button class="btn ghost" id="reset-btn"><svg><use href="#i-reset"/></svg>초기화</button>
     <div class="menu" id="reset-menu">
@@ -55,6 +57,18 @@
 </header>
 
 <div class="sim-banner" id="sim-banner"><div class="spinner"></div><span id="sim-banner-text">시뮬레이션을 다시 켜는 중</span></div>
+<div class="demo-bar" id="demo-bar" hidden>
+  <span class="demo-badge">AUTO DEMO</span>
+  <div class="demo-steps" id="demo-steps">
+    <span data-s="1">1. 상자 4개 분류</span>
+    <span data-s="2">2. 팔레트 반출</span>
+    <span data-s="3">3. ① 돌발 보행자</span>
+    <span data-s="4">4. ② 복귀 중 쓰러짐</span>
+    <span data-s="5">5. 완료</span>
+  </div>
+  <span class="demo-msg" id="demo-msg">준비 중…</span>
+  <button class="btn ghost sm" id="demo-stop">시연 중단</button>
+</div>
 <section class="kpis">
   <div class="kpi" id="k-sort">
     <svg class="ring" viewBox="0 0 44 44"><circle cx="22" cy="22" r="18" class="track"/><circle cx="22" cy="22" r="18" class="fill" id="ring"/></svg>
@@ -80,11 +94,14 @@
       <div class="legend" id="legend-map">
         <span><i class="lg lg-robot"></i>지게차</span><span><i class="lg lg-path"></i>경로</span>
         <span><i class="lg lg-person"></i>사람</span><span><i class="lg lg-block"></i>팔 금지</span>
+        <button class="btn ghost sm" id="heat-btn" title="관제 도면 위 아차사고(경보 발생 지점) 히트맵 표시">히트맵 ON</button>
       </div>
     </div>
     <div class="view" id="view-map">
     <div class="map-wrap">
+      <img id="map-cam" class="map-cam" alt="공장 전체 천장 CCTV" hidden>
       <canvas id="map"></canvas>
+      <div class="seg map-mode" id="map-mode"><button class="on" data-mode="cam">실영상 CCTV</button><button data-mode="map">관제 도면</button></div>
       <div class="hud">
         <div class="hud-row"><span>위치</span><b id="hud-pos">—</b></div>
         <div class="hud-row"><span>방향</span><b id="hud-yaw">—</b></div>
@@ -148,7 +165,12 @@
   </section>
 
   <section class="panel alert-panel">
-    <div class="p-head"><h2><svg><use href="#i-bell"/></svg>경보 이력</h2><button class="btn ghost sm" id="surprise" title="사람 포함 실행(--person)에서만 동작">돌발 보행자</button></div>
+    <div class="p-head"><h2><svg><use href="#i-bell"/></svg>경보 이력</h2>
+      <div class="p-actions">
+        <button class="btn ghost sm" id="fallen" title="지게차 앞 2.6 m에 쓰러진 작업자 배치/제거">쓰러진 사람</button>
+        <button class="btn ghost sm" id="surprise" title="사람 포함 실행(--person)에서만 동작">돌발 보행자</button>
+      </div>
+    </div>
     <ol class="alerts" id="alerts"><li class="empty">경보 없음 — 정상 운행 중</li></ol>
   </section>
 
@@ -163,6 +185,28 @@
     <form class="ask" id="ask"><input id="q" placeholder="에이전트에게 질문" autocomplete="off"><button class="btn primary icon" aria-label="보내기"><svg><use href="#i-send"/></svg></button></form>
   </section>
 </main>
+</div>
+<div class="modal-bg" id="brief-modal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <div><h3>운영 브리핑 리포트</h3><small class="brief-sub" id="brief-sub"></small></div>
+      <div class="p-actions">
+        <button class="btn ghost sm" id="brief-copy">마크다운 복사</button>
+        <button class="btn primary sm" id="brief-dl">저장 (.md)</button>
+        <button class="btn ghost sm" id="brief-close">닫기</button>
+      </div>
+    </div>
+    <div class="brief-view" id="brief-body"></div>
+  </div>
+</div>
+<div class="modal-bg" id="snap-modal" hidden>
+  <div class="modal snap-modal">
+    <div class="modal-head">
+      <div><h3 id="snap-title">사건 스냅샷</h3><small class="brief-sub" id="snap-sub"></small></div>
+      <button class="btn ghost sm" id="snap-close">닫기</button>
+    </div>
+    <img id="snap-img" class="snap-img" alt="사건 스냅샷">
+  </div>
 </div>
 <div class="shutdown" id="shutdown"><div class="spinner"></div><div id="shutdown-text">종료하는 중…<small>시뮬레이션과 화면을 끄고 있어요</small></div></div>
 <div class="toast" id="toast"></div>

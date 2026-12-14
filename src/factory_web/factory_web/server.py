@@ -58,16 +58,21 @@ class WebBridge(Node):
     def __init__(self):
         super().__init__('factory_web')
         self.declare_parameter('port', 8080)
-        self.declare_parameter('image_rate', 10.0)       # [Hz] 카메라 JPEG를 이보다 자주 만들지 않음
+        self.declare_parameter('image_rate', 60.0)       # [Hz] 카메라 JPEG를 이보다 자주 만들지 않음
         self.lock = threading.Lock()
+        self.img_cond = threading.Condition()
+        self.img_seq = {}
         self.br = CvBridge()
         self.state = dict(inventory=None, fetch=None, interlock=None, e_stop=False, robot=None, path=[],
-                          people=[], alerts=[], carton=None, weights=None, map=None, t_inventory=0.0,
+                          people=[], alerts=[], reports=[], hotspots=[], carton=None, weights=None, map=None, t_inventory=0.0,
                           t_robot=0.0, speed=0.0, fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0],
                           started=time.time(), epoch=0, sim=dict(phase='idle', message='', t=0.0))
         self.fetch_job = None                            # 반출 단계 기록을 새로 시작할 때 판단
         self.map_png = None
-        self.jpeg = {}                                   # 'pose' | 'vision' | 'cell' → (bytes, 받은 시각)
+        self.jpeg = {}                                   # 'pose' | 'vision' | 'cell' | 'factory' → (bytes, 받은 시각)
+        self.snaps = {}                                  # 경보 순간 전방 카메라 스냅샷 (최근 40장)
+        self.snap_order = []
+        self.snap_seq = 0
         self.last_img_t = {}
 
         zp = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
@@ -85,6 +90,8 @@ class WebBridge(Node):
         n = self
         n.create_subscription(Inventory, '/inventory', self.on_inventory, 10)
         n.create_subscription(String, '/sort_manager/fetch_status', self.on_fetch, LATCHED)
+        n.create_subscription(String, '/forklift/agent/report', self.on_report,
+                              QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
         n.create_subscription(String, '/sort_manager/current_carton', lambda m: self.put('carton', self.loads(m.data)), LATCHED)
         n.create_subscription(String, '/sort_manager/pallet_weights', lambda m: self.put('weights', self.loads(m.data)), LATCHED)
         n.create_subscription(Interlock, '/forklift/interlock', self.on_interlock, LATCHED)
@@ -96,11 +103,14 @@ class WebBridge(Node):
         n.create_subscription(Image, '/safety/pose_image', lambda m: self.on_image('pose', m), qos_profile_sensor_data)
         n.create_subscription(Image, '/vision/debug_image', lambda m: self.on_image('vision', m), qos_profile_sensor_data)
         n.create_subscription(Image, '/cell_cam/image_raw', lambda m: self.on_image('cell', m), qos_profile_sensor_data)
+        n.create_subscription(Image, '/factory_cam/image_raw', lambda m: self.on_image('factory', m), qos_profile_sensor_data)
 
         self.estop_pub = n.create_publisher(Bool, '/e_stop', LATCHED)
         self.surprise_pub = n.create_publisher(Empty, '/people/surprise', 10)
         self.init_pub = n.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.restart_proc = None                         # 시뮬 다시 시작 중인 factory.sh
+        self.fallen_active = False
+        self.fallen_timer = None
         self.tf_stamp = None                             # 마지막 TF 시각 = 시뮬레이션 시각 (/clock을 받지 않으므로)
         self.cli_start = n.create_client(StartSorting, '/sort_manager/start')
         self.cli_stop = n.create_client(Trigger, '/sort_manager/stop')
@@ -163,11 +173,39 @@ class WebBridge(Node):
                                    reason=m.reason))
 
     def on_alert(self, m):
-        a = dict(t=time.time(), level=int(m.level), type=m.type, distance=round(float(m.distance), 2), message=m.message)
+        now = time.time()
+        snap_id = None
+        if int(m.level) >= 1:
+            cam_key = 'cell' if m.type == 'CELL_INTRUSION' else 'pose'
+            item = self.jpeg.get(cam_key) or self.jpeg.get('pose')
+            if item is not None:
+                self.snap_seq += 1
+                snap_id = str(self.snap_seq)
+                self.snaps[snap_id] = item[0]
+                self.snap_order.append(snap_id)
+                while len(self.snap_order) > 40:
+                    self.snaps.pop(self.snap_order.pop(0), None)
+        a = dict(t=now, level=int(m.level), type=m.type, distance=round(float(m.distance), 2),
+                 message=m.message, snap=snap_id)
         with self.lock:
             self.state['alerts'] = ([a] + self.state['alerts'])[:60]
             if a['level'] <= 2:
                 self.state['alert_count'][a['level']] += 1
+            if a['level'] >= 1:
+                pos = (0.0, 0.0) if m.type == 'CELL_INTRUSION' else (self.state['robot'][:2] if self.state['robot'] else None)
+                if pos is not None:
+                    self.state['hotspots'] = (self.state['hotspots'] + [(round(pos[0], 2), round(pos[1], 2), a['level'])])[-300:]
+
+    def on_report(self, m):
+        d = self.loads(m.data)
+        if not isinstance(d, dict) or not d.get('report'):
+            return
+        key = f"{d.get('incident_id')}:{d.get('time')}"
+        with self.lock:
+            reps = self.state['reports']
+            if any(f"{r.get('incident_id')}:{r.get('time')}" == key for r in reps):
+                return
+            self.state['reports'] = (reps + [d])[-10:]
 
     def on_map(self, m):
         w, h = m.info.width, m.info.height
@@ -217,9 +255,13 @@ class WebBridge(Node):
             img = self.br.imgmsg_to_cv2(m, 'bgr8')
         except Exception:                                # noqa: BLE001 — 형식이 이상한 한 장은 버림
             return
-        ok, jpg = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        ok, jpg = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 75])
         if ok:
-            self.jpeg[key] = (jpg.tobytes(), now)
+            data = jpg.tobytes()
+            with self.img_cond:
+                self.jpeg[key] = (data, now)
+                self.img_seq[key] = self.img_seq.get(key, 0) + 1
+                self.img_cond.notify_all()
 
     def poll_robot(self):
         try:
@@ -241,7 +283,7 @@ class WebBridge(Node):
         """화면 기록(경보·반출 기록·KPI 누적)을 비움. 시뮬을 다시 켤 때는 위치·경로·지도도 비움."""
         with self.lock:
             st = self.state
-            st.update(alerts=[], fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0], started=time.time(),
+            st.update(alerts=[], reports=[], hotspots=[], fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0], started=time.time(),
                       epoch=st['epoch'] + 1, speed=0.0)
             if restart:
                 st.update(robot=None, path=[], people=[], fetch=None, inventory=None, interlock=None, carton=None)
@@ -309,6 +351,59 @@ class WebBridge(Node):
         threading.Thread(target=run, daemon=True).start()
         return dict(ok=True, message='전부 종료합니다')
 
+    def set_fallen(self, on, auto_clear_sec=0):
+        """지게차 앞 2.6 m에 쓰러진 작업자를 스폰하거나 제거 (fallen_check.py와 같은 방식)."""
+        if self.fallen_timer is not None:
+            self.fallen_timer.cancel()
+            self.fallen_timer = None
+        name = 'demo_fallen_person'
+        if not on:
+            subprocess.run(['gz', 'service', '-s', '/world/factory/remove', '--reqtype', 'gz.msgs.Entity',
+                            '--reptype', 'gz.msgs.Boolean', '--timeout', '3000', '--req', f'name: "{name}" type: MODEL'],
+                           capture_output=True, text=True, check=False)
+            self.fallen_active = False
+            return dict(ok=True, fallen=False, message='쓰러진 작업자를 치웠습니다')
+        with self.lock:
+            rob = self.state.get('robot')
+        if not rob:
+            return dict(ok=False, message='지게차 위치를 아직 모릅니다')
+        x, y, yaw = rob
+        px = max(-9.2, min(5.2, x + 2.6 * math.cos(yaw)))
+        py = max(-7.2, min(7.2, y + 2.6 * math.sin(yaw)))
+        # 기존 것이 있으면 먼저 제거
+        subprocess.run(['gz', 'service', '-s', '/world/factory/remove', '--reqtype', 'gz.msgs.Entity',
+                        '--reptype', 'gz.msgs.Boolean', '--timeout', '3000', '--req', f'name: "{name}" type: MODEL'],
+                       capture_output=True, text=True, check=False)
+        # actor_model.still()로 서 있는 자세 메쉬 확보
+        pp_dir = os.path.join(os.path.dirname(self.factory_sh), 'src', 'safety_monitor', 'scripts', 'person_pose')
+        uri = None
+        try:
+            import sys
+            if pp_dir not in sys.path:
+                sys.path.insert(0, pp_dir)
+            from actor_model import still
+            uri = still('worker_1')
+        except Exception:                                # noqa: BLE001
+            uri = 'model://worker_1/stand.dae'
+        sdf_path = f'/tmp/{name}.sdf'
+        with open(sdf_path, 'w') as f:
+            f.write(f'<?xml version="1.0"?><sdf version="1.9"><model name="{name}"><static>true</static>'
+                    f'<pose>{px:.3f} {py:.3f} 0.15 0 1.5708 {yaw + 1.5708:.3f}</pose><link name="l"><visual name="v">'
+                    f'<geometry><mesh><uri>{uri}</uri></mesh></geometry></visual></link></model></sdf>')
+        r = subprocess.run(['gz', 'service', '-s', '/world/factory/create', '--reqtype', 'gz.msgs.EntityFactory',
+                            '--reptype', 'gz.msgs.Boolean', '--timeout', '3000',
+                            '--req', f'sdf_filename: "{sdf_path}" name: "{name}"'],
+                           capture_output=True, text=True, check=False)
+        if 'true' not in (r.stdout or '').lower():
+            return dict(ok=False, message='쓰러진 작업자 생성 실패 (Gazebo 응답 없음)')
+        self.fallen_active = True
+        if auto_clear_sec and auto_clear_sec > 0:
+            self.fallen_timer = threading.Timer(float(auto_clear_sec), lambda: self.set_fallen(False))
+            self.fallen_timer.daemon = True
+            self.fallen_timer.start()
+        return dict(ok=True, fallen=True, message=f'지게차 앞 2.6 m에 쓰러진 작업자 배치'
+                    + (f' ({int(auto_clear_sec)}초 뒤 자동 구조)' if auto_clear_sec else ''))
+
     def snapshot(self):
         with self.lock:                                  # 목록은 복사해서 잠금 밖에서 JSON으로 바꿔도 안전하게
             s = {k: (list(v) if isinstance(v, list) else v) for k, v in self.state.items()}
@@ -364,6 +459,11 @@ class WebBridge(Node):
         if name == 'surprise':
             self.surprise_pub.publish(Empty())
             return dict(ok=True, message='돌발 보행자 요청 (사람 포함 실행에서만 동작)')
+        if name == 'fallen':
+            on = body.get('on')
+            if on is None:
+                on = not self.fallen_active
+            return self.set_fallen(bool(on), auto_clear_sec=float(body.get('auto_clear_sec', 0) or 0))
         if name == 'reset_view':
             self.reset_records()
             return dict(ok=True, message='화면 기록을 비웠습니다')
@@ -439,10 +539,46 @@ def make_handler(node, web_dir):
                     self.send(404, 'text/plain', b'no image yet')
                 else:
                     self.send(200, 'image/jpeg', item[0])
+            elif path.startswith('/cam/') and path.endswith('.mjpg'):
+                self.stream_mjpg(path[5:-5])
+            elif path.startswith('/snap/') and path.endswith('.jpg'):
+                data = node.snaps.get(path[6:-4])
+                if data is None:
+                    self.send(404, 'text/plain', b'no snapshot')
+                else:
+                    self.send(200, 'image/jpeg', data)
             elif path == '/events':
                 self.stream()
             else:
                 self.send(404, 'text/plain', b'not found')
+
+        def stream_mjpg(self, key):
+            """MJPEG 스트림: ROS에서 새 프레임이 들어오는 즉시 지연 없이 보낸다."""
+            self.send_response(200)
+            self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'keep-alive')
+            self.end_headers()
+            last_seq = -1
+            try:
+                while rclpy.ok():
+                    with node.img_cond:
+                        node.img_cond.wait_for(lambda: node.img_seq.get(key, -1) != last_seq or not rclpy.ok(), timeout=2.0)
+                        if not rclpy.ok():
+                            break
+                        seq = node.img_seq.get(key, -1)
+                        if seq == last_seq:
+                            continue
+                        item = node.jpeg.get(key)
+                        last_seq = seq
+                    if item is None:
+                        continue
+                    data = item[0]
+                    hdr = f'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(data)}\r\n\r\n'.encode()
+                    self.wfile.write(hdr + data + b'\r\n')
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def stream(self):
             """SSE: 상태를 0.2초마다 보낸다. 브라우저가 닫히면 끝."""

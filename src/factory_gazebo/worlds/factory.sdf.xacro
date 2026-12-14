@@ -15,6 +15,8 @@
 <sdf version="1.9" xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:arg name="headless" default="true"/>
   <xacro:arg name="with_person" default="$(optenv FACTORY_WITH_PERSON false)"/>
+  <xacro:arg name="cell_cam_hz" default="$(optenv FACTORY_CELL_CAM_HZ 2)"/>
+  <xacro:arg name="factory_cam_hz" default="$(optenv FACTORY_OVERVIEW_CAM_HZ 1)"/>
 
   <!-- 바닥 표시(충돌 없음, 라이다에 안 잡힐 만큼 얇게) -->
   <xacro:macro name="floor_mark" params="name x y yaw sx sy r g b">
@@ -168,14 +170,14 @@
     <xacro:static_box name="camera_boom"  x="1.05" y="0.9" z="1.85" sx="0.45" sy="0.06" sz="0.06" r="0.4" g="0.4" b="0.4"/>
 
     <!-- 분류 셀 천장 카메라 (웹 관제 '분류 셀' 탭용): 5 m 높이에서 똑바로 아래를 봄.
-         화면 위 = +x(컨베이어 쪽), 왼쪽 = +y(투입구). 10 Hz·800×400 -->
+         화면 위 = +x(컨베이어 쪽), 왼쪽 = +y(투입구). GPU PC는 25 Hz, CPU PC는 2 Hz (FACTORY_CELL_CAM_HZ) -->
     <model name="cell_overview_cam">
       <static>true</static>
       <pose>0.17 0.3 5.0 0 1.5708 0</pose>
       <link name="link">
         <sensor name="cell_cam" type="camera">
           <always_on>true</always_on>
-          <update_rate>10</update_rate>
+          <update_rate>$(arg cell_cam_hz)</update_rate>
           <topic>cell_cam/image_raw</topic>
           <camera>
             <horizontal_fov>1.0</horizontal_fov>
@@ -186,8 +188,65 @@
       </link>
     </model>
 
+    <!-- 공장 전체 천장 CCTV (웹 관제 '공장 지도' 실영상 모드용): 16×16 m 공장 전체를 16.5 m 위에서 내려다봄 -->
+    <model name="factory_overview_cam">
+      <static>true</static>
+      <pose>-2.0 0.0 16.5 0 1.5708 0</pose>
+      <link name="link">
+        <sensor name="factory_cam" type="camera">
+          <always_on>true</always_on>
+          <update_rate>$(arg factory_cam_hz)</update_rate>
+          <topic>factory_cam/image_raw</topic>
+          <camera>
+            <horizontal_fov>0.96</horizontal_fov>
+            <image><width>800</width><height>800</height><format>R8G8B8</format></image>
+            <clip><near>1.0</near><far>25</far></clip>
+          </camera>
+        </sensor>
+      </link>
+    </model>
+
     <!-- 불량함: 컨베이어 끝 y −1.75 -->
     <xacro:static_box name="reject_bin_placeholder" x="0.85" y="-1.78" z="0.2" sx="0.45" sy="0.35" sz="0.4" r="0.7" g="0.2" b="0.2"/>
+
+    <!-- 분류 셀 산업용 에폭시 바닥 + 안전 경계선 + 진입 가이드 (시각 전용, 충돌 없음) -->
+    <model name="cell_epoxy_pad">
+      <static>true</static>
+      <pose>0.10 0.25 0.0003 0 0 0</pose>
+      <link name="link">
+        <visual name="v">
+          <geometry><box><size>2.70 4.90 0.0006</size></box></geometry>
+          <material><diffuse>0.20 0.23 0.27 1</diffuse><ambient>0.20 0.23 0.27 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+    <model name="cell_arm_ring">
+      <static>true</static>
+      <pose>0.0 0.0 0.0007 0 0 0</pose>
+      <link name="link">
+        <visual name="outer">
+          <geometry><cylinder><radius>0.36</radius><length>0.0008</length></cylinder></geometry>
+          <material><diffuse>0.95 0.76 0.12 1</diffuse><ambient>0.95 0.76 0.12 1</ambient></material>
+        </visual>
+        <visual name="inner">
+          <pose>0 0 0.0002 0 0 0</pose>
+          <geometry><cylinder><radius>0.30</radius><length>0.0008</length></cylinder></geometry>
+          <material><diffuse>0.16 0.19 0.23 1</diffuse><ambient>0.16 0.19 0.23 1</ambient></material>
+        </visual>
+      </link>
+    </model>
+    <xacro:floor_mark name="cell_border_n" x="0.10"  y="2.67"  yaw="0" sx="2.70" sy="0.06" r="0.95" g="0.76" b="0.12"/>
+    <xacro:floor_mark name="cell_border_s" x="0.10"  y="-2.17" yaw="0" sx="2.70" sy="0.06" r="0.95" g="0.76" b="0.12"/>
+    <xacro:floor_mark name="cell_border_e" x="1.42"  y="0.25"  yaw="0" sx="0.06" sy="4.90" r="0.95" g="0.76" b="0.12"/>
+    <xacro:floor_mark name="cell_border_w" x="-1.22" y="0.25"  yaw="0" sx="0.06" sy="4.90" r="0.95" g="0.76" b="0.12"/>
+    <!-- 지게차 진입 가이드 라인 (파랑·노랑·빨강·초록) -->
+    <xacro:floor_mark name="guide_blue_l"   x="-0.22" y="1.40"  yaw="0" sx="0.03" sy="0.75" r="0.65" g="0.75" b="0.90"/>
+    <xacro:floor_mark name="guide_blue_r"   x="0.22"  y="1.40"  yaw="0" sx="0.03" sy="0.75" r="0.65" g="0.75" b="0.90"/>
+    <xacro:floor_mark name="guide_yellow_l" x="-0.22" y="-1.40" yaw="0" sx="0.03" sy="0.75" r="0.90" g="0.85" b="0.55"/>
+    <xacro:floor_mark name="guide_yellow_r" x="0.22"  y="-1.40" yaw="0" sx="0.03" sy="0.75" r="0.90" g="0.85" b="0.55"/>
+    <xacro:floor_mark name="guide_rear_t"   x="-1.10" y="0.45"  yaw="0" sx="0.24" sy="0.03" r="0.85" g="0.85" b="0.90"/>
+    <xacro:floor_mark name="guide_rear_m"   x="-1.10" y="0.00"  yaw="0" sx="0.24" sy="0.03" r="0.85" g="0.85" b="0.90"/>
+    <xacro:floor_mark name="guide_rear_b"   x="-1.10" y="-0.45" yaw="0" sx="0.24" sy="0.03" r="0.85" g="0.85" b="0.90"/>
 
     <!-- 팔레트 구역 바닥 표시 (색별) -->
     <xacro:floor_mark name="zone_blue"   x="0.0"   y="0.65"  yaw="1.5708" sx="0.7" sy="0.5" r="0.15" g="0.35" b="0.9"/>

@@ -23,8 +23,10 @@ COMMON_BRIDGE = [
      'gz_type_name': 'gz.msgs.Clock', 'direction': 'GZ_TO_ROS'},
     {'service_name': '/world/factory/create', 'ros_type_name': 'ros_gz_interfaces/srv/SpawnEntity',
      'gz_req_type_name': 'gz.msgs.EntityFactory', 'gz_rep_type_name': 'gz.msgs.Boolean'},
-    # 분류 셀 천장 카메라 → 웹 관제 '분류 셀' 탭
+    # 분류 셀·공장 전체 천장 카메라 → 웹 관제
     {'ros_topic_name': '/cell_cam/image_raw', 'gz_topic_name': '/cell_cam/image_raw',
+     'ros_type_name': 'sensor_msgs/msg/Image', 'gz_type_name': 'gz.msgs.Image', 'direction': 'GZ_TO_ROS'},
+    {'ros_topic_name': '/factory_cam/image_raw', 'gz_topic_name': '/factory_cam/image_raw',
      'ros_type_name': 'sensor_msgs/msg/Image', 'gz_type_name': 'gz.msgs.Image', 'direction': 'GZ_TO_ROS'},
 ]
 
@@ -32,8 +34,11 @@ COMMON_BRIDGE = [
 def world_actions(context):
     lc = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
     gazebo_dir = get_package_share_directory('factory_gazebo')
+    wsl_gpu = os.path.exists('/dev/dxg') and bool(os.environ.get('DISPLAY'))
     # world xacro → 임시 SDF (사람 포함 여부는 xacro가 환경변수로 읽음)
-    env = dict(os.environ, FACTORY_WITH_PERSON=lc('with_person'))
+    env = dict(os.environ, FACTORY_WITH_PERSON=lc('with_person'),
+               FACTORY_CELL_CAM_HZ='60' if wsl_gpu else '2',
+               FACTORY_OVERVIEW_CAM_HZ='30' if wsl_gpu else '1')
     world_sdf = tempfile.NamedTemporaryFile('w', prefix='factory_world_', suffix='.sdf', delete=False).name
     subprocess.run(['xacro', '-o', world_sdf, os.path.join(gazebo_dir, 'worlds', 'factory.sdf.xacro')],
                    env=env, check=True)
@@ -44,7 +49,7 @@ def world_actions(context):
     bridge.close()
 
     gz_env = {}
-    if os.path.exists('/dev/dxg') and os.environ.get('DISPLAY'):
+    if wsl_gpu:
         ld = os.environ.get('LD_LIBRARY_PATH', '')
         gz_env = {
             'GALLIUM_DRIVER': 'd3d12',

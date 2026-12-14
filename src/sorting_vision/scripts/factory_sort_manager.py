@@ -613,6 +613,9 @@ class FactorySortManager(Node):
     def finish_pick(self, result, name, color, layer, column):
         if result.success:
             self.operation = ("placed", name, color, layer, column, monotonic() + 5)
+        elif not self.running and "did not grant moving permission" in (result.error or ""):
+            self.operation = None
+            self.get_logger().info(f"{name}: moving pick paused by user stop.")
         else:
             self.stop_fault(f"{name}: {result.error}")
 
