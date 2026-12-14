@@ -6,6 +6,7 @@
 #   ./factory.sh start --forklift  지게차만 (가벼움)
 #       --window  Gazebo 3D 창도 보기 (느림)      --no-gui  화면 없이
 #   ./factory.sh gui               관제 GUI만 (이미 켜진 시뮬레이션에 연결), gui all이면 업무 화면도
+#   ./factory.sh web               웹 관제 화면 → 브라우저로 http://localhost:8080 (stop 하면 같이 꺼짐)
 #   ./factory.sh sort 4            상자 4개 분류 시작        ./factory.sh fetch BLUE   파랑 팔레트 반출
 #   ./factory.sh status            켜져 있는지 확인          ./factory.sh stop         전부 끄기
 #
@@ -31,8 +32,12 @@ try:
             cmd = open(f'/proc/{g}/cmdline', 'rb').read()
         except OSError:
             continue
-        if b'control_gui' in cmd or b'sorting_work_gui' in cmd:
-            print(g, '관제 GUI' if b'control_gui' in cmd else '업무 화면')
+        for key, name in ((b'control_gui', '관제 GUI'), (b'sorting_work_gui', '업무 화면'), (b'factory_web', '웹 관제')):
+            if key == b'factory_web' and os.environ.get('FACTORY_KEEP_WEB'):   # 웹 화면의 [시뮬 다시 시작]은 자기를 끄지 않음
+                continue
+            if key in cmd:
+                print(g, name)
+                break
 except OSError:
     pass
 PY
@@ -100,6 +105,7 @@ case "$1" in
   start) shift; start "$@";;
   stop) stop_all;;
   gui) shift; start_gui "$@";;
+  web) open_gui 웹 factory_web factory_web && echo "브라우저로 http://localhost:8080";;
   status) l="$(procs)"; if [ -z "$l" ]; then echo "꺼져 있음"; else echo "$l" | cut -d' ' -f2-; echo "Nav2: $(r2 5 ros2 lifecycle get /bt_navigator || echo '응답 없음')"; fi;;
   sort) r2 20 ros2 service call /sort_manager/start factory_interfaces/srv/StartSorting "$(printf '{target_count: %d}' "${2:-4}")" || echo "응답 없음";;
   fetch) r2 20 ros2 service call "/sort_manager/fetch_$(echo "${2:-BLUE}" | tr A-Z a-z)" std_srvs/srv/Trigger || echo "응답 없음";;

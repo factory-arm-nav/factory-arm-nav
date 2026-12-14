@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FACTORY OPS · 공장 관제</title>
+<link rel="preconnect" href="https://cdn.jsdelivr.net">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-map" viewBox="0 0 24 24"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Zm0 0v14m6-12v14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5M12 12v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+  <symbol id="i-belt" viewBox="0 0 24 24"><rect x="2.5" y="9" width="19" height="6" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="18" cy="12" r="1.2" fill="currentColor"/></symbol>
+  <symbol id="i-cam" viewBox="0 0 24 24"><path d="M4 8h3l2-2.5h6L17 8h3v11H4V8Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15L6 16Zm4 4h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="12" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7V4m-3.5 9h.01m7 0h.01M9 16.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-fork" viewBox="0 0 24 24"><path d="M3 17V8h7l3 5v4M3 17h10m4-12v12h4M17 13h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><circle cx="6" cy="18.5" r="1.5" fill="currentColor"/><circle cx="11" cy="18.5" r="1.5" fill="currentColor"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.5 3 8.3 7 10 4-1.7 7-5.5 7-10V6l-7-3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m9 12 2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-truck" viewBox="0 0 24 24"><path d="M3 6h11v10H3V6Zm11 4h4l3 3v3h-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="7" cy="17.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="17.5" cy="17.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12 20 4l-5 16-3-7-8-1Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+  <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></symbol>
+</svg>
+
+<div class="app">
+<header class="top">
+  <div class="brand">
+    <div class="mark"><svg><use href="#i-fork"/></svg></div>
+    <div>
+      <h1>FACTORY OPS</h1>
+      <p>비전 분류 셀 · 자율주행 지게차 · 사람 안전</p>
+    </div>
+  </div>
+  <div class="status">
+    <span class="dot-chip" id="chip-link"><i></i><b>연결</b></span>
+    <span class="dot-chip" id="chip-sort"><i></i><b>분류 관리자</b></span>
+    <span class="dot-chip" id="chip-robot"><i></i><b>지게차 위치</b></span>
+    <span class="dot-chip" id="chip-cam"><i></i><b>카메라</b></span>
+  </div>
+  <div class="clock"><span id="clock">--:--:--</span><small id="uptime">가동 0분</small></div>
+  <div class="menu-wrap">
+    <button class="btn ghost" id="reset-btn"><svg><use href="#i-reset"/></svg>초기화</button>
+    <div class="menu" id="reset-menu">
+      <button data-act="reset_view"><b>화면 기록 비우기</b><small>경보 이력 · 반출 기록 · KPI 누적 · 지나온 길</small></button>
+      <button data-act="reloc"><b>위치 다시 잡기 (AMCL)</b><small>지게차가 대기점에 있을 때 위치 추정을 대기점으로</small></button>
+      <button data-act="restart" class="danger"><b>시뮬레이션 다시 시작</b><small>Gazebo · Nav2 · 분류 셀을 끄고 다시 켬 (1~2분)</small></button>
+    </div>
+  </div>
+  <button class="estop" id="estop"><span class="estop-ring"></span><span id="estop-text">비상정지</span></button>
+</header>
+
+<div class="sim-banner" id="sim-banner"><div class="spinner"></div><span id="sim-banner-text">시뮬레이션을 다시 켜는 중</span></div>
+<section class="kpis">
+  <div class="kpi" id="k-sort">
+    <svg class="ring" viewBox="0 0 44 44"><circle cx="22" cy="22" r="18" class="track"/><circle cx="22" cy="22" r="18" class="fill" id="ring"/></svg>
+    <div><span class="k-label">분류 진행</span><span class="k-val"><b id="k-sort-v">0</b><small id="k-sort-t">/ 0</small></span><span class="k-sub" id="k-sort-s">대기</span></div>
+  </div>
+  <div class="kpi"><div class="k-ico"><svg><use href="#i-box"/></svg></div>
+    <div><span class="k-label">팔레트 위 상자</span><span class="k-val"><b id="k-total">0</b><small>개</small></span><span class="k-sub" id="k-total-s">미분류 0</span></div></div>
+  <div class="kpi"><div class="k-ico"><svg><use href="#i-truck"/></svg></div>
+    <div><span class="k-label">반출 완료</span><span class="k-val"><b id="k-fetch">0</b><small>회</small></span><span class="k-sub" id="k-fetch-s">평균 —</span></div></div>
+  <div class="kpi"><div class="k-ico"><svg><use href="#i-fork"/></svg></div>
+    <div><span class="k-label">지게차 속도</span><span class="k-val"><b id="k-speed">0.00</b><small>m/s</small></span><span class="k-sub" id="k-speed-s">대기점</span></div></div>
+  <div class="kpi" id="k-safe"><div class="k-ico"><svg><use href="#i-shield"/></svg></div>
+    <div><span class="k-label">안전</span><span class="k-val"><b id="k-safe-v">정상</b></span><span class="k-sub" id="k-safe-s">감속 0 · 정지 0</span></div></div>
+</section>
+
+<main class="grid">
+  <section class="panel map-panel">
+    <div class="p-head">
+      <h2><svg><use href="#i-map"/></svg>공장 지도</h2>
+      <div class="legend">
+        <span><i class="lg lg-robot"></i>지게차</span><span><i class="lg lg-path"></i>경로</span>
+        <span><i class="lg lg-person"></i>사람</span><span><i class="lg lg-block"></i>팔 금지</span>
+      </div>
+    </div>
+    <div class="map-wrap">
+      <canvas id="map"></canvas>
+      <div class="hud">
+        <div class="hud-row"><span>위치</span><b id="hud-pos">—</b></div>
+        <div class="hud-row"><span>방향</span><b id="hud-yaw">—</b></div>
+        <div class="hud-row"><span>임무</span><b id="hud-job">대기</b></div>
+      </div>
+      <div class="map-empty" id="map-empty"><div class="spinner"></div>지도를 기다리는 중</div>
+    </div>
+    <div class="timeline" id="timeline"></div>
+    <div class="fetch-bar">
+      <div class="fetch-title"><span class="swatch" id="fetch-swatch"></span><span id="fetch-text">반출 대기 중</span></div>
+      <div class="fetch-hist" id="fetch-hist"></div>
+      <button class="btn ghost sm" id="cancel">반출 취소</button>
+    </div>
+  </section>
+
+  <section class="panel pal-panel">
+    <div class="p-head"><h2><svg><use href="#i-box"/></svg>색별 팔레트</h2><span class="pill" id="outbound">출고장 —</span></div>
+    <div class="pallets" id="pallets"></div>
+    <div class="interlock" id="interlock"><svg><use href="#i-target"/></svg><span>인터록 —</span></div>
+  </section>
+
+  <section class="panel sort-panel">
+    <div class="p-head"><h2><svg><use href="#i-belt"/></svg>분류 작업</h2><span class="pill" id="sort-state">—</span></div>
+    <div class="belt" id="belt"><div class="belt-track"></div><div class="belt-fill" id="belt-fill"></div><div class="belt-label" id="belt-label">0 / 0</div></div>
+    <div class="sort-row">
+      <div class="stepper-in">
+        <button class="step-btn" data-d="-1">−</button><input id="sort-n" type="number" min="1" max="48" value="4"><button class="step-btn" data-d="1">+</button>
+      </div>
+      <button class="btn primary" id="sort-start">분류 시작</button>
+      <button class="btn ghost" id="sort-stop">정지</button>
+    </div>
+    <p class="carton" id="carton">현재 상자 —</p>
+  </section>
+
+  <section class="panel cam-panel">
+    <div class="p-head"><h2><svg><use href="#i-cam"/></svg>카메라</h2>
+      <div class="seg" id="cam-tabs"><button class="on" data-cam="pose">지게차 전방</button><button data-cam="vision">분류 비전</button></div>
+    </div>
+    <div class="cam">
+      <img id="cam" alt="카메라 영상">
+      <div class="cam-tag"><span class="rec"></span><span id="cam-label">FRONT · 자세추정</span></div>
+      <div class="cam-empty" id="cam-empty">영상 없음</div>
+    </div>
+  </section>
+
+  <section class="panel alert-panel">
+    <div class="p-head"><h2><svg><use href="#i-bell"/></svg>경보 이력</h2><button class="btn ghost sm" id="surprise" title="사람 포함 실행(--person)에서만 동작">돌발 보행자</button></div>
+    <ol class="alerts" id="alerts"><li class="empty">경보 없음 — 정상 운행 중</li></ol>
+  </section>
+
+  <section class="panel chat-panel">
+    <div class="p-head"><h2><svg><use href="#i-bot"/></svg>지게차 에이전트</h2><span class="hint">반출은 제안만 · 사람이 승인</span></div>
+    <div class="chat" id="chat">
+      <div class="msg bot">무엇이든 물어보세요.</div>
+    </div>
+    <div class="quick" id="quick">
+      <button>지게차 지금 뭐 해?</button><button>재고 알려줘</button><button>파란상자 전체 가져와줘</button>
+    </div>
+    <form class="ask" id="ask"><input id="q" placeholder="에이전트에게 질문" autocomplete="off"><button class="btn primary icon" aria-label="보내기"><svg><use href="#i-send"/></svg></button></form>
+  </section>
+</main>
+</div>
+<div class="toast" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

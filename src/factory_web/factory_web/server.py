@@ -1,0 +1,476 @@
+"""웹 관제 화면: ROS 노드 하나가 웹 서버도 겸한다. 브라우저로 http://localhost:8080
+
+  ROS (백그라운드 스레드)                         브라우저
+  /inventory · /safety/alert · /e_stop ─┐
+  /sort_manager/fetch_status · 지도 · TF ─┼─▶ 상태 JSON ──(SSE, 5 Hz)──▶ /events
+  /safety/pose_image · /vision/debug_image ┴─▶ JPEG ──────────────────▶ /cam/pose.jpg, /cam/vision.jpg
+                                    ◀── POST /api/... (분류 시작·정지, 반출, 취소, 비상정지, 에이전트 질문)
+
+왜 이렇게 하나
+- 추가 설치(apt·pip)가 없다: Python 표준 http.server + 이미 있는 rclpy·cv_bridge·OpenCV만 쓴다.
+- 기존 두 GUI(PySide6)와 같은 토픽·서비스를 쓴다. 기능은 같고 화면만 브라우저로 옮긴 것.
+- use_sim_time을 켜지 않는다 (/clock 690 Hz를 Python이 받으면 CPU 한 코어를 씀, ros_qt_bridge.py 참고).
+- 지게차를 움직이는 명령은 모두 분류 관리자를 거친다(관제 GUI와 같음, 2026-12-10 통합 결과).
+  에이전트는 반출을 '제안'만 하고, 화면에서 사람이 [승인]해야 실행한다 (D-124).
+
+실행: ros2 run factory_web factory_web          (포트를 바꾸려면 --ros-args -p port:=8090)
+"""
+import json
+import math
+import os
+import subprocess
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import cv2
+import numpy as np
+import rclpy
+import yaml
+from action_msgs.srv import CancelGoal
+from ament_index_python.packages import get_package_share_directory
+from cv_bridge import CvBridge
+from factory_interfaces.msg import Interlock, Inventory, SafetyAlert
+from factory_interfaces.srv import AskAgent, StartSorting
+from geometry_msgs.msg import PoseArray, PoseWithCovarianceStamped
+from nav_msgs.msg import OccupancyGrid, Path
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import Image
+from std_msgs.msg import Bool, Empty, String
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformListener
+
+COLORS = ['BLUE', 'RED', 'GREEN', 'YELLOW']          # Inventory·Interlock 배열 순서
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+
+
+def yaw_of(q):
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+class WebBridge(Node):
+    """ROS 쪽: 받은 것을 self.state에 모아 두고, 웹 요청이 오면 서비스를 부른다."""
+
+    def __init__(self):
+        super().__init__('factory_web')
+        self.declare_parameter('port', 8080)
+        self.declare_parameter('image_rate', 5.0)        # [Hz] 카메라 JPEG를 이보다 자주 만들지 않음
+        self.lock = threading.Lock()
+        self.br = CvBridge()
+        self.state = dict(inventory=None, fetch=None, interlock=None, e_stop=False, robot=None, path=[],
+                          people=[], alerts=[], carton=None, weights=None, map=None, t_inventory=0.0,
+                          t_robot=0.0, speed=0.0, fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0],
+                          started=time.time(), epoch=0, sim=dict(phase='idle', message='', t=0.0))
+        self.fetch_job = None                            # 반출 단계 기록을 새로 시작할 때 판단
+        self.map_png = None
+        self.jpeg = {}                                   # 'pose' | 'vision' → (bytes, 받은 시각)
+        self.last_img_t = {}
+
+        zp = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
+        with open(zp) as f:
+            z = yaml.safe_load(f)
+        self.layout = dict(
+            pallets={c: dict(x=p['center']['x'], y=p['center']['y'], yaw=p['center']['yaw'], aisle=p.get('aisle'))
+                     for c, p in z['pallets'].items()},
+            outbound=z['outbound']['slots'], standby=z['standby'], walkways=z.get('walkways', {}),
+            landmarks=z.get('landmarks', {}))
+
+        n = self
+        n.create_subscription(Inventory, '/inventory', self.on_inventory, 10)
+        n.create_subscription(String, '/sort_manager/fetch_status', self.on_fetch, LATCHED)
+        n.create_subscription(String, '/sort_manager/current_carton', lambda m: self.put('carton', self.loads(m.data)), LATCHED)
+        n.create_subscription(String, '/sort_manager/pallet_weights', lambda m: self.put('weights', self.loads(m.data)), LATCHED)
+        n.create_subscription(Interlock, '/forklift/interlock', self.on_interlock, LATCHED)
+        n.create_subscription(SafetyAlert, '/safety/alert', self.on_alert, 10)
+        n.create_subscription(Bool, '/e_stop', lambda m: self.put('e_stop', bool(m.data)), LATCHED)
+        n.create_subscription(OccupancyGrid, '/map', self.on_map, LATCHED)
+        n.create_subscription(Path, '/plan', self.on_path, 10)
+        n.create_subscription(PoseArray, '/people/poses', self.on_people, 10)
+        n.create_subscription(Image, '/safety/pose_image', lambda m: self.on_image('pose', m), qos_profile_sensor_data)
+        n.create_subscription(Image, '/vision/debug_image', lambda m: self.on_image('vision', m), qos_profile_sensor_data)
+
+        self.estop_pub = n.create_publisher(Bool, '/e_stop', LATCHED)
+        self.surprise_pub = n.create_publisher(Empty, '/people/surprise', 10)
+        self.init_pub = n.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
+        self.restart_proc = None                         # 시뮬 다시 시작 중인 factory.sh
+        self.tf_stamp = None                             # 마지막 TF 시각 = 시뮬레이션 시각 (/clock을 받지 않으므로)
+        self.cli_start = n.create_client(StartSorting, '/sort_manager/start')
+        self.cli_stop = n.create_client(Trigger, '/sort_manager/stop')
+        self.cli_fetch = {c: n.create_client(Trigger, f'/sort_manager/fetch_{c.lower()}') for c in COLORS}
+        self.cli_cancel = n.create_client(CancelGoal, '/sort_manager/cancel_fetch')
+        self.cli_agent = n.create_client(AskAgent, '/forklift/agent/ask')
+
+        self.tf = Buffer()
+        self.tf_listener = TransformListener(self.tf, self)
+        self.create_timer(0.1, self.poll_robot)
+        self.create_timer(1.0, self.poll_restart)
+        share = get_package_share_directory('factory_web')
+        self.factory_sh = os.path.realpath(os.path.join(share, '..', '..', '..', '..', 'factory.sh'))
+        zp = os.path.join(get_package_share_directory('factory_gazebo'), 'config', 'zone_poses.yaml')
+        with open(zp) as f:
+            self.standby = yaml.safe_load(f)['standby']
+
+    # ------------------------------------------------------------------ 받기
+    @staticmethod
+    def loads(text):
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def put(self, key, value):
+        with self.lock:
+            self.state[key] = value
+
+    def on_inventory(self, m):
+        inv = dict(counts=[int(v) for v in m.counts], reserved=[bool(v) for v in m.reserved],
+                   pallet_present=[bool(v) for v in m.pallet_present], outbound_free=int(m.outbound_free),
+                   unsorted=int(m.unsorted), conveyor_stops=int(m.conveyor_stops), sort_state=m.sort_state,
+                   processed=int(m.processed), target=int(m.target))
+        with self.lock:
+            self.state['inventory'] = inv
+            self.state['t_inventory'] = time.time()
+
+    def on_fetch(self, m):
+        """반출 단계가 바뀐 시각을 서버가 기록 → 화면을 새로 열어도 단계별 시간이 남음."""
+        f = self.loads(m.data)
+        if not isinstance(f, dict):
+            return
+        now = time.time()
+        with self.lock:
+            self.state['fetch'] = f
+            log = self.state['fetch_log']
+            if f.get('job') != self.fetch_job:
+                self.fetch_job = f.get('job')
+                log = self.state['fetch_log'] = []
+            stage = f.get('stage')
+            if not log or log[-1]['stage'] != stage:
+                log.append(dict(stage=stage, t=now))
+                if stage in ('DONE', 'FAILED', 'CANCELED'):
+                    self.state['fetch_hist'] = (self.state['fetch_hist'] + [dict(
+                        color=f.get('color'), result=stage, sec=round(now - log[0]['t'], 1), t=now)])[-20:]
+
+    def on_interlock(self, m):
+        self.put('interlock', dict(blocked=[bool(v) for v in m.blocked], gap=[round(float(g), 2) for g in m.gap], pose_ok=bool(m.pose_ok),
+                                   reason=m.reason))
+
+    def on_alert(self, m):
+        a = dict(t=time.time(), level=int(m.level), type=m.type, distance=round(float(m.distance), 2), message=m.message)
+        with self.lock:
+            self.state['alerts'] = ([a] + self.state['alerts'])[:60]
+            if a['level'] <= 2:
+                self.state['alert_count'][a['level']] += 1
+
+    def on_map(self, m):
+        w, h = m.info.width, m.info.height
+        g = np.array(m.data, dtype=np.int16).reshape(h, w)
+        img = np.full((h, w), 14, np.uint8)             # 모름 (어두운 화면에 맞춘 회색 단계)
+        img[g == 0] = 36                                 # 빈 곳
+        img[g >= 50] = 150                               # 벽·장애물
+        # 아는 칸(빈 곳·벽)만 남기고 잘라 화면에 크게 (여유 4칸)
+        rows, cols = np.nonzero(g >= 0)
+        r0, c0 = (max(0, rows.min() - 4), max(0, cols.min() - 4)) if len(rows) else (0, 0)
+        r1, c1 = (min(h, rows.max() + 5), min(w, cols.max() + 5)) if len(rows) else (h, w)
+        img = np.flipud(img[r0:r1, c0:c1])               # 행 0 = 지도 위쪽 (y 최대)
+        ok, png = cv2.imencode('.png', img)
+        if ok:
+            res = m.info.resolution
+            self.map_png = png.tobytes()
+            self.put('map', dict(res=res, ox=m.info.origin.position.x + c0 * res, oy=m.info.origin.position.y + r0 * res,
+                                 w=int(c1 - c0), h=int(r1 - r0), v=time.time()))
+
+    def on_path(self, m):
+        pts = [(p.pose.position.x, p.pose.position.y) for p in m.poses]
+        step = max(1, len(pts) // 150)
+        self.put('path', [(round(x, 2), round(y, 2)) for x, y in pts[::step]] + ([tuple(round(v, 2) for v in pts[-1])] if pts else []))
+
+    def on_people(self, m):
+        self.put('people', [(round(p.position.x, 2), round(p.position.y, 2), round(yaw_of(p.orientation), 2)) for p in m.poses])
+
+    def on_image(self, key, m):
+        now = time.time()
+        if now - self.last_img_t.get(key, 0.0) < 1.0 / self.get_parameter('image_rate').value:
+            return
+        self.last_img_t[key] = now
+        try:
+            img = self.br.imgmsg_to_cv2(m, 'bgr8')
+        except Exception:                                # noqa: BLE001 — 형식이 이상한 한 장은 버림
+            return
+        ok, jpg = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if ok:
+            self.jpeg[key] = (jpg.tobytes(), now)
+
+    def poll_robot(self):
+        try:
+            t = self.tf.lookup_transform('map', 'base_link', rclpy.time.Time())
+        except Exception:                                # noqa: BLE001 — AMCL이 아직 없음
+            return
+        self.tf_stamp = t.header.stamp
+        r = t.transform
+        x, y, now = r.translation.x, r.translation.y, time.time()
+        with self.lock:
+            prev, tp = self.state['robot'], self.state['t_robot']
+            if prev is not None and 0 < now - tp < 1.0:     # 위치 차이로 속도 (지수 평균)
+                v = math.hypot(x - prev[0], y - prev[1]) / (now - tp)
+                self.state['speed'] = round(0.6 * self.state['speed'] + 0.4 * v, 3)
+            self.state['robot'] = (round(x, 3), round(y, 3), round(yaw_of(r.rotation), 3))
+            self.state['t_robot'] = now
+
+    def reset_records(self, restart=False):
+        """화면 기록(경보·반출 기록·KPI 누적)을 비움. 시뮬을 다시 켤 때는 위치·경로·지도도 비움."""
+        with self.lock:
+            st = self.state
+            st.update(alerts=[], fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0], started=time.time(),
+                      epoch=st['epoch'] + 1, speed=0.0)
+            if restart:
+                st.update(robot=None, path=[], people=[], fetch=None, inventory=None, interlock=None, carton=None)
+                self.fetch_job = None
+        if restart:
+            self.tf.clear()                              # 시뮬 시각이 0으로 돌아가면 옛 TF가 새 TF를 막음
+
+    def poll_restart(self):
+        p = self.restart_proc
+        if p is None:
+            return
+        if p.poll() is None:
+            self.tf.clear()                              # 켜지는 동안엔 시뮬 시각이 0부터 다시 감 → 옛 TF 버림
+            with self.lock:
+                self.state['robot'] = None
+            return
+        self.tf.clear()
+        self.restart_proc = None
+        ok = p.returncode == 0
+        self.reset_records(restart=False)
+        with self.lock:
+            self.state['sim'] = dict(phase='ready' if ok else 'failed', t=time.time(),
+                                     message='시뮬레이션을 다시 켰습니다' if ok else '다시 켜기 실패 — ~/.cache/factory_amr_nav/web_restart.log 확인')
+
+    def restart_sim(self):
+        if self.restart_proc is not None:
+            return dict(ok=False, message='이미 다시 켜는 중')
+        if not os.path.isfile(self.factory_sh):
+            return dict(ok=False, message=f'factory.sh를 못 찾음: {self.factory_sh}')
+        person = False                                   # 지금 시뮬이 사람 포함으로 켜졌으면 그대로
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                    if b'with_person:=true' in f.read():
+                        person = True
+                        break
+            except OSError:
+                pass
+        log = open(os.path.expanduser('~/.cache/factory_amr_nav/web_restart.log'), 'w')
+        sh = self.factory_sh
+        cmd = f'"{sh}" stop; "{sh}" start --no-gui{" --person" if person else ""}'
+        env = dict(os.environ, FACTORY_KEEP_WEB='1')    # factory.sh stop이 이 웹 서버까지 끄지 않게
+        self.restart_proc = subprocess.Popen(['bash', '-c', cmd], stdout=log, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+        self.reset_records(restart=True)
+        with self.lock:
+            self.state['sim'] = dict(phase='restarting', t=time.time(), message='시뮬레이션을 다시 켜는 중 (1~2분)')
+        return dict(ok=True, message='시뮬레이션을 끄고 다시 켭니다 (1~2분)' + (' · 사람 포함' if person else ''))
+
+    def snapshot(self):
+        with self.lock:                                  # 목록은 복사해서 잠금 밖에서 JSON으로 바꿔도 안전하게
+            s = {k: (list(v) if isinstance(v, list) else v) for k, v in self.state.items()}
+        now = time.time()
+        s['now'] = now
+        t_inv, t_rob = s.pop('t_inventory'), s.pop('t_robot')
+        s['inventory_age'] = now - t_inv if s['inventory'] else None
+        s['robot_age'] = now - t_rob if s['robot'] else None
+        s['cams'] = {k: round(now - t, 1) for k, (_, t) in self.jpeg.items()}
+        return s
+
+    # ------------------------------------------------------------------ 명령 (웹 요청 스레드에서 부름)
+    def call(self, client, req, timeout=10.0):
+        if not client.wait_for_service(timeout_sec=2.0):
+            return None, f'{client.srv_name} 서비스가 없음 (해당 노드가 꺼져 있음)'
+        fut = client.call_async(req)
+        t0 = time.time()
+        while not fut.done():
+            if time.time() - t0 > timeout:
+                return None, f'{client.srv_name} 응답 없음 ({timeout:.0f}초)'
+            time.sleep(0.02)
+        return fut.result(), None
+
+    def command(self, name, body):
+        if name == 'sort':
+            n = int(body.get('count', 4))
+            if not 1 <= n <= 48:
+                return dict(ok=False, message='분류 수량은 1 ~ 48개')
+            r, err = self.call(self.cli_start, StartSorting.Request(target_count=n))
+            return dict(ok=bool(r and r.accepted), message=err or r.message)
+        if name == 'sort_stop':
+            r, err = self.call(self.cli_stop, Trigger.Request())
+            return dict(ok=bool(r and r.success), message=err or r.message)
+        if name == 'fetch':
+            c = str(body.get('color', '')).upper()
+            if c not in COLORS:
+                return dict(ok=False, message=f'모르는 색: {c}')
+            r, err = self.call(self.cli_fetch[c], Trigger.Request())
+            return dict(ok=bool(r and r.success), message=err or r.message)
+        if name == 'cancel':
+            # 분류 관리자는 지금 반출의 goal_id가 맞아야 취소를 받아 줌 (ACCEPTED 때 fetch_status에 실림)
+            gid = (self.state.get('fetch') or {}).get('goal_id')
+            if not gid:
+                return dict(ok=False, message='취소할 반출이 없음 (아직 승인 전이거나 끝남)')
+            req = CancelGoal.Request()
+            req.goal_info.goal_id.uuid = [int(b) for b in gid]
+            r, err = self.call(self.cli_cancel, req)
+            return dict(ok=bool(r and r.return_code == 0), message=err or ('취소 요청 보냄' if r.return_code == 0 else f'취소 거절 (코드 {r.return_code})'))
+        if name == 'estop':
+            on = bool(body.get('on', True))
+            self.estop_pub.publish(Bool(data=on))
+            return dict(ok=True, message='비상정지' if on else '비상정지 해제')
+        if name == 'surprise':
+            self.surprise_pub.publish(Empty())
+            return dict(ok=True, message='돌발 보행자 요청 (사람 포함 실행에서만 동작)')
+        if name == 'reset_view':
+            self.reset_records()
+            return dict(ok=True, message='화면 기록을 비웠습니다')
+        if name == 'reloc':
+            sb = self.standby
+            m = PoseWithCovarianceStamped()
+            m.header.frame_id = 'map'
+            if self.tf_stamp is not None:                # AMCL은 시뮬레이션 시각을 씀
+                m.header.stamp = self.tf_stamp
+            m.pose.pose.position.x, m.pose.pose.position.y = float(sb['x']), float(sb['y'])
+            m.pose.pose.orientation.z, m.pose.pose.orientation.w = math.sin(sb['yaw'] / 2), math.cos(sb['yaw'] / 2)
+            m.pose.covariance[0] = m.pose.covariance[7] = 0.25
+            m.pose.covariance[35] = 0.068
+            self.init_pub.publish(m)
+            return dict(ok=True, message='대기점 위치로 AMCL 초기 위치를 보냈습니다')
+        if name == 'restart':
+            return self.restart_sim()
+        if name == 'ask':
+            q = str(body.get('question', '')).strip()
+            if not q:
+                return dict(ok=False, message='질문이 비어 있음')
+            r, err = self.call(self.cli_agent, AskAgent.Request(question=q), timeout=90.0)
+            if err:
+                return dict(ok=False, message=err)
+            return dict(ok=r.success, answer=r.answer, error=r.error, backend=r.backend, latency=round(r.latency, 1),
+                        tools=list(r.tools_used), proposed=r.proposed_action)
+        return dict(ok=False, message=f'모르는 명령: {name}')
+
+
+def jsonable(o):
+    """numpy 숫자(uint32 등)가 섞여도 JSON으로 보냄."""
+    return o.item() if hasattr(o, 'item') else str(o)
+
+
+def make_handler(node, web_dir):
+    pages = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}
+    types = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8'}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):                    # 요청마다 찍히는 줄은 끔
+            pass
+
+        def send(self, code, ctype, data, extra=()):
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            path = self.path.split('?')[0]
+            if path in pages:
+                fn = os.path.join(web_dir, pages[path])
+                with open(fn, 'rb') as f:
+                    self.send(200, types[os.path.splitext(fn)[1]], f.read())
+            elif path == '/layout.json':
+                self.send(200, 'application/json', json.dumps(node.layout).encode())
+            elif path == '/map.png':
+                if node.map_png is None:
+                    self.send(404, 'text/plain', b'no map yet')
+                else:
+                    self.send(200, 'image/png', node.map_png)
+            elif path.startswith('/cam/') and path.endswith('.jpg'):
+                item = node.jpeg.get(path[5:-4])
+                if item is None:
+                    self.send(404, 'text/plain', b'no image yet')
+                else:
+                    self.send(200, 'image/jpeg', item[0])
+            elif path == '/events':
+                self.stream()
+            else:
+                self.send(404, 'text/plain', b'not found')
+
+        def stream(self):
+            """SSE: 상태를 0.2초마다 보낸다. 브라우저가 닫히면 끝."""
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'keep-alive')
+            self.end_headers()
+            try:
+                while rclpy.ok():
+                    data = json.dumps(node.snapshot(), ensure_ascii=False, default=jsonable)
+                    self.wfile.write(f'data: {data}\n\n'.encode())
+                    self.wfile.flush()
+                    time.sleep(0.2)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_POST(self):
+            path = self.path.split('?')[0]
+            if not path.startswith('/api/'):
+                self.send(404, 'text/plain', b'not found')
+                return
+            n = int(self.headers.get('Content-Length') or 0)
+            try:
+                body = json.loads(self.rfile.read(n) or b'{}')
+            except ValueError:
+                body = {}
+            try:
+                res = node.command(path[5:], body)
+            except Exception as e:                       # noqa: BLE001 — 화면에 이유를 보여 줌
+                res = dict(ok=False, message=f'오류: {e}')
+            node.get_logger().info(f'웹 명령 {path[5:]} {body} → {res.get("message", res.get("answer", ""))[:80]}')
+            self.send(HTTPStatus.OK, 'application/json', json.dumps(res, ensure_ascii=False).encode())
+
+    return Handler
+
+
+def main():
+    rclpy.init()
+    node = WebBridge()
+    ex = MultiThreadedExecutor(num_threads=3)
+    ex.add_node(node)
+    web_dir = os.path.join(get_package_share_directory('factory_web'), 'web')
+    port = node.get_parameter('port').value
+    httpd = ThreadingHTTPServer(('0.0.0.0', port), make_handler(node, web_dir))
+    httpd.daemon_threads = True
+
+    def spin():                                      # Ctrl+C는 rclpy가 받아 spin만 끝냄 → 웹 서버도 같이 끝냄
+        try:
+            ex.spin()
+        except (KeyboardInterrupt, ExternalShutdownException):
+            pass
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    threading.Thread(target=spin, daemon=True).start()
+    node.get_logger().info(f'웹 관제 화면: http://localhost:{port}')
+    try:
+        httpd.serve_forever()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        httpd.server_close()
+        ex.shutdown()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

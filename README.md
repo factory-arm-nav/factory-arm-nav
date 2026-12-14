@@ -30,6 +30,15 @@
 역할·주차별 계획: [ROLES.md](ROLES.md) · 기술 결정과 근거: [DECISION.md](DECISION.md) ·
 ROS 인터페이스: [docs/INTERFACES.md](docs/INTERFACES.md) · 비전 모델 비교 계획: [docs/MODEL_COMPARISON.md](docs/MODEL_COMPARISON.md)
 
+### 알려진 한계 (먼저 밝혀 둠)
+
+| 한계 | 내용 | 근거 |
+|---|---|---|
+| 시뮬레이션 전용 | 자세추정은 시뮬레이션 작업자 사진으로만 학습·시험했다. 포크 정렬과 인터록은 Gazebo가 알려 주는 실제 위치를 쓴다 → 실제 지게차라면 팔레트 인식 센서와 실제 사진 재측정이 필요 | D-116, D-122, D-126 |
+| 정지 지연 | 포크 끝 2 m 안에 갑자기 나타난 사람 4회 중 2회는 정지 명령까지 1.0 s를 넘었다(1.20 · 1.36 s). 첫 대응(감속)은 모두 0.62 s 안 | 7절, `docs/weekly/week3.md` |
+| 모델 파일 | 학습한 자세추정 모델은 용량 때문에 저장소에 없다. 없으면 공개 모델로 돌아가 누운 사람 찾기가 92 % → 33 % 수준으로 떨어진다 | 6절 |
+| 시험 횟수 | 대부분 조건마다 1 ~ 10회. 우열이나 통계적 유의성을 말할 만큼 많지 않다 | 7절 |
+
 ## 2. 데모 시나리오 (최종 발표 기준)
 
 1. 작업자가 업무 화면에서 **분류 수량 `N = 12`** 를 입력하고 [분류 시작]을 누른다.
@@ -61,7 +70,7 @@ UR10e 선정과 작업 셀 규격의 근거는 [DECISION.md](DECISION.md)의 D-1
 | 팔레트 | **ISO 3394 모듈 쿼터 팔레트 600 × 400 × 150 mm**, 색별 1개씩 총 4개 (D-113) |
 | 추적 구간 | 로봇 정면 컨베이어 위 y = +0.35 → −0.35 m (길이 0.7 m). 이 구간 안에서만 집음 |
 | 불량함 | 컨베이어 끝(y = −1.6 m)의 토트. `UNKNOWN` 상자는 팔이 건드리지 않고 그대로 흘려보냄 |
-| 적재 | 팔레트 1장에 1단 2 × 3 = 6개, 2단까지 **최대 12개**. 상자 긴 변(200)을 팔레트 긴 변 방향으로 3개 붙여 놓고, 짧은 변 방향(130 mm)으로는 줄 사이에 40 mm 간격을 둠 |
+| 적재 | 팔레트 1장에 1단 **4개**, 2단까지 **최대 8개**. 상자를 팔레트 긴 변(600) 방향으로 짧은 변(130 mm)끼리 나란히 놓고 155 mm 간격(틈 25 mm)으로 4칸. 처음 계획(1단 6개, 최대 12개)에서 바뀜 (`vacuum_pick.py` `pallet_slot_pose`, 공급 상자도 색별 8개) |
 | 배치 | 아래 3.2 그림. 로봇이 가운데, 앞에 컨베이어, 좌·우에 팔레트 1장씩, 뒤에 2장. 모든 칸이 팔 반경의 73 % 이내 |
 
 분류 전용 벤치에서 UR10e와 4컵 진공 그리퍼를 띄우고, MoveIt으로 4색 상자의 정지 픽과 팔레트 배치를 실행할 수 있습니다. 실행 및 검증 방법은 [분류 패키지 README](src/sorting_vision/README.md)에 있습니다.
@@ -156,7 +165,6 @@ UR10e 선정과 작업 셀 규격의 근거는 [DECISION.md](DECISION.md)의 D-1
 | 차체 규격 | 쿼터 팔레트(600×400)용 소형 AMR 지게차급: 차체 약 1.0 × 0.6 m, 포크 길이 600 mm(팔레트 400 면으로 진입), 포크 간격 210 mm(포켓 가운데), 최대속도 1.0 m/s(모델 한계), Nav2 주행 1.0 m/s(적재 포함, D-117) |
 | 진입 경로 | 좌 P1은 왼쪽 통로에서, 우 P4는 오른쪽 통로에서 y 방향으로 직진 / 뒤 P2·P3는 뒤쪽 통로에서 x 방향으로 직진 |
 | 반출 미션 | `/forklift/fetch_zone` (`forklift_mission/fetch_zone_server`): 진입 직전까지 Nav2 → 옆 어긋남 보정(비스듬히 후진) → 직진해 포크를 포켓에 넣음 → 붙이기 + 포크 60 mm(팔레트도 6 cm 뜸) → 후진해 구역 벗어남 → 빈 팔레트 스폰 → 출고장 빈 칸 → 내려놓기 → 대기점. 4색 모두 성공 (120 ~ 163초, D-116) |
-| 반출 미션 | `FetchZone(color)` 액션: 구역 이동 → 들기 → 출고장 이동 → 내리기 → 대기점 복귀 |
 | 인터록 | `/forklift/interlock` (`forklift_mission/interlock`): 지게차가 팔레트 1.0 m 안이면 그 통로(좌 파랑 / 우 노랑 / 뒤 빨강·초록)에 팔이 놓지 않게 알림, 1.5 m 밖에서 풂. 위치를 모르면 전부 막음. 관제 GUI 지도에 '팔 금지' (D-114, D-122) |
 | 지게차 VLM | `/forklift/ask_camera` (`forklift_mission/vlm_camera`): 전방 카메라 한 장 + 질문 → Claude → 한국어 답. 숫자는 센서 값만, 안전 정지에는 안 씀 (D-123) |
 | 지게차 에이전트 | `/forklift/agent/ask` (`forklift_mission/forklift_agent`) + 관제 GUI '에이전트' 탭: 질문 → Claude 도구 호출(상태·카메라·사건·반출 기록·분류 상태) → 답. 반출은 제안만, 사람이 승인. 사건마다 보고서. Claude를 못 쓰면 규칙 기반 (D-124, 정리 [docs/FORKLIFT_AGENT.md](docs/FORKLIFT_AGENT.md)) |
@@ -200,42 +208,48 @@ UR10e 선정과 작업 셀 규격의 근거는 [DECISION.md](DECISION.md)의 D-1
 ```
 factory-arm-nav/                 ← 이 폴더가 colcon 워크스페이스 루트
 ├── README.md / DECISION.md / ROLES.md
+├── factory.sh                   # 켜기·상태·끄기 스크립트 (8절)
 ├── docs/
 │   ├── INTERFACES.md            # 토픽·서비스·액션 정의 (공동 소유, 변경 시 합의)
 │   ├── MODEL_COMPARISON.md      # 비전 모델 비교 계획·결과
-│   └── weekly/                  # 주간 회고
+│   ├── FORKLIFT_AGENT.md        # 지게차 에이전트·VLM·사건 기록 정리
+│   ├── proposals/               # 에이전트 역할 제안서
+│   └── weekly/                  # 주간 회고 (week1 ~ week3)
 ├── src/
 │   ├── factory_interfaces/      # 공동  msg / srv / action (ament_cmake)
-│   ├── factory_gazebo/          # 공동  world, 모델(컨베이어·상자·팔레트·사람), 스포너
-│   ├── factory_bringup/         # 공동  전체·부분 실행 launch (분류 쪽 패키지 자동 포함)
-│   ├── sorting_vision/          # 성민 비전 노드, 좌표 변환
-│   ├── sort_manager/            # 성민 지정 수량 시퀀스, 재고
-│   ├── worker_ui/               # 성민 업무 화면(PySide6) + 에이전트
-│   ├── sorting_arm/             # 성민 UR10e + 4컵 진공 그리퍼 + MoveIt2 픽앤플레이스 (패키지 분리 계획)
-│   ├── forklift_description/    # 지게차 지게차 URDF/xacro
+│   ├── factory_gazebo/          # 공동  world, 모델(컨베이어·상자·팔레트·작업자), 스포너
+│   ├── factory_bringup/         # 공동  전체·부분 실행 launch
+│   ├── factory_gui_common/      # 공동  두 GUI가 함께 쓰는 ROS ↔ Qt 연결 (ros_qt_bridge.py)
+│   ├── sorting_vision/          # 성민  분류 셀 전체: 비전(HSV)·UR10e + 4컵 진공 그리퍼·분류 관리자·업무 화면·분류 에이전트
+│   ├── forklift_description/    # 지게차 URDF/xacro
 │   ├── forklift_navigation/     # 지게차 Nav2 설정, 지도, 시뮬레이션 실행 파일
-│   ├── forklift_mission/        # 지게차 빈 팔레트 스포너, (2주차) FetchZone 액션 서버
+│   ├── forklift_mission/        # 지게차 반출(FetchZone)·빈 팔레트 스포너·인터록·에이전트·VLM·사건 기록
 │   ├── safety_monitor/          # 지게차 자세추정 위험 감지, collision_monitor·twist_mux 설정
-│   └── control_gui/             # 지게차 관제 GUI(PySide6)
-├── tools/model_comparison/      # 성민 데이터 수집·라벨링·학습·평가 스크립트 (colcon 빌드 대상 아님)
+│   ├── control_gui/             # 지게차 관제 GUI(PySide6)
+│   └── factory_web/             # 웹 관제 화면 (브라우저, http://localhost:8080) — 분류·지게차·안전·에이전트를 한 화면에
 ├── maps/                        # slam_toolbox로 만든 지도
-└── experiments/                 # KPI 측정 결과, 로그, 그래프
+├── models/                      # 학습한 자세추정 모델 (저장소에 없음, 아래 참고)
+└── experiments/                 # KPI 측정 결과, 로그, 그래프 (d106 노트북만 저장소에 있음)
 ```
+
+`models/person_pose_forklift.pt`·`models/person_head.npz`(D-126)는 용량 때문에 저장소에 올리지 않았습니다.
+파일이 없으면 안전 모니터가 공개 모델 `yolo11n-pose` + 예전 규칙으로 동작합니다(누운 사람 찾기 33 % 수준).
+학습한 PC에서 파일을 복사하거나 `src/safety_monitor/scripts/person_pose/`로 다시 만드세요.
 
 ## 7. 평가 지표 (KPI)
 
-| 영역 | 지표 | 목표 | 측정 (2026-12-10 ~ 11) |
+| 영역 | 지표 | 목표 | 측정 (2026-12-10 ~ 14) |
 |---|---|---|---|
 | 비전 | 색 분류 정확도 (테스트셋) | ≥ 98 % | **100 %** (기본·어두운 조명 각 196/196, 12-09 비교) |
 | 비전 | 좌표 오차 (Gazebo 실제 위치 대비) | ≤ 10 mm | 평균 5.1 ~ 5.2 mm, **최대 15.5 mm** |
 | 비전 | 회전각 오차 | ≤ 5° | 평균 0.01°, 최대 0.09° |
-| 분류 | 추적 픽 성공률 (0.1 m/s, 컨베이어 정지 없이 첫 시도) | ≥ 85 % |  |
-| 분류 | 컨베이어 정지 폴백 발생 비율 | 측정·보고 (낮을수록 좋음) |  |
+| 분류 | 추적 픽 성공률 (0.1 m/s, 컨베이어 정지 없이 첫 시도) | ≥ 85 % | **20/20 = 100 %** (12-14 전체 공장 N = 20, 접촉 시 위치 오차 평균 3.7 mm·최대 10.5 mm) |
+| 분류 | 컨베이어 정지 폴백 발생 비율 | 측정·보고 (낮을수록 좋음) | **0/20 = 0 %** (같은 실행) |
 | 비전 | 추적 ID 끊김(ID switch) / 도착 위치 예측 오차 | 0 회 / ≤ 10 mm | 비전 단독 4회 실행: 0회 / 최대 0.76 mm. 통합 실행에서는 3번 중 1번 ID가 바뀌어 분류가 멈춤 |
-| 분류 | 운반 중 상자 낙하·미끄러짐(> 10 mm) | 0 회 / 20개 |  |
+| 분류 | 운반 중 상자 낙하·미끄러짐(> 10 mm) | 0 회 / 20개 | **0/20** (N = 20 모두 정해진 칸 ±40 mm 안에 안착). 벤치 1 kg 운반 20회: 낙하 0, 최대 위치 변화 0.66 mm |
 | 비전 | 추론 속도 (CPU, 640×480) / 촬영→명령 지연 | ≥ 10 FPS / ≤ 100 ms | 464 ~ 482 FPS (검출만) / 촬영→발행 최대 38 ms (명령까지는 재지 않음) |
-| 분류 | N = 20 시퀀스에서 상자당 분류 성공률 | ≥ 95 % |  |
-| 분류 | 상자 1개 사이클 타임 | 측정·보고 |  |
+| 분류 | N = 20 시퀀스에서 상자당 분류 성공률 | ≥ 95 % | **20/20 = 100 %** (색별 5개씩, 미분류 0, 862.8초) |
+| 분류 | 상자 1개 사이클 타임 | 측정·보고 | 평균 **43.1 s**, 가운데값 38.6 s, 31.0 ~ 84.4 s (벽시계, CPU 렌더링 PC) |
 | 지게차 | 반출 미션 성공률 (10회) | ≥ 90 % | **10/10 = 100 %** |
 | 지게차 | 팔레트 앞 도착 오차 | ≤ 10 cm / 5° | 0.05 cm / 0.05° 미만 (포크 정렬 뒤, Gazebo 실제 위치 사용). 옆 25 mm 또는 방향 4°까지 어긋나도 팔레트를 밀지 않음 |
 | 안전 | 사람 출현 → 정지까지 반응 시간 | ≤ 1.0 s | 첫 대응 최대 0.62 s, 정지 0.62 ~ 1.36 s (2 m 안, 4회 중 2회 넘음) |
@@ -244,6 +258,9 @@ factory-arm-nav/                 ← 이 폴더가 colcon 워크스페이스 루
 | 안전 | 누운 사람 12자세 정지·경보 | 12/12 | **12/12** (공개 모델 6/12) |
 | 에이전트 | 테스트 문장 30개 의도 해석 정확도 | ≥ 95 % | 지게차 에이전트 30/30, 새 문장 12/12 |
 | 에이전트 | 불가 요청(수량·여러 색) 올바른 거절 | 100 % | 지게차 에이전트 15/15, 새 문장 6/6 |
+
+분류 지표는 `src/sorting_vision/scripts/sort_kpi.py`로 쟀다 (`./factory.sh start --no-gui` 뒤 `--count 20`). 결과 파일은 `experiments/sorting/`(저장소 밖).
+**1회 실행** 결과다. 같은 조건에서 성민 브랜치(`feat/sorting-integration`, 12-11)를 합친 코드로는 두 번째 상자(빨강)의 팔 뒤 운반 계획이 실패해 1/20에서 멈췄다 → 그 브랜치는 공용 월드 확인 뒤 합친다.
 
 ## 8. 개발 환경
 
@@ -290,6 +307,8 @@ colcon build --symlink-install && source install/setup.bash
 ./factory.sh fetch BLUE        # 파랑 팔레트 반출
 ./factory.sh status            # 켜져 있는지
 ./factory.sh stop              # 전부 끄기
+./factory.sh web               # 웹 관제 화면 → 브라우저로 http://localhost:8080 (시뮬레이션이 켜진 뒤)
+python3 -m pytest src/sorting_vision/test src/forklift_mission/test -q   # 시뮬레이션 없이 도는 판단 규칙 시험 (에이전트 의도·D-105 반출 규칙·인터록)
 
 # 5) 지게차 쪽을 직접 실행할 때
 ros2 launch forklift_navigation sim_nav.launch.py                 # 공장 world + 지게차(TurtleBot3 대역) + Nav2

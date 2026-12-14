@@ -1,0 +1,580 @@
+// 웹 관제 화면: /events(SSE)로 상태를 받아 그리고, 버튼은 /api/... 로 보낸다.
+'use strict';
+
+const COLORS = ['BLUE', 'RED', 'GREEN', 'YELLOW'];
+const KO = { BLUE: '파랑', RED: '빨강', GREEN: '초록', YELLOW: '노랑' };
+const HEX = { BLUE: '#3B82F6', RED: '#EF4444', GREEN: '#10B981', YELLOW: '#EAB308' };
+const STAGES = [
+  ['TO_ZONE', '구역 이동'], ['ALIGN', '정렬'], ['LIFT', '들기'], ['LEAVE_ZONE', '구역 출발'],
+  ['TO_OUTBOUND', '출고장'], ['DROP', '내려놓기'], ['RETURN', '복귀'], ['DONE', '완료'],
+];
+const STAGE_KO = Object.fromEntries(STAGES);
+Object.assign(STAGE_KO, {
+  PARKING: '팔 대기 자세', STARTING: '반출 시작', ACCEPTED: '승인됨', PAUSED_SAFETY: '안전 정지',
+  FAILED: '실패', CANCEL_REQUESTED: '취소 요청됨', CANCEL_REJECTED: '취소 거절', CANCELED: '취소됨',
+});
+const CARRY = new Set(['LIFT', 'LEAVE_ZONE', 'TO_OUTBOUND', 'DROP']);     // 포크 위에 팔레트가 있는 단계
+const END = new Set(['DONE', 'FAILED', 'CANCELED']);
+const SORT_KO = { IDLE: '대기', RUNNING: '분류 중', STOPPED_FALLBACK: '정지 픽', PAUSED: '일시 정지', DONE: '완료' };
+const LANDMARK_KO = { site_office: '현장 사무실', charging_station: '충전소' };
+const FONT = "'Pretendard Variable', Pretendard, 'Malgun Gothic', sans-serif";
+
+const $ = (id) => document.getElementById(id);
+let S = null;              // 마지막 상태
+let layout = null;         // 구역 좌표 (zone_poses.yaml)
+let mapImg = null, mapV = null;
+const trail = [];
+let cam = 'pose';
+let lastStage = null, lastIdx = -1;
+let alertKey = '';
+let lastEpoch = null, simPhase = null;
+
+// ------------------------------------------------------------ 통신
+function connect() {
+  const es = new EventSource('/events');
+  es.onmessage = (e) => { S = JSON.parse(e.data); render(); };
+  es.onerror = () => chip('chip-link', 'bad', '연결 끊김');
+  es.onopen = () => chip('chip-link', 'ok', '연결');
+}
+
+async function api(name, body = {}) {
+  try {
+    const r = await fetch('/api/' + name, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return await r.json();
+  } catch (e) {
+    return { ok: false, message: '서버에 연결할 수 없음' };
+  }
+}
+
+function toast(msg, bad = false) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (bad ? ' bad' : '');
+  clearTimeout(toast.h);
+  toast.h = setTimeout(() => { t.className = 'toast'; }, 2800);
+}
+
+async function run(btn, name, body) {
+  if (btn) btn.disabled = true;
+  const r = await api(name, body);
+  if (btn) btn.disabled = false;
+  toast(r.message || (r.ok ? '완료' : '실패'), !r.ok);
+  return r;
+}
+
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const hms = (t) => new Date(t * 1000).toTimeString().slice(0, 8);
+const dur = (s) => (s < 60 ? `${s.toFixed(0)}s` : `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, '0')}`);
+
+function chip(id, cls, text) {
+  const el = $(id);
+  el.className = 'dot-chip ' + cls;
+  el.querySelector('b').textContent = text;
+}
+
+// ------------------------------------------------------------ 상태 → 화면
+function render() {
+  const inv = S.inventory;
+  const invOk = inv && S.inventory_age < 3, robOk = S.robot && S.robot_age < 2;
+  chip('chip-sort', invOk ? 'ok' : 'bad', invOk ? '분류 관리자' : '분류 관리자 없음');
+  chip('chip-robot', robOk ? 'ok' : 'warn', robOk ? '지게차 위치' : '위치 모름');
+  const camAge = S.cams && S.cams[cam];
+  chip('chip-cam', camAge != null && camAge < 2 ? 'ok' : 'warn', camAge != null && camAge < 2 ? '카메라' : '카메라 없음');
+
+  const es = $('estop');
+  es.classList.toggle('on', !!S.e_stop);
+  $('estop-text').textContent = S.e_stop ? '비상정지 해제' : '비상정지';
+
+  if (S.robot) {
+    const [x, y] = S.robot;
+    const l = trail[trail.length - 1];
+    if (!l || Math.hypot(l[0] - x, l[1] - y) > 0.05) trail.push([x, y]);
+    if (trail.length > 800) trail.shift();
+  }
+  if (S.epoch !== lastEpoch) {                    // 서버가 기록을 비웠음 → 화면 쪽도 비움
+    if (lastEpoch !== null) {
+      trail.length = 0; alertKey = ''; lastIdx = -1;
+      $('alerts').innerHTML = '<li class="empty">경보 없음 — 정상 운행 중</li>';
+    }
+    lastEpoch = S.epoch;
+  }
+  renderSim();
+  renderKpis(inv);
+  renderPallets(inv);
+  renderSort(inv);
+  renderFetch();
+  renderAlerts();
+  if (S.map && S.map.v !== mapV) loadMap();
+}
+
+function renderSim() {
+  const sim = S.sim || {};
+  const busy = sim.phase === 'restarting';
+  $('sim-banner').classList.toggle('show', busy);
+  if (busy) $('sim-banner-text').textContent = `${sim.message} · ${Math.round(S.now - sim.t)}초`;
+  if (simPhase === 'restarting' && sim.phase !== 'restarting') {
+    toast(sim.message, sim.phase === 'failed');
+    mapV = null;                                   // 지도도 새로 받기
+  }
+  simPhase = sim.phase;
+  document.querySelector('#reset-menu [data-act="restart"]').disabled = busy;
+}
+
+function renderKpis(inv) {
+  const p = inv ? inv.processed : 0, t = inv ? inv.target : 0;
+  $('k-sort-v').textContent = p;
+  $('k-sort-t').textContent = `/ ${t}`;
+  $('ring').style.strokeDashoffset = 113.1 * (1 - (t ? Math.min(1, p / t) : 0));
+  $('k-sort-s').textContent = inv ? `${SORT_KO[inv.sort_state] || inv.sort_state} · 컨베이어 정지 ${inv.conveyor_stops}` : '분류 관리자 없음';
+
+  const total = inv ? inv.counts.reduce((a, b) => a + b, 0) : 0;
+  $('k-total').textContent = total;
+  $('k-total-s').textContent = inv ? `미분류 ${inv.unsorted} · 출고장 빈 칸 ${inv.outbound_free}` : '—';
+
+  const done = (S.fetch_hist || []).filter((h) => h.result === 'DONE');
+  $('k-fetch').textContent = done.length;
+  const fail = (S.fetch_hist || []).length - done.length;
+  $('k-fetch-s').textContent = done.length
+    ? `평균 ${dur(done.reduce((a, h) => a + h.sec, 0) / done.length)}${fail ? ` · 실패/취소 ${fail}` : ''}`
+    : '평균 —';
+
+  $('k-speed').textContent = (S.speed || 0).toFixed(2);
+  const f = S.fetch, active = f && f.stage && !END.has(f.stage);
+  $('k-speed-s').textContent = active ? (STAGE_KO[f.stage] || f.stage) : '대기점';
+
+  const a = (S.alerts || [])[0];
+  const recent = a && S.now - a.t < 3 && a.level > 0;
+  const [cls, v] = S.e_stop ? ['bad', '비상정지'] : recent ? (a.level === 2 ? ['bad', '정지'] : ['warn', '감속']) : ['ok', '정상'];
+  $('k-safe').className = 'kpi ' + cls;
+  $('k-safe-v').textContent = v;
+  const ac = S.alert_count || [0, 0, 0];
+  $('k-safe-s').textContent = `감속 ${ac[1]} · 정지 ${ac[2]}`;
+}
+
+function renderPallets(inv) {
+  const box = $('pallets');
+  if (!box.children.length) {
+    box.innerHTML = COLORS.map((c) => `
+      <div class="pal" style="--c:${HEX[c]}" id="pal-${c}">
+        <div class="pal-top"><span class="pal-name">${KO[c]}</span><span class="pal-tags"></span></div>
+        <div class="pal-mid"><span class="pal-cnt"><span>0</span><small>/ 8</small></span>
+          <span class="cells">${'<i></i>'.repeat(8)}</span></div>
+        <button class="btn ghost" data-fetch="${c}">전체 반출</button>
+      </div>`).join('');
+    box.querySelectorAll('[data-fetch]').forEach((b) => b.onclick = () => {
+      const c = b.dataset.fetch;
+      if (confirm(`${KO[c]} 팔레트를 출고장으로 반출할까요?`)) run(b, 'fetch', { color: c });
+    });
+  }
+  const il = S.interlock;
+  const busy = S.fetch && S.fetch.stage && !END.has(S.fetch.stage);
+  COLORS.forEach((c, i) => {
+    const el = $('pal-' + c);
+    const n = inv ? inv.counts[i] : 0;
+    el.querySelector('.pal-cnt span').textContent = n;
+    el.querySelectorAll('.cells i').forEach((d, k) => d.classList.toggle('on', k < n));
+    const tags = [];
+    if (inv && inv.reserved[i]) tags.push('<span class="tag hot">반출 중</span>');
+    if (inv && !inv.pallet_present[i]) tags.push('<span class="tag">없음</span>');
+    if (il && il.blocked[i]) tags.push('<span class="tag red">팔 금지</span>');
+    if (n >= 8) tags.push('<span class="tag hot">가득</span>');
+    el.querySelector('.pal-tags').innerHTML = tags.join('');
+    el.querySelector('button').disabled = !inv || n === 0 || !!inv.reserved[i] || busy;
+  });
+  $('outbound').textContent = inv ? `출고장 빈 칸 ${inv.outbound_free} / 4` : '출고장 —';
+  const blocked = il && il.blocked.some(Boolean);
+  $('interlock').className = 'interlock' + (blocked ? ' blocked' : '');
+  $('interlock').querySelector('span').textContent = il
+    ? `인터록 · ${il.reason || (blocked ? '팔 금지 구역 있음' : '모든 팔레트 열림')}`
+    : '인터록 신호 없음';
+}
+
+function renderSort(inv) {
+  const st = inv ? inv.sort_state : '—';
+  const el = $('sort-state');
+  el.textContent = SORT_KO[st] || st;
+  el.className = 'pill ' + st;
+  const p = inv ? inv.processed : 0, t = inv ? inv.target : 0;
+  $('belt').classList.toggle('run', st === 'RUNNING');
+  $('belt-fill').style.width = t ? Math.min(100, p / t * 100) + '%' : '0';
+  $('belt-label').textContent = inv ? `${p} / ${t} 상자` : '분류 관리자 없음';
+  $('sort-start').disabled = !inv || st === 'RUNNING';
+  $('sort-stop').disabled = !inv || st !== 'RUNNING';
+  const c = S.carton;
+  $('carton').innerHTML = c && typeof c === 'object' && c.color
+    ? `현재 상자 <b style="color:${HEX[c.color] || 'inherit'}">${KO[c.color] || esc(c.color)}</b>`
+      + `${c.mass_kg != null ? ' · ' + Number(c.mass_kg).toFixed(2) + ' kg' : ''}${c.track_id != null ? ' · 추적 #' + esc(c.track_id) : ''}`
+    : '현재 상자 —';
+}
+
+function renderFetch() {
+  const f = S.fetch;
+  const stage = f && f.stage;
+  const log = S.fetch_log || [];
+  const idx = STAGES.findIndex(([k]) => k === stage);
+  if (idx >= 0) lastIdx = idx;
+  // 단계별 걸린 시간: 그 단계에 처음 들어간 시각 ~ 다음 기록 시각 (진행 중이면 지금까지)
+  const spent = {};
+  log.forEach((e, i) => {
+    const end = log[i + 1] ? log[i + 1].t : (END.has(e.stage) ? e.t : S.now);
+    spent[e.stage] = (spent[e.stage] || 0) + (end - e.t);
+  });
+  const paused = stage === 'PAUSED_SAFETY', failed = stage === 'FAILED' || stage === 'CANCELED';
+  $('timeline').innerHTML = STAGES.map(([k, label], i) => {
+    let cls = 'tl';
+    const cur = idx >= 0 ? idx : lastIdx;
+    if (stage === 'DONE' || (cur >= 0 && i < cur)) cls += ' done';
+    else if (i === cur && f && !END.has(stage)) cls += paused ? ' paused' : ' now';
+    else if (i === cur && failed) cls += ' fail';
+    const s = spent[k];
+    return `<div class="${cls}"><div class="node">${cls.includes('done') ? '✓' : i + 1}</div>`
+      + `<div class="name">${label}</div><div class="dur">${s != null && k !== 'DONE' ? dur(s) : ''}</div></div>`;
+  }).join('');
+
+  const active = stage && !END.has(stage);
+  $('fetch-swatch').style.background = f && f.color ? HEX[f.color] : '';
+  const total = log.length ? (END.has(stage) ? log[log.length - 1].t : S.now) - log[0].t : 0;
+  $('fetch-text').textContent = f
+    ? `${KO[f.color] || f.color || ''} 반출 · ${STAGE_KO[stage] || stage}${log.length ? ' · ' + dur(total) : ''}${f.detail ? ' — ' + f.detail : ''}`
+    : '반출 대기 중';
+  $('hud-job').textContent = active ? `${KO[f.color] || ''} ${STAGE_KO[stage] || stage}` : '대기';
+  $('cancel').disabled = !active;
+  $('fetch-hist').innerHTML = (S.fetch_hist || []).slice(-5).reverse().map((h) =>
+    `<span class="fh${h.result === 'DONE' ? '' : ' bad'}" title="${hms(h.t)} ${STAGE_KO[h.result] || h.result}">`
+    + `<i style="background:${HEX[h.color] || '#888'}"></i>${h.result === 'DONE' ? dur(h.sec) : (STAGE_KO[h.result] || h.result)}</span>`).join('');
+  if (stage !== lastStage && (stage === 'TO_ZONE' || stage === 'STARTING' || stage === 'ACCEPTED')) trail.length = 0;
+  lastStage = stage;
+
+  if (S.robot) {
+    const [x, y, yaw] = S.robot;
+    $('hud-pos').textContent = `${x.toFixed(2)}, ${y.toFixed(2)} m`;
+    $('hud-yaw').textContent = `${((yaw * 180 / Math.PI + 360) % 360).toFixed(0)}°`;
+  }
+}
+
+function renderAlerts() {
+  const list = $('alerts');
+  const al = S.alerts || [];
+  if (!al.length) return;
+  const key = al.length + ':' + al[0].t;
+  if (key === alertKey) return;
+  const fresh = alertKey !== '';
+  alertKey = key;
+  const LV = ['정보', '감속', '정지'];
+  list.innerHTML = al.map((a, i) =>
+    `<li class="l${a.level}${fresh && i === 0 ? ' fresh' : ''}"><span class="lv">${LV[a.level] || a.level}</span>`
+    + `<span>${esc(a.message)}${a.distance > 0 ? ` <small style="color:var(--faint)">${a.distance.toFixed(1)} m</small>` : ''}</span>`
+    + `<span class="t">${hms(a.t)}</span></li>`).join('');
+}
+
+// ------------------------------------------------------------ 지도
+function loadMap() {
+  mapV = S.map.v;
+  const img = new Image();
+  img.onload = () => { mapImg = img; $('map-empty').style.display = 'none'; };
+  img.onerror = () => { mapV = null; };            // 다음 상태에서 다시 시도
+  img.src = '/map.png?v=' + mapV;
+}
+
+function drawMap(ts) {
+  const cv = $('map');
+  const r = cv.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(r.width * dpr), H = Math.round(r.height * dpr);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const g = cv.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, W, H);
+  if (!S || !mapImg || !S.map) return;
+  const m = S.map;
+  const pad = 16 * dpr;
+  // 세로로 긴 지도를 가로 화면에 그리면 → 90° 돌려서 패널을 채운다
+  const rot = m.h > m.w * 1.15 && W > H;
+  const vw = rot ? m.h : m.w, vh = rot ? m.w : m.h;
+  const sc = Math.min((W - 2 * pad) / vw, (H - 2 * pad) / vh);
+  const ox = (W - vw * sc) / 2, oy = (H - vh * sc) / 2;
+  const k = sc / m.res;                                            // 1 m 의 화면 길이
+  const P = (x, y) => {
+    const col = (x - m.ox) / m.res, row = m.h - (y - m.oy) / m.res;   // 지도 화소
+    return rot ? [ox + row * sc, oy + (m.w - col) * sc] : [ox + col * sc, oy + row * sc];
+  };
+  const YAW = rot ? Math.PI / 2 : 0;                               // 화면에서의 방향 보정
+  const box = (b) => {
+    const [a1, b1] = P(b.x_min, b.y_max), [a2, b2] = P(b.x_max, b.y_min);
+    return [Math.min(a1, a2), Math.min(b1, b2), Math.abs(a2 - a1), Math.abs(b2 - b1)];
+  };
+  const px = (v) => v * dpr;
+
+  g.imageSmoothingEnabled = false;
+  if (rot) {
+    g.save(); g.translate(ox, oy + m.w * sc); g.rotate(-Math.PI / 2);
+    g.drawImage(mapImg, 0, 0, m.w * sc, m.h * sc); g.restore();
+  } else g.drawImage(mapImg, ox, oy, m.w * sc, m.h * sc);
+
+  // 1 m 격자 (5 m마다 진하게)
+  g.lineWidth = 1;
+  const X0 = m.ox, X1 = m.ox + m.w * m.res, Y0 = m.oy, Y1 = m.oy + m.h * m.res;
+  const gl = (a, b, major) => {
+    g.strokeStyle = major ? 'rgba(148,170,210,.13)' : 'rgba(148,170,210,.05)';
+    g.beginPath(); g.moveTo(...a); g.lineTo(...b); g.stroke();
+  };
+  for (let x = Math.ceil(X0); x <= X1; x++) gl(P(x, Y0), P(x, Y1), x % 5 === 0);
+  for (let y = Math.ceil(Y0); y <= Y1; y++) gl(P(X0, y), P(X1, y), y % 5 === 0);
+
+  if (layout) {
+    // 보행로·횡단보도
+    for (const [name, w] of Object.entries(layout.walkways || {})) {
+      const [x1, y1, bw, bh] = box(w), x2 = x1 + bw, y2 = y1 + bh;
+      if (name === 'crosswalk') {
+        g.save(); g.beginPath(); g.rect(x1, y1, x2 - x1, y2 - y1); g.clip();
+        g.fillStyle = 'rgba(234,179,8,.10)'; g.fillRect(x1, y1, x2 - x1, y2 - y1);
+        g.strokeStyle = 'rgba(234,179,8,.35)'; g.lineWidth = px(4);
+        const horiz = (x2 - x1) > (y2 - y1);
+        for (let d = 0; d < Math.max(x2 - x1, y2 - y1); d += px(10)) {
+          g.beginPath();
+          if (horiz) { g.moveTo(x1 + d, y1); g.lineTo(x1 + d, y2); } else { g.moveTo(x1, y1 + d); g.lineTo(x2, y1 + d); }
+          g.stroke();
+        }
+        g.restore();
+      } else {
+        g.fillStyle = 'rgba(234,179,8,.07)'; g.fillRect(x1, y1, x2 - x1, y2 - y1);
+        g.setLineDash([px(6), px(4)]); g.strokeStyle = 'rgba(234,179,8,.35)'; g.lineWidth = px(1);
+        g.strokeRect(x1, y1, x2 - x1, y2 - y1); g.setLineDash([]);
+      }
+    }
+    // 랜드마크
+    for (const [name, b] of Object.entries(layout.landmarks || {})) {
+      const [x1, y1, bw, bh] = box(b), x2 = x1 + bw, y2 = y1 + bh;
+      g.fillStyle = 'rgba(148,170,210,.06)'; g.fillRect(x1, y1, x2 - x1, y2 - y1);
+      g.strokeStyle = 'rgba(148,170,210,.3)'; g.lineWidth = px(1); g.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      label(g, [(x1 + x2) / 2, y1 - px(9)], LANDMARK_KO[name] || name, px(10), 'rgba(140,155,180,.85)');
+    }
+    // 출고장 칸
+    const busy = S.inventory ? 4 - S.inventory.outbound_free : 0;
+    layout.outbound.forEach((s, i) => {
+      rect(g, P, s.x, s.y, s.yaw, 0.6, 0.4, i < busy ? 'rgba(234,240,250,.08)' : null, 'rgba(234,240,250,.45)', [px(4), px(3)], dpr);
+      label(g, P(s.x, s.y), `O${i + 1}`, px(10), 'rgba(234,240,250,.6)');
+    });
+    const ob = layout.outbound;
+    if (ob.length) {
+      const cx = ob.reduce((a, s) => a + s.x, 0) / ob.length, my = Math.max(...ob.map((s) => s.y));
+      label(g, P(cx, my + 0.6), '출고장', px(11), 'rgba(234,240,250,.75)', true);
+    }
+    const sb = layout.standby;
+    const [sx, sy] = P(sb.x, sb.y);
+    g.setLineDash([px(3), px(3)]); g.strokeStyle = 'rgba(234,240,250,.45)'; g.lineWidth = px(1.2);
+    g.beginPath(); g.arc(sx, sy, 0.45 * k, 0, Math.PI * 2); g.stroke(); g.setLineDash([]);
+    label(g, [sx, sy - 0.45 * k - px(9)], '대기점', px(10), 'rgba(234,240,250,.6)');
+    // 팔레트
+    COLORS.forEach((c, i) => {
+      const p = layout.pallets[c];
+      if (!p) return;
+      const present = !S.inventory || S.inventory.pallet_present[i];
+      g.save();
+      if (present) { g.shadowColor = HEX[c]; g.shadowBlur = px(10); }
+      rect(g, P, p.x, p.y, p.yaw, 0.6, 0.4, present ? HEX[c] : null, HEX[c], present ? null : [px(3), px(3)], dpr);
+      g.restore();
+      if (S.interlock && S.interlock.blocked[i]) hatch(g, P, p.x, p.y, p.yaw, 0.6, 0.4, dpr);
+      if (S.inventory && present) label(g, P(p.x, p.y), String(S.inventory.counts[i]), px(11), '#0B1220', true);
+    });
+  }
+
+  // 지나온 길 (오래될수록 흐리게)
+  for (let i = 1; i < trail.length; i++) {
+    const a = P(...trail[i - 1]), b = P(...trail[i]);
+    g.strokeStyle = `rgba(255,138,31,${0.08 + 0.35 * i / trail.length})`; g.lineWidth = px(2);
+    g.beginPath(); g.moveTo(...a); g.lineTo(...b); g.stroke();
+  }
+  // 계획 경로: 흐르는 점선 + 목적지 표시
+  const path = (S.path || []).map(([x, y]) => P(x, y));
+  if (path.length > 1) {
+    g.save();
+    g.shadowColor = '#38BDF8'; g.shadowBlur = px(6);
+    g.setLineDash([px(8), px(6)]); g.lineDashOffset = -(ts / 40) % 1000;
+    g.strokeStyle = '#38BDF8'; g.lineWidth = px(2.5); g.lineJoin = 'round'; g.lineCap = 'round';
+    g.beginPath(); path.forEach(([u, v], i) => (i ? g.lineTo(u, v) : g.moveTo(u, v))); g.stroke();
+    g.restore();
+    const [gx, gy] = path[path.length - 1];
+    const pr = px(5) + px(3) * (0.5 + 0.5 * Math.sin(ts / 250));
+    g.strokeStyle = '#38BDF8'; g.lineWidth = px(2);
+    g.beginPath(); g.arc(gx, gy, pr, 0, Math.PI * 2); g.stroke();
+    g.fillStyle = '#38BDF8'; g.beginPath(); g.arc(gx, gy, px(2.5), 0, Math.PI * 2); g.fill();
+  }
+  // 사람 (맥동 고리)
+  for (const [x, y, yaw] of S.people || []) {
+    const [u, v] = P(x, y);
+    const t = (ts / 1200) % 1;
+    g.strokeStyle = `rgba(244,114,182,${0.6 * (1 - t)})`; g.lineWidth = px(2);
+    g.beginPath(); g.arc(u, v, px(6) + t * 0.9 * k, 0, Math.PI * 2); g.stroke();
+    g.fillStyle = '#F472B6';
+    g.beginPath(); g.arc(u, v, Math.max(px(5), 0.22 * k), 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#F472B6'; g.lineWidth = px(2);
+    g.beginPath(); g.moveTo(u, v); g.lineTo(u + Math.cos(yaw + YAW) * 0.5 * k, v - Math.sin(yaw + YAW) * 0.5 * k); g.stroke();
+  }
+  // 지게차: 차체 −0.5 ~ +0.5, 포크 +0.5 ~ +1.1, 전방 카메라 시야
+  if (S.robot) {
+    const [x, y, yaw] = S.robot;
+    const [u, v] = P(x, y);
+    const stop = S.e_stop || (S.fetch && S.fetch.stage === 'PAUSED_SAFETY');
+    const body = stop ? '#F43F5E' : '#FF8A1F';
+    g.save();
+    g.translate(u, v); g.rotate(-(yaw + YAW));
+    const fov = g.createRadialGradient(0.5 * k, 0, 0, 0.5 * k, 0, 3.5 * k);
+    fov.addColorStop(0, stop ? 'rgba(244,63,94,.28)' : 'rgba(255,179,71,.22)');
+    fov.addColorStop(1, 'rgba(255,179,71,0)');
+    g.fillStyle = fov;
+    g.beginPath(); g.moveTo(0.5 * k, 0); g.arc(0.5 * k, 0, 3.5 * k, -0.6, 0.6); g.closePath(); g.fill();
+    g.shadowColor = body; g.shadowBlur = px(16);
+    g.fillStyle = body;
+    roundRect(g, -0.5 * k, -0.3 * k, 1.0 * k, 0.6 * k, 0.1 * k); g.fill();
+    g.shadowBlur = 0;
+    g.fillStyle = 'rgba(11,18,32,.55)';
+    roundRect(g, -0.32 * k, -0.2 * k, 0.4 * k, 0.4 * k, 0.06 * k); g.fill();   // 운전석
+    g.fillStyle = '#1B1206';
+    g.fillRect(0.38 * k, -0.27 * k, 0.1 * k, 0.54 * k);                          // 마스트
+    const f = S.fetch;
+    if (f && CARRY.has(f.stage) && HEX[f.color]) {                               // 들고 있는 팔레트
+      g.fillStyle = HEX[f.color]; g.strokeStyle = 'rgba(255,255,255,.7)'; g.lineWidth = px(1);
+      g.fillRect(0.5 * k, -0.2 * k, 0.6 * k, 0.4 * k); g.strokeRect(0.5 * k, -0.2 * k, 0.6 * k, 0.4 * k);
+    } else {
+      g.fillStyle = '#FFD7A8';
+      g.fillRect(0.5 * k, -0.15 * k, 0.6 * k, 0.06 * k);
+      g.fillRect(0.5 * k, 0.09 * k, 0.6 * k, 0.06 * k);
+    }
+    g.restore();
+  }
+  // 축척 막대
+  const sbk = k * 2, bx = W - pad - sbk, by = H - pad;
+  g.strokeStyle = 'rgba(234,240,250,.6)'; g.lineWidth = px(2);
+  g.beginPath(); g.moveTo(bx, by - px(4)); g.lineTo(bx, by); g.lineTo(bx + sbk, by); g.lineTo(bx + sbk, by - px(4)); g.stroke();
+  label(g, [bx + sbk / 2, by - px(10)], '2 m', px(10), 'rgba(234,240,250,.7)');
+}
+
+function rect(g, P, x, y, yaw, L, Wd, fill, stroke, dash, dpr = 1) {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const pts = [[L / 2, Wd / 2], [-L / 2, Wd / 2], [-L / 2, -Wd / 2], [L / 2, -Wd / 2]]
+    .map(([a, b]) => P(x + a * c - b * s, y + a * s + b * c));
+  g.beginPath(); pts.forEach(([u, v], i) => (i ? g.lineTo(u, v) : g.moveTo(u, v))); g.closePath();
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  if (stroke) { g.setLineDash(dash || []); g.strokeStyle = stroke; g.lineWidth = 1.5 * dpr; g.stroke(); g.setLineDash([]); }
+}
+
+function hatch(g, P, x, y, yaw, L, Wd, dpr) {
+  g.save();
+  rect(g, P, x, y, yaw, L + 0.14, Wd + 0.14, null, '#F43F5E', null, dpr);
+  g.clip();
+  g.strokeStyle = 'rgba(244,63,94,.85)'; g.lineWidth = 2 * dpr;
+  const [cx, cy] = P(x, y);
+  for (let d = -80; d <= 80; d += 7) { g.beginPath(); g.moveTo(cx + d * dpr - 50, cy + 50); g.lineTo(cx + d * dpr + 50, cy - 50); g.stroke(); }
+  g.restore();
+}
+
+function label(g, [u, v], text, size, color, bold) {
+  g.font = `${bold ? 700 : 500} ${size}px ${FONT}`;
+  g.fillStyle = color; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(text, u, v);
+}
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+
+function frame(ts) {
+  if (!document.hidden) drawMap(ts);
+  requestAnimationFrame(frame);
+}
+
+// ------------------------------------------------------------ 카메라
+function camLoop() {
+  const img = $('cam');
+  const next = () => setTimeout(camLoop, 200);
+  if (document.hidden) return next();
+  const probe = new Image();
+  probe.onload = () => { img.src = probe.src; $('cam-empty').style.display = 'none'; next(); };
+  probe.onerror = () => { $('cam-empty').style.display = 'grid'; next(); };
+  probe.src = `/cam/${cam}.jpg?t=${Date.now()}`;
+}
+const CAM_LABEL = { pose: 'FRONT · 자세추정', vision: 'SORT · 색 분류 비전' };
+document.querySelectorAll('#cam-tabs button').forEach((t) => t.onclick = () => {
+  document.querySelectorAll('#cam-tabs button').forEach((u) => u.classList.toggle('on', u === t));
+  cam = t.dataset.cam;
+  $('cam-label').textContent = CAM_LABEL[cam];
+});
+
+// ------------------------------------------------------------ 채팅
+function addMsg(who, html) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + who;
+  d.innerHTML = html;
+  $('chat').appendChild(d);
+  $('chat').scrollTop = 1e9;
+  return d;
+}
+
+async function ask(q) {
+  addMsg('me', esc(q));
+  const wait = addMsg('bot', '<span class="typing"><i></i><i></i><i></i></span>');
+  const r = await api('ask', { question: q });
+  if (!r.ok && !r.answer) { wait.innerHTML = esc(r.message || r.error || '실패'); return; }
+  let html = esc(r.answer || r.error);
+  html += `<span class="meta">${r.backend === 'claude' ? 'Claude' : '규칙 기반'} · ${r.latency != null ? Number(r.latency).toFixed(1) : '-'}s${r.tools && r.tools.length ? ' · ' + esc(r.tools.join(', ')) : ''}</span>`;
+  const m = /^FETCH:(\w+)$/.exec(r.proposed || '');
+  if (m) html += `<div class="approve"><button class="btn primary sm" data-ok="${m[1]}">${KO[m[1]] || m[1]} 반출 승인</button><button class="btn ghost sm" data-no>거절</button></div>`;
+  wait.innerHTML = html;
+  $('chat').scrollTop = 1e9;
+  const ok = wait.querySelector('[data-ok]');
+  if (ok) {
+    ok.onclick = async () => { const res = await run(ok, 'fetch', { color: ok.dataset.ok }); wait.querySelector('.approve').textContent = res.ok ? '승인함 ✓' : '반출 실패'; };
+    wait.querySelector('[data-no]').onclick = () => { wait.querySelector('.approve').textContent = '거절함'; };
+  }
+}
+$('ask').onsubmit = (e) => {
+  e.preventDefault();
+  const q = $('q').value.trim();
+  if (!q) return;
+  $('q').value = '';
+  ask(q);
+};
+document.querySelectorAll('#quick button').forEach((b) => b.onclick = () => ask(b.textContent));
+
+// ------------------------------------------------------------ 버튼·시계
+// 초기화 메뉴
+const CONFIRM = {
+  reloc: '지게차가 대기점에 있을 때만 쓰세요. AMCL 위치를 대기점으로 다시 잡을까요?',
+  restart: '시뮬레이션을 끄고 다시 켭니다 (1~2분). 분류·반출 진행이 모두 사라지고, 켜져 있던 Qt 화면도 꺼집니다. 진행할까요?',
+};
+$('reset-btn').onclick = (e) => { e.stopPropagation(); $('reset-menu').classList.toggle('open'); };
+document.addEventListener('click', () => $('reset-menu').classList.remove('open'));
+document.querySelectorAll('#reset-menu [data-act]').forEach((b) => b.onclick = (e) => {
+  e.stopPropagation();
+  $('reset-menu').classList.remove('open');
+  const act = b.dataset.act;
+  if (CONFIRM[act] && !confirm(CONFIRM[act])) return;
+  if (act === 'reset_view') trail.length = 0;
+  run(null, act);
+});
+
+$('estop').onclick = () => run($('estop'), 'estop', { on: !(S && S.e_stop) });
+$('sort-start').onclick = () => run($('sort-start'), 'sort', { count: Number($('sort-n').value) });
+$('sort-stop').onclick = () => run($('sort-stop'), 'sort_stop');
+$('cancel').onclick = () => { if (confirm('진행 중인 반출을 취소할까요?')) run($('cancel'), 'cancel'); };
+$('surprise').onclick = () => run($('surprise'), 'surprise');
+document.querySelectorAll('.step-btn').forEach((b) => b.onclick = () => {
+  const n = $('sort-n');
+  n.value = Math.max(1, Math.min(48, Number(n.value || 0) + Number(b.dataset.d)));
+});
+const tick = () => {
+  $('clock').textContent = new Date().toTimeString().slice(0, 8);
+  if (S && S.started) {
+    const s = Date.now() / 1000 - S.started;
+    $('uptime').textContent = `가동 ${Math.floor(s / 3600) ? Math.floor(s / 3600) + '시간 ' : ''}${Math.floor(s / 60) % 60}분`;
+  }
+};
+tick(); setInterval(tick, 1000);
+
+fetch('/layout.json').then((r) => r.json()).then((l) => { layout = l; }).catch(() => {});
+connect();
+camLoop();
+requestAnimationFrame(frame);
