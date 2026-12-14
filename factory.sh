@@ -57,6 +57,7 @@ stop_all() {
     for pgid in $alive; do kill "-$sig" -- "-$pgid" 2>/dev/null; done
   done
   sleep 1; fastdds shm clean >/dev/null 2>&1
+  r2 10 ros2 daemon stop >/dev/null   # 꺼진 노드·서비스 목록이 남아 있으면 다음 start가 "준비 끝"을 너무 일찍 말함
   rm -f "$LOG/gui.pgid"; echo "모두 껐습니다"
 }
 

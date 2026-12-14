@@ -50,7 +50,7 @@ button:disabled { opacity: .38; cursor: not-allowed; }
 .btn.icon { padding: 10px 12px; }
 
 /* ───────── 머리 */
-.top { display: flex; align-items: center; gap: 28px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: rgba(8,13,23,.6); backdrop-filter: blur(10px); }
+.top { position: relative; z-index: 40; display: flex; align-items: center; gap: 28px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: rgba(8,13,23,.6); backdrop-filter: blur(10px); }
 .brand { display: flex; align-items: center; gap: 14px; }
 .mark { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: #1A0E02;
   background: linear-gradient(135deg, var(--accent2), var(--accent)); box-shadow: 0 0 0 4px rgba(255,138,31,.14), 0 8px 24px rgba(255,138,31,.3); }
@@ -110,12 +110,6 @@ button:disabled { opacity: .38; cursor: not-allowed; }
 .p-head h2 svg { color: var(--accent2); }
 .pill { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 999px; background: rgba(255,255,255,.05); color: var(--soft); border: 1px solid var(--line); }
 .hint { font-size: 12px; color: var(--faint); }
-@media (max-width: 1400px), (max-height: 860px) {
-  body { overflow: auto; } .app { height: auto; }
-  .grid { grid-template-columns: 1fr 1fr; grid-template-rows: none; grid-template-areas: "map map" "pal sort" "cam chat" "alert chat"; }
-  .map-wrap { min-height: 520px; }
-  .kpis { grid-template-columns: repeat(3, 1fr); }
-}
 
 /* ───────── 지도 */
 .legend { display: flex; gap: 14px; font-size: 12px; color: var(--soft); }
@@ -260,3 +254,34 @@ button:disabled { opacity: .38; cursor: not-allowed; }
   background: linear-gradient(90deg, rgba(255,138,31,.05), rgba(255,138,31,.18), rgba(255,138,31,.05)); border-bottom: 1px solid rgba(255,138,31,.3); color: var(--accent2); }
 .sim-banner.show { display: flex; }
 .sim-banner .spinner { width: 18px; height: 18px; border-width: 2px; }
+
+/* ───────── 종료 */
+.power { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; border: 1px solid var(--line2); color: var(--soft); }
+.power:hover { color: #fff; background: rgba(244,63,94,.18); border-color: rgba(244,63,94,.5); }
+.power svg { width: 20px; height: 20px; }
+.shutdown { position: fixed; inset: 0; z-index: 100; display: none; place-items: center; align-content: center; gap: 16px; text-align: center;
+  background: rgba(6,10,19,.92); backdrop-filter: blur(8px); font-size: 18px; font-weight: 700; }
+.shutdown.show { display: grid; }
+.shutdown small { display: block; margin-top: 8px; font-size: 13px; font-weight: 500; color: var(--soft); }
+
+/* 글자가 두 줄로 깨지지 않게 */
+.dot-chip, .btn, .estop, .brand h1 { white-space: nowrap; }
+
+/* ───────── 좁거나 낮은 창: 세로로 쌓고 스크롤 (맨 끝에 둬야 위 규칙을 덮어씀) */
+@media (max-width: 1400px), (max-height: 860px) {
+  body { overflow: auto; } .app { height: auto; min-height: 100vh; }
+  .grid { flex: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: none;
+    grid-template-areas: "map map" "pal sort" "cam chat" "alert chat"; }
+  .map-wrap { flex: none; height: clamp(420px, 62vh, 760px); }
+  .chat-panel { min-height: 420px; }
+  .alert-panel { min-height: 220px; }
+  .kpis { grid-template-columns: repeat(3, 1fr); }
+}
+@media (max-width: 1400px) {
+  .top { flex-wrap: wrap; gap: 12px 16px; } .brand p { display: none; }
+}
+@media (max-width: 900px) {
+  .grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "map" "pal" "sort" "cam" "alert" "chat"; }
+  .kpis { grid-template-columns: repeat(2, 1fr); }
+  .top { flex-wrap: wrap; } .status { margin-left: 0; }
+}

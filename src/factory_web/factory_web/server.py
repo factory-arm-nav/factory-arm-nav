@@ -18,6 +18,7 @@
 import json
 import math
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -273,6 +274,24 @@ class WebBridge(Node):
             self.state['sim'] = dict(phase='restarting', t=time.time(), message='시뮬레이션을 다시 켜는 중 (1~2분)')
         return dict(ok=True, message='시뮬레이션을 끄고 다시 켭니다 (1~2분)' + (' · 사람 포함' if person else ''))
 
+    def shutdown_all(self):
+        """[종료]: factory.sh stop으로 시뮬레이션·Qt 화면을 끄고, 끝나면 이 웹 서버도 끈다."""
+        if not os.path.isfile(self.factory_sh):
+            return dict(ok=False, message=f'factory.sh를 못 찾음: {self.factory_sh}')
+        if self.restart_proc is not None:
+            return dict(ok=False, message='다시 켜는 중에는 종료할 수 없음 — 끝난 뒤 누르세요')
+
+        def run():
+            time.sleep(0.5)                          # 화면이 응답을 받을 시간
+            log = open(os.path.expanduser('~/.cache/factory_amr_nav/web_shutdown.log'), 'w')
+            env = dict(os.environ, FACTORY_KEEP_WEB='1')  # 자기 자신은 마지막에 스스로 끈다
+            subprocess.run([self.factory_sh, 'stop'], stdout=log, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, env=env, timeout=120, check=False)
+            self.get_logger().info('전부 종료 → 웹 서버도 끔')
+            os.kill(os.getpid(), signal.SIGINT)      # rclpy가 받아 spin 종료 → main()이 웹 서버를 닫음
+        threading.Thread(target=run, daemon=True).start()
+        return dict(ok=True, message='전부 종료합니다')
+
     def snapshot(self):
         with self.lock:                                  # 목록은 복사해서 잠금 밖에서 JSON으로 바꿔도 안전하게
             s = {k: (list(v) if isinstance(v, list) else v) for k, v in self.state.items()}
@@ -345,6 +364,8 @@ class WebBridge(Node):
             return dict(ok=True, message='대기점 위치로 AMCL 초기 위치를 보냈습니다')
         if name == 'restart':
             return self.restart_sim()
+        if name == 'shutdown':
+            return self.shutdown_all()
         if name == 'ask':
             q = str(body.get('question', '')).strip()
             if not q:

@@ -28,12 +28,21 @@ let cam = 'pose';
 let lastStage = null, lastIdx = -1;
 let alertKey = '';
 let lastEpoch = null, simPhase = null;
+let shuttingDown = false;
 
 // ------------------------------------------------------------ 통신
 function connect() {
   const es = new EventSource('/events');
   es.onmessage = (e) => { S = JSON.parse(e.data); render(); };
-  es.onerror = () => chip('chip-link', 'bad', '연결 끊김');
+  es.onerror = () => {
+    chip('chip-link', 'bad', '연결 끊김');
+    if (shuttingDown) {                            // 서버가 꺼짐 = 종료 끝
+      es.close();
+      $('shutdown').querySelector('.spinner').style.display = 'none';
+      $('shutdown-text').innerHTML = '모두 종료했습니다<small>시뮬레이션 · 화면 · 웹 서버가 꺼졌어요. 이 탭은 닫아도 됩니다</small>';
+      window.close();                              // 스크립트로 연 탭이 아니면 브라우저가 막음
+    }
+  };
   es.onopen = () => chip('chip-link', 'ok', '연결');
 }
 
@@ -285,7 +294,7 @@ function drawMap(ts) {
   const g = cv.getContext('2d');
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.clearRect(0, 0, W, H);
-  if (!S || !mapImg || !S.map) return;
+  if (!S || !mapImg || !S.map || W < 40 || H < 40) return;
   const m = S.map;
   const pad = 16 * dpr;
   // 세로로 긴 지도를 가로 화면에 그리면 → 90° 돌려서 패널을 채운다
@@ -482,7 +491,11 @@ function roundRect(g, x, y, w, h, r) {
 }
 
 function frame(ts) {
-  if (!document.hidden) drawMap(ts);
+  try {
+    if (!document.hidden) drawMap(ts);
+  } catch (e) {                                    // 한 번 실패해도 다음 그림은 계속 그림
+    if (!frame.warned) { console.error('지도 그리기 실패', e); frame.warned = true; }
+  }
   requestAnimationFrame(frame);
 }
 
@@ -555,6 +568,14 @@ document.querySelectorAll('#reset-menu [data-act]').forEach((b) => b.onclick = (
   if (act === 'reset_view') trail.length = 0;
   run(null, act);
 });
+
+$('power').onclick = async () => {
+  if (!confirm('전부 종료할까요? 시뮬레이션(Gazebo · Nav2 · 분류 셀), Qt 화면, 웹 서버가 모두 꺼집니다.')) return;
+  const r = await api('shutdown');
+  if (!r.ok) { toast(r.message, true); return; }
+  shuttingDown = true;
+  $('shutdown').classList.add('show');
+};
 
 $('estop').onclick = () => run($('estop'), 'estop', { on: !(S && S.e_stop) });
 $('sort-start').onclick = () => run($('sort-start'), 'sort', { count: Number($('sort-n').value) });
