@@ -58,7 +58,7 @@ class WebBridge(Node):
     def __init__(self):
         super().__init__('factory_web')
         self.declare_parameter('port', 8080)
-        self.declare_parameter('image_rate', 5.0)        # [Hz] 카메라 JPEG를 이보다 자주 만들지 않음
+        self.declare_parameter('image_rate', 10.0)       # [Hz] 카메라 JPEG를 이보다 자주 만들지 않음
         self.lock = threading.Lock()
         self.br = CvBridge()
         self.state = dict(inventory=None, fetch=None, interlock=None, e_stop=False, robot=None, path=[],

@@ -542,7 +542,7 @@ document.querySelectorAll('#sv-mode button').forEach((b) => b.onclick = () => {
   showCellMode();
 });
 function camLoop() {
-  const next = () => setTimeout(camLoop, 200);
+  const next = () => setTimeout(camLoop, 100);
   if (document.hidden) return next();
   let left = view === 'sort' ? 3 : 1;
   const one = () => { if (--left === 0) next(); };
