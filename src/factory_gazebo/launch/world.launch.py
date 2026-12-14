@@ -43,8 +43,17 @@ def world_actions(context):
     yaml.safe_dump(COMMON_BRIDGE, bridge, sort_keys=False)
     bridge.close()
 
+    gz_env = {}
+    if os.path.exists('/dev/dxg') and os.environ.get('DISPLAY'):
+        ld = os.environ.get('LD_LIBRARY_PATH', '')
+        gz_env = {
+            'GALLIUM_DRIVER': 'd3d12',
+            'MESA_D3D12_DEFAULT_ADAPTER_NAME': 'NVIDIA',
+            'LD_LIBRARY_PATH': f'/usr/lib/wsl/lib:{ld}' if ld else '/usr/lib/wsl/lib',
+        }
+
     actions = [
-        ExecuteProcess(cmd=['gz', 'sim', '-r', '-s', world_sdf], output='screen'),
+        ExecuteProcess(cmd=['gz', 'sim', '-r', '-s', world_sdf], additional_env=gz_env, output='screen'),
         Node(package='ros_gz_bridge', executable='parameter_bridge', name='factory_common_bridge',
              output='screen', parameters=[{'config_file': bridge.name, 'use_sim_time': True}]),
     ]

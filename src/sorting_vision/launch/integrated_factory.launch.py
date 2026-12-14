@@ -98,11 +98,22 @@ def launch_factory(context):
             return [EmitEvent(event=Shutdown(reason="Factory clock startup check failed"))]
         return robot_launches
 
+    wsl_gpu = os.path.exists("/dev/dxg") and bool(os.environ.get("DISPLAY"))
+    gz_cmd = ["gz", "sim", "-r", "-s"] + ([] if wsl_gpu else ["--headless-rendering"]) + [str(world_path)]
+    gz_env = {}
+    if wsl_gpu:
+        ld = os.environ.get("LD_LIBRARY_PATH", "")
+        gz_env = {
+            "GALLIUM_DRIVER": "d3d12",
+            "MESA_D3D12_DEFAULT_ADAPTER_NAME": "NVIDIA",
+            "LD_LIBRARY_PATH": f"/usr/lib/wsl/lib:{ld}" if ld else "/usr/lib/wsl/lib",
+        }
+
     return transport + [
         AppendEnvironmentVariable("GZ_SIM_RESOURCE_PATH", str(share / "models")),
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=lambda _: files.cleanup())])),
         RegisterEventHandler(OnProcessExit(target_action=clock_check, on_exit=start_robots)),
-        ExecuteProcess(cmd=["gz", "sim", "-r", "-s", "--headless-rendering", str(world_path)], output="screen"),
+        ExecuteProcess(cmd=gz_cmd, additional_env=gz_env, output="screen"),
         ExecuteProcess(cmd=["gz", "sim", "-g"],
                        condition=UnlessCondition(LaunchConfiguration("headless")), output="screen"),
         Node(package="ros_gz_bridge", executable="parameter_bridge", name="factory_common_bridge",
