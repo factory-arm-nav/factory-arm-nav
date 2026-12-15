@@ -394,7 +394,7 @@ class WebBridge(Node):
         threading.Thread(target=run, daemon=True).start()
         return dict(ok=True, message='전부 종료합니다')
 
-    def set_fallen(self, on, auto_clear_sec=0):
+    def set_fallen(self, on, auto_clear_sec=0, distance=2.6):
         """지게차 앞 2.6 m에 쓰러진 작업자를 스폰하거나 제거 (fallen_check.py와 같은 방식)."""
         if self.fallen_timer is not None:
             self.fallen_timer.cancel()
@@ -411,8 +411,9 @@ class WebBridge(Node):
         if not rob:
             return dict(ok=False, message='지게차 위치를 아직 모릅니다')
         x, y, yaw = rob
-        px = max(-9.2, min(5.2, x + 2.6 * math.cos(yaw)))
-        py = max(-7.2, min(7.2, y + 2.6 * math.sin(yaw)))
+        d = max(1.5, min(5.0, float(distance)))
+        px = max(-9.2, min(5.2, x + d * math.cos(yaw)))
+        py = max(-7.2, min(7.2, y + d * math.sin(yaw)))
         # 기존 것이 있으면 먼저 제거
         subprocess.run(['gz', 'service', '-s', '/world/factory/remove', '--reqtype', 'gz.msgs.Entity',
                         '--reptype', 'gz.msgs.Boolean', '--timeout', '3000', '--req', f'name: "{name}" type: MODEL'],
@@ -444,7 +445,7 @@ class WebBridge(Node):
             self.fallen_timer = threading.Timer(float(auto_clear_sec), lambda: self.set_fallen(False))
             self.fallen_timer.daemon = True
             self.fallen_timer.start()
-        return dict(ok=True, fallen=True, message=f'지게차 앞 2.6 m에 쓰러진 작업자 배치'
+        return dict(ok=True, fallen=True, message=f'지게차 앞 {d:.1f} m에 쓰러진 작업자 배치'
                     + (f' ({int(auto_clear_sec)}초 뒤 자동 구조)' if auto_clear_sec else ''))
 
     def on_defect_debug(self, m):
@@ -766,7 +767,8 @@ class WebBridge(Node):
             on = body.get('on')
             if on is None:
                 on = not self.fallen_active
-            return self.set_fallen(bool(on), auto_clear_sec=float(body.get('auto_clear_sec', 0) or 0))
+            return self.set_fallen(bool(on), auto_clear_sec=float(body.get('auto_clear_sec', 0) or 0),
+                                   distance=float(body.get('distance', 2.6) or 2.6))
         if name == 'defect':
             return self.spawn_defect(str(body.get('kind', 'tear')))
         if name == 'reset_view':

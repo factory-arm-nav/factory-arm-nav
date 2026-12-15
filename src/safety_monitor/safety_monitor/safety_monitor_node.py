@@ -595,7 +595,7 @@ class SafetyMonitor(Node):
         if crosswalk != self.yield_active:
             self.yield_active = crosswalk
             self.get_logger().warn('횡단보도에 사람 → 앞에서 대기' if crosswalk else '횡단보도 비었음 → 진행')
-        if crosswalk:
+        if crosswalk and not (worst is not None and worst['fallen']):      # 쓰러진 사람 알림이 먼저 (횡단보도 대기에 24초 가렸음)
             self.alert(SafetyAlert.LEVEL_DANGER, 'PERSON_ON_PATH', -1.0, '횡단보도에 사람 — 건널 때까지 대기')
             return
         if not self.on_duty and (worst is None or not worst['fallen']):

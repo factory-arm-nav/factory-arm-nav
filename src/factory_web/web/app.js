@@ -989,19 +989,11 @@ async function startDemo() {
   const f = S.fetch, busy = f && f.stage && !END.has(f.stage);
   if (busy) { toast('진행 중인 반출이 끝난 뒤 시작하세요', true); return; }
   if (!inv.outbound_free) { toast('출고장이 가득 찼습니다. [초기화] 후 시작하세요', true); return; }
-  demo = { step: 1, msg: '지게차 앞에 쓰러진 작업자 배치 중…', t0: S.now, seenAt: 0, targetDone: 0, defectAt: 0, surprised: false,
+  demo = { step: 1, msg: '상자 4개 추적 픽 분류 시작 중…', t0: S.now, targetDone: 0, defectAt: 0, surprised: false, fallAt: 0, seenAt: 0, fallenDone: false,
     busy: false, color: null, job: f ? f.job : null, done: [], failed: [], tries: 0, retryAt: 0 };
   updateDemoBar();
-  setViewTab('map');
-  demoCam('pose');
-  addMsg('bot', '<b>[자동 시연 시작]</b> ① 쓰러진 작업자 감지 → ② 상자 4개 분류 → ③ YOLO 불량 검출(실험) → ④ 반출 중 돌발 보행자 → ⑤ 팔레트를 하나씩 모두 반출 → ⑥ 완료 순서로 진행합니다.');
-  const me = demo;
-  const r = await api('fallen', { on: true, auto_clear_sec: 40 });     // 화면을 닫아도 40초 뒤엔 치워짐
-  if (demo !== me) { api('fallen', { on: false }); return; }
-  if (!r.ok) { stopDemo('시연 시작 실패: ' + (r.message || '')); return; }
-  demo.t0 = S.now;
-  demo.msg = '지게차 앞 2.6 m에 쓰러진 작업자 · 자세추정 감지 대기';
-  updateDemoBar();
+  addMsg('bot', '<b>[자동 시연 시작]</b> ① 상자 4개 분류 → ② YOLO 불량 검출(실험) → ③ 가지러 가는 길 돌발 보행자 → ④ 팔레트를 싣고 오는 길 쓰러진 작업자 → ⑤ 팔레트를 하나씩 모두 반출 → ⑥ 완료 순서로 진행합니다.');
+  demoSort();
 }
 function demoCam(name) {
   const b = document.querySelector(`#cam-tabs button[data-cam="${name}"]`);
@@ -1020,20 +1012,32 @@ function finishDemo() {
   stopDemo('자동 시연 완료!');
 }
 async function demoSort() {
-  const me = demo, inv = S.inventory;
+  const me = demo;
   me.busy = true;
-  me.step = 2;
-  me.targetDone = (inv.processed || 0) + 4;
-  me.msg = '상자 4개 추적 픽 분류 시작 중…';
-  updateDemoBar();
-  await api('fallen', { on: false });
-  if (demo !== me) return;
+  me.targetDone = (S.inventory.processed || 0) + 4;
   setViewTab('sort');
-  addMsg('bot', `<b>[시연 2단계]</b> 쓰러진 작업자: ${me.seenAt ? '감지함, 구조 완료' : '25초 안에 감지하지 못함'}. 로봇팔이 움직이는 상자 4개를 분류합니다.`);
   const r = await api('sort', { count: 4 });
   if (demo !== me) return;
   me.busy = false;
-  if (!r.ok) stopDemo('분류 시작 실패: ' + (r.message || ''));
+  if (!r.ok) stopDemo('시연 시작 실패: ' + (r.message || ''));
+}
+// 팔레트를 싣고 달리는 지게차 앞에 쓰러진 작업자 → 감지하면 5초 뒤 구조
+async function demoFall() {
+  const me = demo;
+  me.step = Math.max(me.step, 4);
+  me.fallAt = S.now;
+  addMsg('bot', '<b>[시연 4단계]</b> 팔레트를 싣고 오는 지게차 앞에 <b>쓰러진 작업자</b>가 나타났습니다. 자세추정으로 감지해 멈추는지 확인하세요.');
+  const r = await api('fallen', { on: true, auto_clear_sec: 40, distance: 3.3 });     // 화면을 닫아도 40초 뒤엔 치워짐
+  if (!r.ok) me.fallenDone = true;
+}
+function tickFall() {
+  if (!demo.fallAt || demo.fallenDone) return;
+  if (!demo.seenAt && (S.alerts || []).some((a) => a.type === 'PERSON_FALLEN' && a.t > demo.fallAt)) demo.seenAt = S.now;
+  if (demo.seenAt ? S.now - demo.seenAt > 5 : S.now - demo.fallAt > 25) {
+    demo.fallenDone = true;
+    addMsg('bot', demo.seenAt ? '쓰러진 작업자를 감지해 멈췄고, 구조가 끝나 다시 출발합니다.' : '쓰러진 작업자를 25초 안에 감지하지 못해 치웠습니다.');
+    api('fallen', { on: false });
+  }
 }
 async function demoFetch(color) {
   const me = demo, n = S.inventory.counts[COLORS.indexOf(color)];
@@ -1058,41 +1062,35 @@ async function tickDemo() {
   const inv = S.inventory;
   const f = S.fetch || {};
   const stage = f.stage || '';
+  tickFall();
   if (demo.step === 1) {
-    if (!demo.seenAt && (S.alerts || []).some((a) => a.type === 'PERSON_FALLEN' && a.t > demo.t0)) {
-      demo.seenAt = S.now;
-      demo.msg = '쓰러진 작업자 감지! 지게차 정지 · 5초 뒤 구조';
-      updateDemoBar();
-    }
-    if (demo.seenAt ? S.now - demo.seenAt > 5 : S.now - demo.t0 > 25) demoSort();
-  } else if (demo.step === 2) {
     const rem = Math.max(0, demo.targetDone - inv.processed);
     demo.msg = `로봇팔 분류 중 · 남은 상자 ${rem}개`;
     updateDemoBar();
     if (inv.sort_state === 'PAUSED' && !inv.reserved.some(Boolean)) { stopDemo('분류가 고장으로 멈춰 시연을 중단했습니다. 시뮬레이션을 다시 켜세요'); return; }
     if (inv.processed >= demo.targetDone && inv.sort_state !== 'RUNNING') {     // 지난 분류의 DONE을 이번 것으로 착각하지 않게 개수로 봄
       const me = demo;
-      me.step = 3;
+      me.step = 2;
       me.defectAt = S.now;
       me.msg = '찢어진 불량 상자 투입! YOLOv8n이 알아보는지 확인 중…';
       updateDemoBar();
       demoCam('vision');
-      addMsg('bot', '<b>[시연 3단계]</b> 정상 4개 분류 완료! <b>찢어진 불량 상자</b>를 투입합니다. 우측 비전 카메라에서 <b>YOLOv8n 검출(실험 기능)</b>을 확인하세요. 로봇팔은 분류를 마치고 쉬는 중입니다.');
+      addMsg('bot', '<b>[시연 2단계]</b> 정상 4개 분류 완료! <b>찢어진 불량 상자</b>를 투입합니다. 우측 비전 카메라에서 <b>YOLOv8n 검출(실험 기능)</b>을 확인하세요. 로봇팔은 분류를 마치고 쉬는 중입니다.');
       const r = await api('defect', { kind: 'tear' });
       if (demo === me && !r.ok) stopDemo('불량 상자 투입 실패: ' + (r.message || ''));
     }
-  } else if (demo.step === 3) {
+  } else if (demo.step === 2) {
     const elapsed = S.now - demo.defectAt;
     const d = S.defect || {};
     demo.msg = d.label ? `YOLO 불량 의심 검출 (${d.label}) · 불량함으로 이동 중` : '불량 상자 이동 중 · YOLO 검출 대기';
     updateDemoBar();
     if ((elapsed > 3 && d.phase === 'done') || elapsed >= 150) {
-      demo.step = 4;
+      demo.step = 3;
       demoCam('pose');
       setViewTab('map');
       addMsg('bot', `불량 상자: YOLO ${d.label ? `검출함(${esc(d.label)})` : '검출 못 함'} · ${d.in_bin ? '불량함 도착' : '불량함 도착 확인 안 됨'}. 이제 지게차가 팔레트를 하나씩 출고장으로 옮깁니다.`);
     }
-  } else if (!demo.color) {                              // 4·5단계: 나르는 중이 아니면 다음 팔레트
+  } else if (!demo.color) {                              // 3~5단계: 나르는 중이 아니면 다음 팔레트
     const next = demoNext(inv);
     if (!next) { finishDemo(); return; }
     if (!inv.outbound_free) { addMsg('bot', '출고장 빈 칸이 없어 남은 팔레트는 그대로 둡니다.'); finishDemo(); return; }
@@ -1100,11 +1098,14 @@ async function tickDemo() {
   } else if (f.job !== demo.job) {                       // 이번에 요청한 반출의 상태
     const nth = demo.done.length + demo.failed.length + 1;
     demo.msg = `${nth}번째 ${KO[demo.color]} 반출 · ${STAGE_KO[stage] || stage || '시작 중'} · 완료 ${demo.done.length}개`;
-    if (!demo.surprised && (stage === 'TO_OUTBOUND' || (stage === 'TO_ZONE' && S.speed > 0.3))) {
+    if (!demo.surprised && (stage === 'TO_ZONE' || stage === 'RETURN') && S.speed > 0.3) {
       demo.surprised = true;
       addMsg('bot', '주행 중인 지게차 앞으로 <b>돌발 보행자</b>를 투입했습니다. 자세추정 기반 감속·긴급정지를 확인하세요.');
       api('surprise');
     }
+    // 싣고 트인 통로를 달릴 때만 (3.3 m 앞이 분류 셀·출고장 칸과 겹치지 않는 자리)
+    if (!demo.fallAt && stage === 'TO_OUTBOUND' && S.speed > 0.3 && S.robot && S.robot[0] < -1.2 && S.robot[0] > -4.5) demoFall();
+    if (demo.fallAt && !demo.fallenDone) demo.msg = demo.seenAt ? '쓰러진 작업자 감지! 지게차 정지 · 5초 뒤 구조' : '지게차 앞에 쓰러진 작업자 · 자세추정 감지 대기';
     if (stage === 'CANCELED') { stopDemo('반출이 취소되어 시연을 종료했습니다'); return; }
     if (stage === 'DONE' || stage === 'FAILED') {
       (stage === 'DONE' ? demo.done : demo.failed).push(demo.color);
