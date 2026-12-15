@@ -651,8 +651,15 @@ class WebBridge(Node):
                 return '하단 출고장 통로'
             return '좌측 통로' if x < 0 else '우측 통로'
 
+        # 0) 멈추라는 말은 다른 핵심어("위험")보다 먼저. LLM을 기다리지 않고 바로 버튼을 안내
+        if '분류' not in text and re.search(r'멈춰|세워|정지(해|시켜)', text):
+            return dict(ok=True, answer='저는 지게차를 직접 멈출 수 없습니다. 급하면 화면 위 [비상정지]를 바로 누르세요.', error='',
+                        backend='copilot', latency=round(time.time() - t0, 2), tools=[], proposed='')
+        # "분류 안 하고 출고해줘", "분류하고 출고는 하지 마"는 복합 작업이 아님 → 지게차 에이전트가 답함
+        no_flow = re.search(r'분류(는|은|를)?(안|하지|말고|없이|빼고|취소|멈)|(반출|출고)(는|은|를|을)?(하지|안|말고|취소)|(옮기|가져오)지', text)
+
         # 1) 복합 워크플로우 편성 ("4개 분류하고 바로 출고해줘")
-        if ('분류' in text) and any(k in text for k in ('출고', '반출', '가져', '옮겨')):
+        if ('분류' in text) and not no_flow and any(k in text for k in ('출고', '반출', '가져', '옮겨')):
             m = re.search(r'(\d+)', q)
             n = max(1, min(12, int(m.group(1)))) if m else 4
             ans = (

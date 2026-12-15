@@ -55,6 +55,7 @@ class InterlockTest(unittest.TestCase):
 class FetchRuleTest(unittest.TestCase):
     def test_whole_pallet_of_one_color_is_allowed(self):
         for q, c in [('파란상자 전체 가져와줘', 'BLUE'), ('빨강 팔레트 반출해줘', 'RED'),
+                     ('분류 안 하고 파랑만 출고해줘', 'BLUE'), ('분류하지 말고 파랑 출고해줘', 'BLUE'),
                      ('노란 상자 전부 출고장으로 옮겨줘', 'YELLOW'), ('초록 팔레트 통째로 가져와', 'GREEN')]:
             self.assertEqual(fetch_rule(q, c), '', q)
 
@@ -64,6 +65,9 @@ class FetchRuleTest(unittest.TestCase):
                           ('노란 상자 두 개 빼줘', 'YELLOW', '수량'),
                           ('초록 반만 출고해', 'GREEN', '수량'),
                           ('전부 다 가져와', 'BLUE', '색을 정하지'),
+                          ('파랑 반출하지 마', 'BLUE', '하지 말라'), ('파랑은 옮기지 말아줘', 'BLUE', '하지 말라'),
+                          ('빨강은 안 가져와도 돼', 'RED', '하지 말라'), ('파랑 반출 취소해줘', 'BLUE', '하지 말라'),
+                          ('파랑 반출하면 안 돼', 'BLUE', '하지 말라'),
                           ('빨강 팔레트 반출해줘', 'BLUE', '다른 색')]:
             self.assertIn(why, fetch_rule(q, c), q)
 

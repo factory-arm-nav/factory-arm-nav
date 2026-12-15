@@ -48,6 +48,10 @@ FETCH = '/forklift/fetch_zone'
 COLORS = ['BLUE', 'RED', 'GREEN', 'YELLOW']          # Inventory·Interlock 순서
 # 수량 지정("3개만", "두 상자", "몇 개만", "반만")과 색 없는 전부("다", "모두")
 QUANTITY = re.compile(r'(\d+|한|두|세|네|다섯|여섯|몇)\s*(개|상자|박스)|반만|절반|일부')
+# 반출을 하지 말라는 말 ("파랑 반출하지 마", "옮기지 말고", "출고 취소해"). "분류하지 말고 파랑 출고해줘"는 반출 요청이라 안 걸림
+FETCH_NEG = re.compile(r'(반출|출고|옮기|가져오|가져가|빼)(은|는|을|를)?\s*(하)?지\s*(는\s*)?(마|말|않)|(반출|출고)\S*\s*취소'
+                       r'|(^|\s)안\s*(반출|출고|옮|가져|빼)|(반출|출고|옮기|가져오|가져가|빼)(하)?면\s*안\s*(돼|되|됩)(?!.*\?)')
+STOP_WORDS = re.compile(r'멈춰|세워|정지\s*(해|시켜)')
 ALL_WORDS = re.compile(r'전부|모두|모든|다\s*(반출|출고|옮|가져|빼)|싹')
 COLOR_KR = {'BLUE': '파랑', 'RED': '빨강', 'GREEN': '초록', 'YELLOW': '노랑'}
 # 질문에 나올 수 있는 색 말 ("노란 상자"처럼 활용된 말 포함)
@@ -63,6 +67,8 @@ ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.ST
 
 def fetch_rule(question, color):
     """반출 요청이 D-105(색 하나, 팔레트 전체)에 맞는지. 어긋나면 이유, 맞으면 ''."""
+    if FETCH_NEG.search(question):
+        return '반출하지 말라는(또는 취소하라는) 말 — 제안하지 않음'
     said = {COLOR_WORDS[k] for k in COLOR_WORDS if k in question}
     if len(said) > 1:
         return f'색이 {len(said)}개({", ".join(COLOR_KR[c] for c in COLORS if c in said)}) — 한 번에 한 색만 반출함'
@@ -500,7 +506,11 @@ class ForkliftAgent(Node):
     def rules_answer(self, q, out):
         color = next((COLOR_WORDS[k] for k in COLOR_WORDS if k in q), None)
         has = lambda *ws: any(w in q for w in ws)  # noqa: E731
-        if color and has('반출', '옮겨', '가져', '빼') and not has('기록', '몇 번', '얼마'):
+        if FETCH_NEG.search(q):
+            return ('알겠습니다. 반출을 제안하지 않았습니다. 이미 진행 중인 반출을 멈추려면 관제 화면의 [반출 취소]를 누르세요.')
+        if STOP_WORDS.search(q):
+            return '저는 지게차를 직접 멈출 수 없습니다. 급하면 관제 화면의 [비상정지]를 바로 누르세요.'
+        if color and has('반출', '출고해', '출고 해', '옮겨', '가져', '빼') and not has('기록', '몇 번', '얼마'):
             r = self.run_tool('propose_fetch', {'color': color, 'reason': f'질문: {q}'}, out)
             if r['제안'] == '안 됨':
                 why = r['이유'] if isinstance(r['이유'], str) else ', '.join(r['이유'])
