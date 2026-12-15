@@ -18,6 +18,7 @@
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -544,6 +545,107 @@ class WebBridge(Node):
             time.sleep(0.02)
         return fut.result(), None
 
+    def copilot_answer(self, q):
+        """안전관제 + 작업자 업무 보조 AI 코파일럿 (복합 워크플로우·업무 추천·위험구역 진단·인수인계서)."""
+        t0 = time.time()
+        text = q.replace(' ', '')
+        snap = self.snapshot()
+        inv = snap.get('inventory') or {}
+        counts = inv.get('counts') or [0, 0, 0, 0]
+        outbound_free = int(inv.get('outbound_free', 4))
+        alerts = snap.get('alerts') or []
+        nm = snap.get('near_miss') or []
+        hist = snap.get('fetch_hist') or []
+        ko_map = {'BLUE': '파랑', 'RED': '빨강', 'GREEN': '초록', 'YELLOW': '노랑'}
+
+        def zone_name(x, y):
+            if abs(x) <= 2.2 and abs(y) <= 2.2:
+                return '중앙 분류 셀 주변'
+            if -3.2 <= y <= -0.8:
+                return '중앙 횡단보도 구역'
+            if y < -3.2:
+                return '하단 출고장 통로'
+            return '좌측 통로' if x < 0 else '우측 통로'
+
+        # 1) 복합 워크플로우 편성 ("4개 분류하고 바로 출고해줘")
+        if ('분류' in text) and any(k in text for k in ('출고', '반출', '가져', '옮겨')):
+            m = re.search(r'(\d+)', q)
+            n = max(1, min(12, int(m.group(1)))) if m else 4
+            ans = (
+                f"[AI 작업 계획 수립]\n"
+                f"1단계: UR10e 분류 셀에서 상자 {n}개를 무정지 추적 픽으로 분류합니다 (불량 상자는 YOLOv8n 자동 배출).\n"
+                f"2단계: 분류 완료 즉시 가장 많이 쌓인 색 팔레트를 선택해 출고장으로 자동 반출합니다.\n"
+                f"아래 [복합 작업 승인]을 누르시면 1→2단계를 연속 실행합니다."
+            )
+            return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
+                        tools=['analyze_inventory', 'plan_workflow'], proposed=f'WORKFLOW:SORT_FETCH:{n}')
+
+        # 2) 작업자 다음 작업 추천 ("지금 뭐부터 하면 돼?", "추천해줘")
+        if any(k in text for k in ('뭐부터', '할일', '추천', '다음작업', '뭐할까', '뭘해야')):
+            if snap.get('e_stop'):
+                ans = "[AI 업무 추천] 현재 비상정지가 켜져 있습니다. 현장 안전을 확인한 뒤 상단 [비상정지]를 해제해 주세요."
+                return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
+                            tools=['get_safety_state'], proposed='')
+            best_i = max(range(4), key=lambda i: counts[i])
+            best_c, best_n = COLORS[best_i], counts[best_i]
+            if best_n > 0 and outbound_free > 0:
+                ans = (
+                    f"[AI 업무 추천]\n"
+                    f"현재 {ko_map[best_c]} 팔레트에 {best_n}/8개가 가장 많이 적재되어 있고, 출고장 빈 칸은 {outbound_free}칸입니다.\n"
+                    f"→ {ko_map[best_c]} 팔레트를 먼저 출고하면 분류 셀 병목 없이 연속 작업이 가능합니다."
+                )
+                return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
+                            tools=['get_sorting_status', 'recommend_next_action'], proposed=f'FETCH:{best_c}')
+            ans = (
+                f"[AI 업무 추천]\n"
+                f"현재 팔레트 재고가 비어 있습니다 (총 {sum(counts)}개). 상자 4개 분류를 먼저 시작하는 것을 권장합니다."
+            )
+            return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
+                        tools=['get_sorting_status', 'recommend_next_action'], proposed='SORT:4')
+
+        # 3) 위험 구역 AI 자동 진단 & 안전 컨설팅 ("어느 구역이 제일 위험해?", "안전 점검")
+        if any(k in text for k in ('위험', '안전점검', '안전진단', '히트맵', '불량률', '아차사고')):
+            z_counts = {}
+            for pt in nm:
+                zn = zone_name(float(pt.get('x', 0)), float(pt.get('y', 0)))
+                z_counts[zn] = z_counts.get(zn, 0) + 1
+            top_zone = max(z_counts.items(), key=lambda kv: kv[1]) if z_counts else ('중앙 횡단보도 구역', 0)
+            fallen_n = sum(1 for a in alerts if a.get('type') == 'PERSON_FALLEN')
+            blind_n = sum(1 for a in alerts if a.get('type') == 'PERSON_BLIND')
+            cell_n = sum(1 for a in alerts if a.get('type') == 'CELL_INTRUSION')
+            defect_n = sum(1 for a in alerts if a.get('type') == 'CARTON_DEFECT')
+            proc_n = int(inv.get('processed', 0))
+            rate = (100.0 * defect_n / max(1, proc_n + defect_n)) if defect_n else 0.0
+            ans = (
+                f"[AI 안전·품질 진단 리포트]\n"
+                f"• 최다 위험 구역: {top_zone[0]} (아차사고 {top_zone[1]}건 누적)\n"
+                f"• 안전 경보 내역: 쓰러짐 {fallen_n}건 · 등 돌림 {blind_n}건 · 셀 침입 {cell_n}건\n"
+                f"• 품질 불량 선별: 불량 배출 {defect_n}건 (추정 불량률 {rate:.1f}%)\n"
+                f"• 권고 조치: {top_zone[0]} 서행 구역 유지 및 보행자 경광등 점검을 권장합니다."
+            )
+            return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
+                        tools=['analyze_nearmiss_heatmap', 'audit_defect_rate'], proposed='VIEW:HEATMAP')
+
+        # 4) 교대 인수인계서 자동 작성 ("인수인계서 써줘", "오늘 작업 정리")
+        if any(k in text for k in ('인수인계', '작업정리', '교대', '오늘요약', '근무정리')):
+            up_min = max(1, int((time.time() - self.started_at) / 60))
+            done_fetch = sum(1 for h in hist if h.get('result') == 'DONE')
+            defect_n = sum(1 for a in alerts if a.get('type') == 'CARTON_DEFECT')
+            kpi = snap.get('kpi') or {}
+            inv_str = ', '.join(f'{ko_map[c]} {counts[i]}/8' for i, c in enumerate(COLORS))
+            ans = (
+                f"[교대 인수인계서 · 가동 {up_min}분]\n"
+                f"1. 분류 실적: 정상 {inv.get('processed', 0)}개 완료 · YOLO 불량 배출 {defect_n}건 · 벨트 정지 {inv.get('conveyor_stops', 0)}회\n"
+                f"2. 현재 재고: {inv_str} (출고장 빈 칸 {outbound_free}/4)\n"
+                f"3. 지게차 반출: 완료 {done_fetch}회 / 전체 {len(hist)}회\n"
+                f"4. 안전 요약: 긴급정지 {kpi.get('stop', 0)}회 · 감속경보 {kpi.get('warn', 0)}회 · 비상정지 {'켜짐' if snap.get('e_stop') else '해제'}\n"
+                f"5. 다음 교대 주의: 히트맵 위험 구역 확인 및 6/8 이상 적재 팔레트 우선 반출 권장."
+            )
+            return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
+                        tools=['get_sorting_status', 'get_fetch_history', 'generate_handover'], proposed='OPEN:BRIEFING')
+
+        return None
+
     def command(self, name, body):
         if name == 'sort':
             n = int(body.get('count', 4))
@@ -606,6 +708,9 @@ class WebBridge(Node):
             q = str(body.get('question', '')).strip()
             if not q:
                 return dict(ok=False, message='질문이 비어 있음')
+            cop = self.copilot_answer(q)
+            if cop is not None:
+                return cop
             r, err = self.call(self.cli_agent, AskAgent.Request(question=q), timeout=90.0)
             if err:
                 return dict(ok=False, message=err)

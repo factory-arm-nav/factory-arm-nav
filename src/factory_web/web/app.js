@@ -116,6 +116,7 @@ function render() {
   renderAlerts();
   renderReports();
   tickDemo();
+  tickCopilotFlow();
   if (view === 'sort') renderSortStats(inv);
   if (S.map && S.map.v !== mapV) loadMap();
 }
@@ -816,22 +817,104 @@ function addMsg(who, html) {
   return d;
 }
 
+let copilotFlow = null;
+let lastProactiveAlertT = 0;
+
+function tickCopilotFlow() {
+  if (!S) return;
+  // 1) 복합 작업(분류 → 자동 출고) 감시
+  if (copilotFlow && S.inventory) {
+    const inv = S.inventory;
+    if (inv.sort_state === 'DONE' || (inv.processed >= copilotFlow.targetDone && inv.sort_state !== 'RUNNING')) {
+      let best = 'BLUE', bestN = inv.counts[0] || 0;
+      COLORS.forEach((c, i) => { if ((inv.counts[i] || 0) > bestN) { best = c; bestN = inv.counts[i]; } });
+      copilotFlow = null;
+      if (bestN > 0) {
+        addMsg('bot', `<b>[코파일럿 2단계 실행]</b> 분류 완료! 최다 적재 <b>${KO[best]} 팔레트(${bestN}개)</b> 자동 반출을 시작합니다.`);
+        setViewTab('map');
+        api('fetch', { color: best });
+      }
+    }
+  }
+  // 2) 능동형 이상 감지 액션 카드 (쓰러짐·셀 침입·불량 상자)
+  const al = S.alert;
+  if (al && al.t > lastProactiveAlertT && ['PERSON_FALLEN', 'CELL_INTRUSION', 'CARTON_DEFECT'].includes(al.type)) {
+    lastProactiveAlertT = al.t;
+    let title = '', desc = '';
+    if (al.type === 'PERSON_FALLEN') {
+      title = '🚨 [AI 긴급 대응] 쓰러진 작업자 감지';
+      desc = '지게차 즉시 정지 완료. 현장 스냅샷을 확인하고 필요 시 비상정지를 유지하세요.';
+    } else if (al.type === 'CELL_INTRUSION') {
+      title = '⚠️ [AI 셀 보호] UR10e 구역 작업자 침입';
+      desc = '분류 셀 자동 일시정지 완료. 작업자 이탈 확인 후 재개하세요.';
+    } else {
+      title = '📦 [AI 품질 알림] 불량 상자 수거함 자동 배출';
+      desc = `${al.summary || '불량 검출'} · 컨베이어 투입부 점검을 권장합니다.`;
+    }
+    let html = `<b>${title}</b><br>${esc(desc)}<div class="approve">`;
+    if (al.snap) html += `<button class="btn primary sm" data-snap="${esc(al.snap)}">현장 사진 보기</button>`;
+    if (al.type === 'PERSON_FALLEN') html += `<button class="btn ghost sm" data-estop="1">비상정지 유지</button>`;
+    html += `</div>`;
+    const card = addMsg('bot', html);
+    const sb = card.querySelector('[data-snap]');
+    if (sb) sb.onclick = () => {
+      $('snap-title').textContent = title;
+      $('snap-sub').textContent = `${hms(al.t)} · ${al.summary || ''}`;
+      $('snap-img').src = `/snap/${sb.dataset.snap}.jpg`;
+      $('snap-modal').hidden = false;
+    };
+    const eb = card.querySelector('[data-estop]');
+    if (eb) eb.onclick = () => run(eb, 'estop', { on: true });
+  }
+}
+
 async function ask(q) {
   addMsg('me', esc(q));
   const wait = addMsg('bot', '<span class="typing"><i></i><i></i><i></i></span>');
   const r = await api('ask', { question: q });
   if (!r.ok && !r.answer) { wait.innerHTML = esc(r.message || r.error || '실패'); return; }
-  let html = esc(r.answer || r.error);
-  html += `<span class="meta">${r.backend === 'claude' ? 'Claude' : '규칙 기반'} · ${r.latency != null ? Number(r.latency).toFixed(1) : '-'}s${r.tools && r.tools.length ? ' · ' + esc(r.tools.join(', ')) : ''}</span>`;
-  const m = /^FETCH:(\w+)$/.exec(r.proposed || '');
-  if (m) html += `<div class="approve"><button class="btn primary sm" data-ok="${m[1]}">${KO[m[1]] || m[1]} 반출 승인</button><button class="btn ghost sm" data-no>거절</button></div>`;
+  let html = esc(r.answer || r.error).replace(/\n/g, '<br>');
+  const bLabel = r.backend === 'claude' ? 'Claude' : (r.backend === 'copilot' ? 'AI 코파일럿' : '규칙 기반');
+  html += `<span class="meta">${bLabel} · ${r.latency != null ? Number(r.latency).toFixed(1) : '-'}s${r.tools && r.tools.length ? ' · ' + esc(r.tools.join(', ')) : ''}</span>`;
+  const prop = r.proposed || '';
+  const mFetch = /^FETCH:(\w+)$/.exec(prop);
+  const mSort = /^SORT:(\d+)$/.exec(prop);
+  const mFlow = /^WORKFLOW:SORT_FETCH:(\d+)$/.exec(prop);
+  if (mFetch) {
+    html += `<div class="approve"><button class="btn primary sm" data-ok="${mFetch[1]}">${KO[mFetch[1]] || mFetch[1]} 반출 승인</button><button class="btn ghost sm" data-no>거절</button></div>`;
+  } else if (mSort) {
+    html += `<div class="approve"><button class="btn primary sm" data-sort="${mSort[1]}">상자 ${mSort[1]}개 분류 시작</button><button class="btn ghost sm" data-no>취소</button></div>`;
+  } else if (mFlow) {
+    html += `<div class="approve"><button class="btn primary sm" data-flow="${mFlow[1]}">복합 작업 승인 (${mFlow[1]}개 분류→자동 출고)</button><button class="btn ghost sm" data-no>취소</button></div>`;
+  } else if (prop === 'VIEW:HEATMAP') {
+    html += `<div class="approve"><button class="btn primary sm" data-heat="1">아차사고 히트맵 보기</button></div>`;
+  } else if (prop === 'OPEN:BRIEFING') {
+    html += `<div class="approve"><button class="btn primary sm" data-brief="1">운영 브리핑 카드 열기</button></div>`;
+  }
   wait.innerHTML = html;
   $('chat').scrollTop = 1e9;
+  const no = wait.querySelector('[data-no]');
+  if (no) no.onclick = () => { wait.querySelector('.approve').textContent = '취소함'; };
   const ok = wait.querySelector('[data-ok]');
-  if (ok) {
-    ok.onclick = async () => { const res = await run(ok, 'fetch', { color: ok.dataset.ok }); wait.querySelector('.approve').textContent = res.ok ? '승인함 ✓' : '반출 실패'; };
-    wait.querySelector('[data-no]').onclick = () => { wait.querySelector('.approve').textContent = '거절함'; };
-  }
+  if (ok) ok.onclick = async () => { const res = await run(ok, 'fetch', { color: ok.dataset.ok }); wait.querySelector('.approve').textContent = res.ok ? '승인함 ✓' : '반출 실패'; };
+  const so = wait.querySelector('[data-sort]');
+  if (so) so.onclick = async () => { setViewTab('sort'); const res = await run(so, 'sort', { count: Number(so.dataset.sort) }); wait.querySelector('.approve').textContent = res.ok ? '분류 시작 ✓' : '시작 실패'; };
+  const fl = wait.querySelector('[data-flow]');
+  if (fl) fl.onclick = async () => {
+    const n = Number(fl.dataset.flow);
+    setViewTab('sort');
+    const res = await run(fl, 'sort', { count: n });
+    if (res.ok) {
+      copilotFlow = { targetDone: ((S && S.inventory && S.inventory.processed) || 0) + n };
+      wait.querySelector('.approve').textContent = '복합 작업 실행 중 (1단계 분류) ✓';
+    } else {
+      wait.querySelector('.approve').textContent = '시작 실패';
+    }
+  };
+  const hb = wait.querySelector('[data-heat]');
+  if (hb) hb.onclick = () => { setViewTab('map'); document.querySelector('#map-mode button[data-mode="map"]').click(); heatOn = true; $('heat-btn').textContent = '히트맵 ON'; };
+  const bb = wait.querySelector('[data-brief]');
+  if (bb) bb.onclick = () => $('brief-btn').click();
 }
 $('ask').onsubmit = (e) => {
   e.preventDefault();
