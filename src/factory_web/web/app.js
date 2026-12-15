@@ -901,10 +901,10 @@ async function startDemo() {
   const inv = S.inventory;
   const f = S.fetch, busy = f && f.stage && !END.has(f.stage);
   if (busy) { toast('진행 중인 반출이 끝난 뒤 시작하세요', true); return; }
-  demo = { step: 1, msg: '상자 4개 추적 픽 분류 시작 중…', targetDone: (inv.processed || 0) + 4, surprised: false, fallenDone: false, fetchColor: 'BLUE', startedAt: Date.now() };
+  demo = { step: 1, msg: '상자 4개 추적 픽 분류 시작 중…', targetDone: (inv.processed || 0) + 4, defectAt: 0, surprised: false, fallenDone: false, fetchColor: 'BLUE', startedAt: Date.now() };
   updateDemoBar();
   setViewTab('sort');
-  addMsg('bot', '<b>[자동 시연 시작]</b> ① 상자 4개 분류 → ② 팔레트 반출 → ③ 돌발 보행자 긴급제동 → ④ 복귀 중 쓰러진 작업자 감지 → ⑤ 완료 순서로 진행합니다.');
+  addMsg('bot', '<b>[자동 시연 시작]</b> ① 상자 4개 분류 → ② YOLO 불량 상자 선별 → ③ 팔레트 반출 → ④ 돌발 보행자 긴급제동 → ⑤ 복귀 중 쓰러진 작업자 감지 → ⑥ 완료 순서로 진행합니다.');
   const r = await api('sort', { count: 4 });
   if (!r.ok) { stopDemo('시연 시작 실패: ' + (r.message || '')); return; }
   demo.msg = '로봇팔이 움직이는 상자 4개를 추적 픽으로 분류 중…';
@@ -920,62 +920,77 @@ async function tickDemo() {
     demo.msg = `분류 진행 중 (${inv.processed}/${inv.target}) · 남은 상자 ${rem}개`;
     updateDemoBar();
     if (inv.sort_state === 'DONE' || (inv.processed >= demo.targetDone && inv.sort_state !== 'RUNNING')) {
-      // 가장 많이 쌓인 색(파랑 우선) 선택
+      demo.step = 2;
+      demo.defectAt = Date.now();
+      demo.msg = '찢어진 불량 상자 투입! YOLOv8n 검출 → 수거함 자동 배출 확인 중…';
+      updateDemoBar();
+      const visBtn = document.querySelector('#cam-tabs button[data-cam="vision"]');
+      if (visBtn) visBtn.click();
+      addMsg('bot', '<b>[시연 2단계]</b> 정상 4개 분류 완료! <b>찢어진 불량 상자</b>를 투입합니다. 우측 비전 카메라에서 <b>YOLOv8n 불량 검출</b> 후 로봇팔이 집지 않고 수거함으로 자동 배출하는 장면을 확인하세요.');
+      api('defect', { kind: 'tear' });
+    }
+  } else if (demo.step === 2 && inv) {
+    const elapsed = (Date.now() - demo.defectAt) / 1000;
+    demo.msg = `YOLO 불량 상자 선별·수거함 배출 시연 중… (${Math.max(0, Math.ceil(11 - elapsed))}초 뒤 반출)`;
+    updateDemoBar();
+    if (elapsed >= 11) {
       let best = 'BLUE', bestN = inv.counts[0] || 0;
       COLORS.forEach((c, i) => { if ((inv.counts[i] || 0) > bestN) { best = c; bestN = inv.counts[i]; } });
       if (bestN <= 0) { stopDemo('반출할 상자가 없어 시연을 종료합니다'); return; }
       demo.fetchColor = best;
-      demo.step = 2;
-      demo.msg = `분류 완료! ${KO[best]} 팔레트(${bestN}개) 반출 요청 중…`;
+      demo.step = 3;
+      demo.msg = `불량 선별 완료! ${KO[best]} 팔레트(${bestN}개) 반출 요청 중…`;
       updateDemoBar();
+      const poseBtn = document.querySelector('#cam-tabs button[data-cam="pose"]');
+      if (poseBtn) poseBtn.click();
       setViewTab('map');
-      addMsg('bot', `<b>[시연 2단계]</b> 분류 완료! <b>${KO[best]} 팔레트(${bestN}개)</b>를 출고장으로 반출합니다.`);
+      addMsg('bot', `<b>[시연 3단계]</b> 불량 상자 배출 완료! <b>${KO[best]} 팔레트(${bestN}개)</b>를 출고장으로 반출합니다.`);
       const r = await api('fetch', { color: best });
       if (!r.ok) { stopDemo('반출 시작 실패: ' + (r.message || '')); return; }
       demo.msg = `${KO[best]} 팔레트 반출 진행 중 (${STAGE_KO[stage] || '이동'})`;
       updateDemoBar();
     }
-  } else if (demo.step === 2) {
+  } else if (demo.step === 3) {
     demo.msg = `${KO[demo.fetchColor]} 반출 · ${STAGE_KO[stage] || stage || '시작 중'}`;
     updateDemoBar();
     if (!demo.surprised && (stage === 'TO_OUTBOUND' || (stage === 'TO_ZONE' && S.speed > 0.3))) {
       demo.surprised = true;
-      demo.step = 3;
+      demo.step = 4;
       demo.msg = '주행 중 돌발 보행자 투입! 긴급제동 · 사건 보고서 확인 중…';
       updateDemoBar();
-      addMsg('bot', '<b>[시연 3단계]</b> 주행 중인 지게차 앞으로 <b>돌발 보행자</b>를 투입했습니다. 자세추정 기반 감속·긴급정지를 확인하세요.');
+      addMsg('bot', '<b>[시연 4단계]</b> 주행 중인 지게차 앞으로 <b>돌발 보행자</b>를 투입했습니다. 자세추정 기반 감속·긴급정지를 확인하세요.');
       api('surprise');
     } else if (stage === 'DONE') {
-      demo.step = 4;
+      demo.step = 6;
       updateDemoBar();
-      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 반출 → 출고까지 전 과정을 완료했습니다! 상단 [브리핑] 버튼으로 결과를 확인하세요.');
+      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 불량 선별 → 반출까지 전 과정을 완료했습니다! 상단 [브리핑] 버튼으로 결과를 확인하세요.');
       stopDemo('자동 시연 완료!');
     }
-  } else if (demo.step === 3) {
+  } else if (demo.step === 4) {
     demo.msg = `① 돌발 보행자 대응 · 현재 단계: ${STAGE_KO[stage] || stage}`;
     updateDemoBar();
     if (!demo.fallenDone && stage === 'RETURN' && S.speed > 0.15) {
       demo.fallenDone = true;
-      demo.step = 4;
+      demo.step = 5;
       demo.msg = '② 복귀 경로에 쓰러진 작업자 배치! 자세추정 정지 · 8초 뒤 자동 구조…';
       updateDemoBar();
-      addMsg('bot', '<b>[시연 4단계]</b> 지게차 복귀 경로 앞 2.6 m에 <b>쓰러진 작업자</b>를 배치했습니다. <code>PERSON_FALLEN</code> 긴급정지 후 8초 뒤 자동 구조됩니다.');
+      addMsg('bot', '<b>[시연 5단계]</b> 지게차 복귀 경로 앞 2.6 m에 <b>쓰러진 작업자</b>를 배치했습니다. <code>PERSON_FALLEN</code> 긴급정지 후 8초 뒤 자동 구조됩니다.');
       api('fallen', { on: true, auto_clear_sec: 8 });
     } else if (stage === 'DONE') {
-      demo.step = 5;
+      demo.step = 6;
       updateDemoBar();
-      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 반출 → 돌발 보행자 긴급제동 → 복귀까지 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
+      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 불량 선별 → 반출 → 돌발 보행자 긴급제동 → 복귀까지 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
       stopDemo('자동 시연 완료!');
     } else if (stage === 'FAILED' || stage === 'CANCELED') {
       stopDemo('반출 중단으로 시연을 종료했습니다');
     }
-  } else if (demo.step === 4) {
+  } else if (demo.step === 5) {
     demo.msg = `② 쓰러진 작업자 대응 중 · ${STAGE_KO[stage] || stage}`;
     updateDemoBar();
     if (stage === 'DONE') {
-      demo.step = 5;
+      demo.step = 6;
       updateDemoBar();
-      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 반출 → ① 돌발 보행자 → ② 복귀 중 쓰러진 작업자 감지 → 복귀까지 전 과정을 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
+      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → YOLO 불량 선별 → 반출 → ① 돌발 보행자 → ② 복귀 중 쓰러진 작업자 감지 → 복귀까지 전 과정을 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
       stopDemo('자동 시연 완료!');
     } else if (stage === 'FAILED' || stage === 'CANCELED') {
       api('fallen', { on: false });
@@ -1092,6 +1107,16 @@ $('sort-start').onclick = () => run($('sort-start'), 'sort', { count: Number($('
 $('sort-stop').onclick = () => run($('sort-stop'), 'sort_stop');
 $('cancel').onclick = () => { if (confirm('진행 중인 반출을 취소할까요?')) run($('cancel'), 'cancel'); };
 $('surprise').onclick = () => run($('surprise'), 'surprise');
+const DEFECT_CYCLE = ['tear', 'dent', 'size_out_of_spec'];
+let defectIdx = 0;
+$('defect-btn').onclick = () => {
+  const kind = DEFECT_CYCLE[defectIdx % DEFECT_CYCLE.length];
+  defectIdx += 1;
+  const visBtn = document.querySelector('#cam-tabs button[data-cam="vision"]');
+  if (visBtn) visBtn.click();
+  setViewTab('sort');
+  run($('defect-btn'), 'defect', { kind });
+};
 $('fallen').onclick = () => run($('fallen'), 'fallen', {});
 document.querySelectorAll('.step-btn').forEach((b) => b.onclick = () => {
   const n = $('sort-n');

@@ -40,7 +40,7 @@ from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool, Empty, String
+from std_msgs.msg import Bool, Empty, Float64, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
@@ -101,16 +101,21 @@ class WebBridge(Node):
         n.create_subscription(Path, '/plan', self.on_path, 10)
         n.create_subscription(PoseArray, '/people/poses', self.on_people, 10)
         n.create_subscription(Image, '/safety/pose_image', lambda m: self.on_image('pose', m), qos_profile_sensor_data)
-        n.create_subscription(Image, '/vision/debug_image', lambda m: self.on_image('vision', m), qos_profile_sensor_data)
+        n.create_subscription(Image, '/vision/debug_image', self.on_vision_fallback, qos_profile_sensor_data)
+        n.create_subscription(Image, '/vision/defect_debug', self.on_defect_debug, qos_profile_sensor_data)
+        n.create_subscription(String, '/sort_manager/reject_event', self.on_reject_event, 10)
         n.create_subscription(Image, '/cell_cam/image_raw', lambda m: self.on_image('cell', m), qos_profile_sensor_data)
         n.create_subscription(Image, '/factory_cam/image_raw', lambda m: self.on_image('factory', m), qos_profile_sensor_data)
 
         self.estop_pub = n.create_publisher(Bool, '/e_stop', LATCHED)
         self.surprise_pub = n.create_publisher(Empty, '/people/surprise', 10)
+        self.belt_pub = n.create_publisher(Float64, '/conveyor/cmd_vel', 10)
         self.init_pub = n.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.restart_proc = None                         # 시뮬 다시 시작 중인 factory.sh
         self.fallen_active = False
         self.fallen_timer = None
+        self.defect_seq = 0
+        self.last_defect_cam_t = 0.0
         self.tf_stamp = None                             # 마지막 TF 시각 = 시뮬레이션 시각 (/clock을 받지 않으므로)
         self.cli_start = n.create_client(StartSorting, '/sort_manager/start')
         self.cli_stop = n.create_client(Trigger, '/sort_manager/stop')
@@ -404,6 +409,118 @@ class WebBridge(Node):
         return dict(ok=True, fallen=True, message=f'지게차 앞 2.6 m에 쓰러진 작업자 배치'
                     + (f' ({int(auto_clear_sec)}초 뒤 자동 구조)' if auto_clear_sec else ''))
 
+    def on_defect_debug(self, m):
+        self.last_defect_cam_t = time.time()
+        self.on_image('vision', m)
+
+    def on_vision_fallback(self, m):
+        if time.time() - self.last_defect_cam_t > 2.0:
+            self.on_image('vision', m)
+
+    def on_reject_event(self, m):
+        data = self.loads(m.data)
+        if not isinstance(data, dict):
+            return
+        lbl = str(data.get('label', 'defect'))
+        lbl_ko = {'tear': '찢어진 상자(tear)', 'dent': '찌그러진 상자(dent)',
+                  'size_out_of_spec': '규격 외 상자(size)'}.get(lbl, lbl)
+        score = data.get('score')
+        pct = f' {float(score)*100:.0f}%' if score is not None else ''
+        now = time.time()
+        snap_id = None
+        item = self.jpeg.get('vision') or self.jpeg.get('cell')
+        if item is not None:
+            with self.lock:
+                self.snap_seq += 1
+                snap_id = f's{self.snap_seq}'
+                self.snapshots[snap_id] = item[0]
+                if len(self.snapshots) > 30:
+                    self.snapshots.pop(next(iter(self.snapshots)), None)
+        ev = dict(level=1, type='CARTON_DEFECT', dist=None,
+                  summary=f'[YOLO 불량 검출] {lbl_ko}{pct} — 로봇팔 미파지 · 수거함 배출',
+                  t=now, snap=snap_id)
+        with self.lock:
+            self.state['alert'] = ev
+            self.state['alerts'] = ([ev] + self.state['alerts'])[:40]
+            self.state['kpi']['warn'] += 1
+
+    def spawn_defect(self, kind='tear'):
+        """컨베이어 상류에 3D 불량 상자(tear/dent/size_out_of_spec)를 스폰해 YOLO 검출·수거함 배출 시연."""
+        kind = kind if kind in ('tear', 'dent', 'size_out_of_spec') else 'tear'
+        self.defect_seq += 1
+        name = f'defect_{kind}_{self.defect_seq}'
+        colors = [
+            ('0.04 0.12 0.85 1', '파랑'),
+            ('0.85 0.06 0.06 1', '빨강'),
+            ('0.06 0.68 0.14 1', '초록'),
+            ('0.90 0.78 0.04 1', '노랑'),
+        ]
+        rgba, color_ko = colors[(self.defect_seq - 1) % len(colors)]
+        if kind == 'size_out_of_spec':
+            sx, sy, sz = 0.29, 0.19, 0.13
+            extra = (
+                '<visual name="strap1"><pose>-0.06 0 0.002 0 0 0</pose>'
+                '<geometry><box><size>0.024 0.194 0.132</size></box></geometry>'
+                '<material><ambient>0.44 0.30 0.19 1</ambient><diffuse>0.44 0.30 0.19 1</diffuse></material></visual>'
+                '<visual name="strap2"><pose>0.06 0 0.002 0 0 0</pose>'
+                '<geometry><box><size>0.024 0.194 0.132</size></box></geometry>'
+                '<material><ambient>0.44 0.30 0.19 1</ambient><diffuse>0.44 0.30 0.19 1</diffuse></material></visual>'
+            )
+        elif kind == 'dent':
+            sx, sy, sz = 0.20, 0.13, 0.12
+            extra = (
+                '<visual name="dent_crease"><pose>0.02 0.01 0.062 0 0 0.55</pose>'
+                '<geometry><box><size>0.14 0.028 0.012</size></box></geometry>'
+                '<material><ambient>0.10 0.11 0.13 1</ambient><diffuse>0.10 0.11 0.13 1</diffuse></material></visual>'
+                '<visual name="dent_corner"><pose>0.065 0.035 0.056 0.25 -0.25 0.4</pose>'
+                '<geometry><box><size>0.075 0.065 0.022</size></box></geometry>'
+                '<material><ambient>0.14 0.15 0.18 1</ambient><diffuse>0.14 0.15 0.18 1</diffuse></material></visual>'
+            )
+        else:  # tear
+            sx, sy, sz = 0.20, 0.13, 0.12
+            extra = (
+                '<visual name="tear_kraft"><pose>0 0 0.062 0 0 0.12</pose>'
+                '<geometry><box><size>0.165 0.052 0.010</size></box></geometry>'
+                '<material><ambient>0.46 0.28 0.17 1</ambient><diffuse>0.46 0.28 0.17 1</diffuse></material></visual>'
+                '<visual name="tear_cavity"><pose>0 0 0.064 0 0 0.12</pose>'
+                '<geometry><box><size>0.135 0.024 0.010</size></box></geometry>'
+                '<material><ambient>0.13 0.09 0.07 1</ambient><diffuse>0.13 0.09 0.07 1</diffuse></material></visual>'
+                '<visual name="tear_flap"><pose>0.035 -0.042 0.069 -0.25 0.12 0.35</pose>'
+                '<geometry><box><size>0.075 0.042 0.008</size></box></geometry>'
+                '<material><ambient>0.56 0.36 0.22 1</ambient><diffuse>0.56 0.36 0.22 1</diffuse></material></visual>'
+            )
+        sdf_path = f'/tmp/{name}.sdf'
+        with open(sdf_path, 'w') as f:
+            f.write(
+                f'<?xml version="1.0"?><sdf version="1.9"><model name="{name}">'
+                f'<pose>0.75 0.72 0.615 0 0 1.50</pose><link name="carton">'
+                f'<inertial><mass>1.0</mass><inertia><ixx>0.003</ixx><iyy>0.005</iyy><izz>0.005</izz></inertia></inertial>'
+                f'<collision name="c"><geometry><box><size>{sx} {sy} {sz}</size></box></geometry></collision>'
+                f'<visual name="v"><geometry><box><size>{sx} {sy} {sz}</size></box></geometry>'
+                f'<material><ambient>{rgba}</ambient><diffuse>{rgba}</diffuse></material></visual>'
+                f'{extra}</link></model></sdf>'
+            )
+        r = subprocess.run(['gz', 'service', '-s', '/world/factory/create', '--reqtype', 'gz.msgs.EntityFactory',
+                            '--reptype', 'gz.msgs.Boolean', '--timeout', '3000',
+                            '--req', f'sdf_filename: "{sdf_path}" name: "{name}"'],
+                           capture_output=True, text=True, check=False)
+        if 'true' not in (r.stdout or '').lower():
+            return dict(ok=False, message='불량 상자 생성 실패 (Gazebo 응답 없음)')
+
+        def _drive_belt():
+            for _ in range(90):
+                inv = self.state.get('inventory') or {}
+                if inv.get('sort_state') != 'RUNNING':
+                    self.belt_pub.publish(Float64(data=0.14))
+                time.sleep(0.2)
+            inv = self.state.get('inventory') or {}
+            if inv.get('sort_state') != 'RUNNING':
+                self.belt_pub.publish(Float64(data=0.0))
+
+        threading.Thread(target=_drive_belt, daemon=True).start()
+        kind_ko = {'tear': '찢어진 상자', 'dent': '찌그러진 상자', 'size_out_of_spec': '규격 외 상자'}[kind]
+        return dict(ok=True, kind=kind, message=f'{color_ko} {kind_ko} 투입 (YOLO 검출 → 수거함 자동 배출)')
+
     def snapshot(self):
         with self.lock:                                  # 목록은 복사해서 잠금 밖에서 JSON으로 바꿔도 안전하게
             s = {k: (list(v) if isinstance(v, list) else v) for k, v in self.state.items()}
@@ -464,6 +581,8 @@ class WebBridge(Node):
             if on is None:
                 on = not self.fallen_active
             return self.set_fallen(bool(on), auto_clear_sec=float(body.get('auto_clear_sec', 0) or 0))
+        if name == 'defect':
+            return self.spawn_defect(str(body.get('kind', 'tear')))
         if name == 'reset_view':
             self.reset_records()
             return dict(ok=True, message='화면 기록을 비웠습니다')

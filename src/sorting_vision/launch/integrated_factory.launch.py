@@ -98,6 +98,19 @@ def launch_factory(context):
             launch_arguments={"start_world": "false", "headless": headless, "with_person": person}.items(),
         ),
     ]
+    defect_weights = Path.home() / "study/factory-arm-nav/models/carton_defect_yolo.pt"
+    defect_script = Path.home() / "study/factory-arm-nav/src/sorting_vision/scripts/carton_defect_node.py"
+    venv_py = Path.home() / "study/factory-arm-nav/.venv/bin/python"
+    if defect_weights.exists() and defect_script.exists():
+        py_bin = str(venv_py) if venv_py.exists() else "python3"
+        robot_launches.append(
+            TimerAction(period=26.0 if with_forklift else 4.0, actions=[
+                ExecuteProcess(
+                    cmd=[py_bin, str(defect_script), "--ros-args", "-p", f"weights:={defect_weights}"],
+                    output="screen",
+                ),
+            ])
+        )
 
     def start_robots(event, _):
         if event.returncode != 0:

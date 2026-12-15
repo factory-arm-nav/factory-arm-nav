@@ -61,10 +61,11 @@
   <span class="demo-badge">AUTO DEMO</span>
   <div class="demo-steps" id="demo-steps">
     <span data-s="1">1. 상자 4개 분류</span>
-    <span data-s="2">2. 팔레트 반출</span>
-    <span data-s="3">3. ① 돌발 보행자</span>
-    <span data-s="4">4. ② 복귀 중 쓰러짐</span>
-    <span data-s="5">5. 완료</span>
+    <span data-s="2">2. YOLO 불량 선별</span>
+    <span data-s="3">3. 팔레트 반출</span>
+    <span data-s="4">4. ① 돌발 보행자</span>
+    <span data-s="5">5. ② 복귀 중 쓰러짐</span>
+    <span data-s="6">6. 완료</span>
   </div>
   <span class="demo-msg" id="demo-msg">준비 중…</span>
   <button class="btn ghost sm" id="demo-stop">시연 중단</button>
@@ -167,6 +168,7 @@
   <section class="panel alert-panel">
     <div class="p-head"><h2><svg><use href="#i-bell"/></svg>경보 이력</h2>
       <div class="p-actions">
+        <button class="btn ghost sm" id="defect-btn" title="컨베이어에 찢어진/찌그러진 불량 상자 투입 (YOLOv8n 검출 → 수거함 배출)">불량 상자</button>
         <button class="btn ghost sm" id="fallen" title="지게차 앞 2.6 m에 쓰러진 작업자 배치/제거">쓰러진 사람</button>
         <button class="btn ghost sm" id="surprise" title="사람 포함 실행(--person)에서만 동작">돌발 보행자</button>
       </div>
