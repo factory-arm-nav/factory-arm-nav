@@ -523,6 +523,15 @@ function drawMap(ts) {
     g.beginPath(); g.arc(gx, gy, pr, 0, Math.PI * 2); g.stroke();
     g.fillStyle = '#38BDF8'; g.beginPath(); g.arc(gx, gy, px(2.5), 0, Math.PI * 2); g.fill();
   }
+  // 라이다: 첫 값 = 라이다 자리, 나머지 = 맞은 점 (선이 없는 방향은 자기 몸에 가린 곳)
+  if (S.scan && S.scan.length > 1) {
+    const [u0, v0] = P(S.scan[0][0], S.scan[0][1]);
+    const hits = S.scan.slice(1).map(([x, y]) => P(x, y));
+    g.strokeStyle = 'rgba(74,222,128,.10)'; g.lineWidth = px(1);
+    g.beginPath(); for (const [u, v] of hits) { g.moveTo(u0, v0); g.lineTo(u, v); } g.stroke();
+    g.fillStyle = '#4ADE80';
+    for (const [u, v] of hits) g.fillRect(u - px(1.25), v - px(1.25), px(2.5), px(2.5));
+  }
   // 사람 (맥동 고리)
   for (const [x, y, yaw] of S.people || []) {
     const [u, v] = P(x, y);
@@ -534,7 +543,7 @@ function drawMap(ts) {
     g.strokeStyle = '#F472B6'; g.lineWidth = px(2);
     g.beginPath(); g.moveTo(u, v); g.lineTo(u + Math.cos(yaw + YAW) * 0.5 * k, v - Math.sin(yaw + YAW) * 0.5 * k); g.stroke();
   }
-  // 지게차: 차체 −0.5 ~ +0.5, 포크 +0.5 ~ +1.1, 전방 카메라 시야
+  // 지게차: 차체 −0.5 ~ +0.5, 포크 +0.5 ~ +1.1
   if (S.robot) {
     const [x, y, yaw] = S.robot;
     const [u, v] = P(x, y);
@@ -542,11 +551,6 @@ function drawMap(ts) {
     const body = stop ? '#F43F5E' : '#FF8A1F';
     g.save();
     g.translate(u, v); g.rotate(-(yaw + YAW));
-    const fov = g.createRadialGradient(0.5 * k, 0, 0, 0.5 * k, 0, 3.5 * k);
-    fov.addColorStop(0, stop ? 'rgba(244,63,94,.28)' : 'rgba(255,179,71,.22)');
-    fov.addColorStop(1, 'rgba(255,179,71,0)');
-    g.fillStyle = fov;
-    g.beginPath(); g.moveTo(0.5 * k, 0); g.arc(0.5 * k, 0, 3.5 * k, -0.6, 0.6); g.closePath(); g.fill();
     g.shadowColor = body; g.shadowBlur = px(16);
     g.fillStyle = body;
     roundRect(g, -0.5 * k, -0.3 * k, 1.0 * k, 0.6 * k, 0.1 * k); g.fill();
@@ -825,7 +829,10 @@ function tickCopilotFlow() {
   // 1) 복합 작업(분류 → 자동 출고) 감시
   if (copilotFlow && S.inventory) {
     const inv = S.inventory;
-    if (inv.sort_state === 'DONE' || (inv.processed >= copilotFlow.targetDone && inv.sort_state !== 'RUNNING')) {
+    if (inv.sort_state === 'PAUSED' && !inv.reserved.some(Boolean)) {
+      copilotFlow = null;
+      addMsg('bot', '분류가 고장으로 멈춰 자동 반출을 취소했습니다.');
+    } else if (inv.processed >= copilotFlow.targetDone && inv.sort_state !== 'RUNNING') {     // 지난 분류의 DONE을 이번 것으로 착각하지 않게 개수로 봄
       let best = 'BLUE', bestN = inv.counts[0] || 0;
       COLORS.forEach((c, i) => { if ((inv.counts[i] || 0) > bestN) { best = c; bestN = inv.counts[i]; } });
       copilotFlow = null;
@@ -836,9 +843,9 @@ function tickCopilotFlow() {
       }
     }
   }
-  // 2) 능동형 이상 감지 액션 카드 (쓰러짐·셀 침입·불량 상자)
-  const al = S.alert;
-  if (al && al.t > lastProactiveAlertT && ['PERSON_FALLEN', 'CELL_INTRUSION', 'CARTON_DEFECT'].includes(al.type)) {
+  // 2) 쓰러짐·셀 침입 정지 경보가 오면 먼저 띄우는 카드
+  const al = (S.alerts || []).find((a) => a.level >= 2 && ['PERSON_FALLEN', 'CELL_INTRUSION'].includes(a.type));
+  if (al && al.t > lastProactiveAlertT + 30 && S.now - al.t < 30) {     // 같은 상황에서 카드가 쏟아지지 않게 30초에 하나
     lastProactiveAlertT = al.t;
     let title = '', desc = '';
     if (al.type === 'PERSON_FALLEN') {
@@ -846,10 +853,7 @@ function tickCopilotFlow() {
       desc = '지게차 즉시 정지 완료. 현장 스냅샷을 확인하고 필요 시 비상정지를 유지하세요.';
     } else if (al.type === 'CELL_INTRUSION') {
       title = '⚠️ [AI 셀 보호] UR10e 구역 작업자 침입';
-      desc = '분류 셀 자동 일시정지 완료. 작업자 이탈 확인 후 재개하세요.';
-    } else {
-      title = '📦 [AI 품질 알림] 불량 상자 수거함 자동 배출';
-      desc = `${al.summary || '불량 검출'} · 컨베이어 투입부 점검을 권장합니다.`;
+      desc = '벨트 정지를 요청했습니다. 움직이던 로봇팔은 동작을 마칠 수 있으니 작업자 이탈을 확인한 뒤 재개하세요.';
     }
     let html = `<b>${title}</b><br>${esc(desc)}<div class="approve">`;
     if (al.snap) html += `<button class="btn primary sm" data-snap="${esc(al.snap)}">현장 사진 보기</button>`;
@@ -859,7 +863,7 @@ function tickCopilotFlow() {
     const sb = card.querySelector('[data-snap]');
     if (sb) sb.onclick = () => {
       $('snap-title').textContent = title;
-      $('snap-sub').textContent = `${hms(al.t)} · ${al.summary || ''}`;
+      $('snap-sub').textContent = `${hms(al.t)} · ${al.message || ''}`;
       $('snap-img').src = `/snap/${sb.dataset.snap}.jpg`;
       $('snap-modal').hidden = false;
     };
@@ -874,7 +878,7 @@ async function ask(q) {
   const r = await api('ask', { question: q });
   if (!r.ok && !r.answer) { wait.innerHTML = esc(r.message || r.error || '실패'); return; }
   let html = esc(r.answer || r.error).replace(/\n/g, '<br>');
-  const bLabel = r.backend === 'claude' ? 'Claude' : (r.backend === 'copilot' ? 'AI 코파일럿' : '규칙 기반');
+  const bLabel = r.backend === 'claude' ? 'Claude' : (r.backend === 'copilot' ? '코파일럿(규칙)' : '규칙 기반');
   html += `<span class="meta">${bLabel} · ${r.latency != null ? Number(r.latency).toFixed(1) : '-'}s${r.tools && r.tools.length ? ' · ' + esc(r.tools.join(', ')) : ''}</span>`;
   const prop = r.proposed || '';
   const mFetch = /^FETCH:(\w+)$/.exec(prop);
@@ -984,101 +988,131 @@ async function startDemo() {
   const inv = S.inventory;
   const f = S.fetch, busy = f && f.stage && !END.has(f.stage);
   if (busy) { toast('진행 중인 반출이 끝난 뒤 시작하세요', true); return; }
-  demo = { step: 1, msg: '상자 4개 추적 픽 분류 시작 중…', targetDone: (inv.processed || 0) + 4, defectAt: 0, surprised: false, fallenDone: false, fetchColor: 'BLUE', startedAt: Date.now() };
+  if (!inv.outbound_free) { toast('출고장이 가득 찼습니다. [초기화] 후 시작하세요', true); return; }
+  demo = { step: 1, msg: '지게차 앞에 쓰러진 작업자 배치 중…', t0: S.now, seenAt: 0, targetDone: 0, defectAt: 0, surprised: false,
+    busy: false, color: null, job: f ? f.job : null, done: [], failed: [], tries: 0, retryAt: 0 };
   updateDemoBar();
-  setViewTab('sort');
-  addMsg('bot', '<b>[자동 시연 시작]</b> ① 상자 4개 분류 → ② YOLO 불량 상자 선별 → ③ 팔레트 반출 → ④ 돌발 보행자 긴급제동 → ⑤ 복귀 중 쓰러진 작업자 감지 → ⑥ 완료 순서로 진행합니다.');
-  const r = await api('sort', { count: 4 });
+  setViewTab('map');
+  demoCam('pose');
+  addMsg('bot', '<b>[자동 시연 시작]</b> ① 쓰러진 작업자 감지 → ② 상자 4개 분류 → ③ YOLO 불량 검출(실험) → ④ 반출 중 돌발 보행자 → ⑤ 팔레트를 하나씩 모두 반출 → ⑥ 완료 순서로 진행합니다.');
+  const me = demo;
+  const r = await api('fallen', { on: true, auto_clear_sec: 40 });     // 화면을 닫아도 40초 뒤엔 치워짐
+  if (demo !== me) { api('fallen', { on: false }); return; }
   if (!r.ok) { stopDemo('시연 시작 실패: ' + (r.message || '')); return; }
-  demo.msg = '로봇팔이 움직이는 상자 4개를 추적 픽으로 분류 중…';
+  demo.t0 = S.now;
+  demo.msg = '지게차 앞 2.6 m에 쓰러진 작업자 · 자세추정 감지 대기';
   updateDemoBar();
 }
+function demoCam(name) {
+  const b = document.querySelector(`#cam-tabs button[data-cam="${name}"]`);
+  if (b) b.click();
+}
+// 다음에 나를 팔레트: 상자가 있고 아직 안 나른 색
+function demoNext(inv) {
+  return COLORS.find((c, i) => (inv.counts[i] || 0) > 0 && !demo.done.includes(c) && !demo.failed.includes(c));
+}
+function finishDemo() {
+  const d = demo;
+  const min = Math.round((S.now - d.t0) / 60);
+  d.step = 6;
+  updateDemoBar();
+  addMsg('bot', `<b>[자동 시연 완료]</b> 약 ${min}분 · 반출 ${d.done.length}개(${d.done.map((c) => KO[c]).join(', ') || '없음'})${d.failed.length ? ` · 실패 ${d.failed.map((c) => KO[c]).join(', ')}` : ''}. 상단 [브리핑] 버튼으로 결과를 확인하세요.`);
+  stopDemo('자동 시연 완료!');
+}
+async function demoSort() {
+  const me = demo, inv = S.inventory;
+  me.busy = true;
+  me.step = 2;
+  me.targetDone = (inv.processed || 0) + 4;
+  me.msg = '상자 4개 추적 픽 분류 시작 중…';
+  updateDemoBar();
+  await api('fallen', { on: false });
+  if (demo !== me) return;
+  setViewTab('sort');
+  addMsg('bot', `<b>[시연 2단계]</b> 쓰러진 작업자: ${me.seenAt ? '감지함, 구조 완료' : '25초 안에 감지하지 못함'}. 로봇팔이 움직이는 상자 4개를 분류합니다.`);
+  const r = await api('sort', { count: 4 });
+  if (demo !== me) return;
+  me.busy = false;
+  if (!r.ok) stopDemo('분류 시작 실패: ' + (r.message || ''));
+}
+async function demoFetch(color) {
+  const me = demo, n = S.inventory.counts[COLORS.indexOf(color)];
+  me.busy = true;
+  me.msg = `${KO[color]} 팔레트(${n}개) 반출 요청 중…`;
+  updateDemoBar();
+  const job = S.fetch ? S.fetch.job : null;
+  const r = await api('fetch', { color });
+  if (demo !== me) return;
+  me.busy = false;
+  if (r.ok) {
+    Object.assign(me, { color, job, tries: 0 });
+    addMsg('bot', `<b>[시연 ${me.step}단계]</b> <b>${KO[color]} 팔레트(${n}개)</b> 반출 시작 · ${me.done.length + me.failed.length + 1}번째`);
+  } else if (++me.tries >= 10) {                       // 새 팔레트가 놓이는 동안은 거절될 수 있어 3초마다 다시 요청
+    stopDemo('반출 시작 실패: ' + (r.message || ''));
+  } else {
+    me.retryAt = S.now + 3;
+  }
+}
 async function tickDemo() {
-  if (!demo || !S) return;
+  if (!demo || !S || demo.busy || !S.inventory) return;
   const inv = S.inventory;
   const f = S.fetch || {};
   const stage = f.stage || '';
-  if (demo.step === 1 && inv) {
-    const rem = Math.max(0, (inv.target || 0) - (inv.processed || 0));
-    demo.msg = `분류 진행 중 (${inv.processed}/${inv.target}) · 남은 상자 ${rem}개`;
-    updateDemoBar();
-    if (inv.sort_state === 'DONE' || (inv.processed >= demo.targetDone && inv.sort_state !== 'RUNNING')) {
-      demo.step = 2;
-      demo.defectAt = Date.now();
-      demo.msg = '찢어진 불량 상자 투입! YOLOv8n 검출 → 수거함 자동 배출 확인 중…';
+  if (demo.step === 1) {
+    if (!demo.seenAt && (S.alerts || []).some((a) => a.type === 'PERSON_FALLEN' && a.t > demo.t0)) {
+      demo.seenAt = S.now;
+      demo.msg = '쓰러진 작업자 감지! 지게차 정지 · 5초 뒤 구조';
       updateDemoBar();
-      const visBtn = document.querySelector('#cam-tabs button[data-cam="vision"]');
-      if (visBtn) visBtn.click();
-      addMsg('bot', '<b>[시연 2단계]</b> 정상 4개 분류 완료! <b>찢어진 불량 상자</b>를 투입합니다. 우측 비전 카메라에서 <b>YOLOv8n 불량 검출</b> 후 로봇팔이 집지 않고 수거함으로 자동 배출하는 장면을 확인하세요.');
-      api('defect', { kind: 'tear' });
     }
-  } else if (demo.step === 2 && inv) {
-    const elapsed = (Date.now() - demo.defectAt) / 1000;
-    demo.msg = `YOLO 불량 상자 선별·수거함 배출 시연 중… (${Math.max(0, Math.ceil(11 - elapsed))}초 뒤 반출)`;
+    if (demo.seenAt ? S.now - demo.seenAt > 5 : S.now - demo.t0 > 25) demoSort();
+  } else if (demo.step === 2) {
+    const rem = Math.max(0, demo.targetDone - inv.processed);
+    demo.msg = `로봇팔 분류 중 · 남은 상자 ${rem}개`;
     updateDemoBar();
-    if (elapsed >= 11) {
-      let best = 'BLUE', bestN = inv.counts[0] || 0;
-      COLORS.forEach((c, i) => { if ((inv.counts[i] || 0) > bestN) { best = c; bestN = inv.counts[i]; } });
-      if (bestN <= 0) { stopDemo('반출할 상자가 없어 시연을 종료합니다'); return; }
-      demo.fetchColor = best;
-      demo.step = 3;
-      demo.msg = `불량 선별 완료! ${KO[best]} 팔레트(${bestN}개) 반출 요청 중…`;
+    if (inv.sort_state === 'PAUSED' && !inv.reserved.some(Boolean)) { stopDemo('분류가 고장으로 멈춰 시연을 중단했습니다. 시뮬레이션을 다시 켜세요'); return; }
+    if (inv.processed >= demo.targetDone && inv.sort_state !== 'RUNNING') {     // 지난 분류의 DONE을 이번 것으로 착각하지 않게 개수로 봄
+      const me = demo;
+      me.step = 3;
+      me.defectAt = S.now;
+      me.msg = '찢어진 불량 상자 투입! YOLOv8n이 알아보는지 확인 중…';
       updateDemoBar();
-      const poseBtn = document.querySelector('#cam-tabs button[data-cam="pose"]');
-      if (poseBtn) poseBtn.click();
-      setViewTab('map');
-      addMsg('bot', `<b>[시연 3단계]</b> 불량 상자 배출 완료! <b>${KO[best]} 팔레트(${bestN}개)</b>를 출고장으로 반출합니다.`);
-      const r = await api('fetch', { color: best });
-      if (!r.ok) { stopDemo('반출 시작 실패: ' + (r.message || '')); return; }
-      demo.msg = `${KO[best]} 팔레트 반출 진행 중 (${STAGE_KO[stage] || '이동'})`;
-      updateDemoBar();
+      demoCam('vision');
+      addMsg('bot', '<b>[시연 3단계]</b> 정상 4개 분류 완료! <b>찢어진 불량 상자</b>를 투입합니다. 우측 비전 카메라에서 <b>YOLOv8n 검출(실험 기능)</b>을 확인하세요. 로봇팔은 분류를 마치고 쉬는 중입니다.');
+      const r = await api('defect', { kind: 'tear' });
+      if (demo === me && !r.ok) stopDemo('불량 상자 투입 실패: ' + (r.message || ''));
     }
   } else if (demo.step === 3) {
-    demo.msg = `${KO[demo.fetchColor]} 반출 · ${STAGE_KO[stage] || stage || '시작 중'}`;
+    const elapsed = S.now - demo.defectAt;
+    const d = S.defect || {};
+    demo.msg = d.label ? `YOLO 불량 의심 검출 (${d.label}) · 불량함으로 이동 중` : '불량 상자 이동 중 · YOLO 검출 대기';
     updateDemoBar();
+    if ((elapsed > 3 && d.phase === 'done') || elapsed >= 50) {
+      demo.step = 4;
+      demoCam('pose');
+      setViewTab('map');
+      addMsg('bot', `불량 상자: YOLO ${d.label ? `검출함(${esc(d.label)})` : '검출 못 함'} · ${d.in_bin ? '불량함 도착' : '불량함 도착 확인 안 됨'}. 이제 지게차가 팔레트를 하나씩 출고장으로 옮깁니다.`);
+    }
+  } else if (!demo.color) {                              // 4·5단계: 나르는 중이 아니면 다음 팔레트
+    const next = demoNext(inv);
+    if (!next) { finishDemo(); return; }
+    if (!inv.outbound_free) { addMsg('bot', '출고장 빈 칸이 없어 남은 팔레트는 그대로 둡니다.'); finishDemo(); return; }
+    if (S.now >= demo.retryAt) demoFetch(next);
+  } else if (f.job !== demo.job) {                       // 이번에 요청한 반출의 상태
+    const nth = demo.done.length + demo.failed.length + 1;
+    demo.msg = `${nth}번째 ${KO[demo.color]} 반출 · ${STAGE_KO[stage] || stage || '시작 중'} · 완료 ${demo.done.length}개`;
     if (!demo.surprised && (stage === 'TO_OUTBOUND' || (stage === 'TO_ZONE' && S.speed > 0.3))) {
       demo.surprised = true;
-      demo.step = 4;
-      demo.msg = '주행 중 돌발 보행자 투입! 긴급제동 · 사건 보고서 확인 중…';
-      updateDemoBar();
-      addMsg('bot', '<b>[시연 4단계]</b> 주행 중인 지게차 앞으로 <b>돌발 보행자</b>를 투입했습니다. 자세추정 기반 감속·긴급정지를 확인하세요.');
+      addMsg('bot', '주행 중인 지게차 앞으로 <b>돌발 보행자</b>를 투입했습니다. 자세추정 기반 감속·긴급정지를 확인하세요.');
       api('surprise');
-    } else if (stage === 'DONE') {
-      demo.step = 6;
-      updateDemoBar();
-      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 불량 선별 → 반출까지 전 과정을 완료했습니다! 상단 [브리핑] 버튼으로 결과를 확인하세요.');
-      stopDemo('자동 시연 완료!');
     }
-  } else if (demo.step === 4) {
-    demo.msg = `① 돌발 보행자 대응 · 현재 단계: ${STAGE_KO[stage] || stage}`;
-    updateDemoBar();
-    if (!demo.fallenDone && stage === 'RETURN' && S.speed > 0.15) {
-      demo.fallenDone = true;
+    if (stage === 'CANCELED') { stopDemo('반출이 취소되어 시연을 종료했습니다'); return; }
+    if (stage === 'DONE' || stage === 'FAILED') {
+      (stage === 'DONE' ? demo.done : demo.failed).push(demo.color);
+      if (stage === 'FAILED') addMsg('bot', `${KO[demo.color]} 팔레트 반출 실패. 다음 팔레트로 넘어갑니다.`);
+      demo.color = null;
       demo.step = 5;
-      demo.msg = '② 복귀 경로에 쓰러진 작업자 배치! 자세추정 정지 · 8초 뒤 자동 구조…';
-      updateDemoBar();
-      addMsg('bot', '<b>[시연 5단계]</b> 지게차 복귀 경로 앞 2.6 m에 <b>쓰러진 작업자</b>를 배치했습니다. <code>PERSON_FALLEN</code> 긴급정지 후 8초 뒤 자동 구조됩니다.');
-      api('fallen', { on: true, auto_clear_sec: 8 });
-    } else if (stage === 'DONE') {
-      demo.step = 6;
-      updateDemoBar();
-      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → 불량 선별 → 반출 → 돌발 보행자 긴급제동 → 복귀까지 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
-      stopDemo('자동 시연 완료!');
-    } else if (stage === 'FAILED' || stage === 'CANCELED') {
-      stopDemo('반출 중단으로 시연을 종료했습니다');
     }
-  } else if (demo.step === 5) {
-    demo.msg = `② 쓰러진 작업자 대응 중 · ${STAGE_KO[stage] || stage}`;
     updateDemoBar();
-    if (stage === 'DONE') {
-      demo.step = 6;
-      updateDemoBar();
-      addMsg('bot', '<b>[자동 시연 완료]</b> 분류 → YOLO 불량 선별 → 반출 → ① 돌발 보행자 → ② 복귀 중 쓰러진 작업자 감지 → 복귀까지 전 과정을 완료했습니다! 상단 [브리핑]으로 요약 리포트를 확인하세요.');
-      stopDemo('자동 시연 완료!');
-    } else if (stage === 'FAILED' || stage === 'CANCELED') {
-      api('fallen', { on: false });
-      stopDemo('반출 중단으로 시연을 종료했습니다');
-    }
   }
 }
 

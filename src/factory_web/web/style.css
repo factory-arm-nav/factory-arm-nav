@@ -116,6 +116,7 @@ button:disabled { opacity: .38; cursor: not-allowed; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .lg { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 .lg-robot { background: var(--accent); box-shadow: 0 0 8px var(--accent); } .lg-path { background: #38BDF8; }
+.lg-scan { background: #4ADE80; border-radius: 50%; width: 6px; height: 6px; }
 .lg-person { background: #F472B6; border-radius: 50%; } .lg-block { background: repeating-linear-gradient(45deg, var(--bad) 0 2px, transparent 2px 4px); outline: 1px solid var(--bad); }
 .map-wrap { position: relative; flex: 1; min-height: 0; border-radius: 12px; overflow: hidden; background: #060A13; border: 1px solid var(--line); }
 #map { position: absolute; inset: 0; width: 100%; height: 100%; }

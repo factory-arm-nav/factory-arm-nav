@@ -23,6 +23,7 @@ import signal
 import subprocess
 import threading
 import time
+import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -40,7 +41,7 @@ from nav_msgs.msg import OccupancyGrid, Path
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import Bool, Empty, Float64, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
@@ -65,9 +66,9 @@ class WebBridge(Node):
         self.img_seq = {}
         self.br = CvBridge()
         self.state = dict(inventory=None, fetch=None, interlock=None, e_stop=False, robot=None, path=[],
-                          people=[], alerts=[], reports=[], hotspots=[], carton=None, weights=None, map=None, t_inventory=0.0,
+                          people=[], scan=[], t_scan=0.0, alerts=[], reports=[], hotspots=[], carton=None, weights=None, map=None, t_inventory=0.0,
                           t_robot=0.0, speed=0.0, fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0],
-                          started=time.time(), epoch=0, sim=dict(phase='idle', message='', t=0.0))
+                          defect=None, started=time.time(), epoch=0, sim=dict(phase='idle', message='', t=0.0))
         self.fetch_job = None                            # 반출 단계 기록을 새로 시작할 때 판단
         self.map_png = None
         self.jpeg = {}                                   # 'pose' | 'vision' | 'cell' | 'factory' → (bytes, 받은 시각)
@@ -101,6 +102,8 @@ class WebBridge(Node):
         n.create_subscription(OccupancyGrid, '/map', self.on_map, LATCHED)
         n.create_subscription(Path, '/plan', self.on_path, 10)
         n.create_subscription(PoseArray, '/people/poses', self.on_people, 10)
+        self.scan_msg = None                             # 최신 라이다 (자기 몸·실은 팔레트를 지운 것)
+        n.create_subscription(LaserScan, '/scan_filtered', lambda m: setattr(self, 'scan_msg', m), qos_profile_sensor_data)
         n.create_subscription(Image, '/safety/pose_image', lambda m: self.on_image('pose', m), qos_profile_sensor_data)
         n.create_subscription(Image, '/vision/debug_image', self.on_vision_fallback, qos_profile_sensor_data)
         n.create_subscription(Image, '/vision/defect_debug', self.on_defect_debug, qos_profile_sensor_data)
@@ -110,7 +113,6 @@ class WebBridge(Node):
 
         self.estop_pub = n.create_publisher(Bool, '/e_stop', LATCHED)
         self.surprise_pub = n.create_publisher(Empty, '/people/surprise', 10)
-        self.belt_pub = n.create_publisher(Float64, '/conveyor/cmd_vel', 10)
         self.init_pub = n.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.restart_proc = None                         # 시뮬 다시 시작 중인 factory.sh
         self.fallen_active = False
@@ -127,6 +129,7 @@ class WebBridge(Node):
         self.tf = Buffer()
         self.tf_listener = TransformListener(self.tf, self)
         self.create_timer(0.1, self.poll_robot)
+        self.create_timer(0.2, self.poll_scan)
         self.create_timer(1.0, self.poll_restart)
         share = get_package_share_directory('factory_web')
         self.factory_sh = os.path.realpath(os.path.join(share, '..', '..', '..', '..', 'factory.sh'))
@@ -178,19 +181,25 @@ class WebBridge(Node):
         self.put('interlock', dict(blocked=[bool(v) for v in m.blocked], gap=[round(float(g), 2) for g in m.gap], pose_ok=bool(m.pose_ok),
                                    reason=m.reason))
 
+    def save_snap(self, *cams):
+        """cams 중 먼저 있는 카메라의 최신 사진을 보관하고 번호를 돌려줌 (최근 40장, 사진이 없으면 None)."""
+        item = next((self.jpeg[c] for c in cams if c in self.jpeg), None)
+        if item is None:
+            return None
+        with self.lock:
+            self.snap_seq += 1
+            sid = str(self.snap_seq)
+            self.snaps[sid] = item[0]
+            self.snap_order.append(sid)
+            while len(self.snap_order) > 40:
+                self.snaps.pop(self.snap_order.pop(0), None)
+        return sid
+
     def on_alert(self, m):
         now = time.time()
         snap_id = None
         if int(m.level) >= 1:
-            cam_key = 'cell' if m.type == 'CELL_INTRUSION' else 'pose'
-            item = self.jpeg.get(cam_key) or self.jpeg.get('pose')
-            if item is not None:
-                self.snap_seq += 1
-                snap_id = str(self.snap_seq)
-                self.snaps[snap_id] = item[0]
-                self.snap_order.append(snap_id)
-                while len(self.snap_order) > 40:
-                    self.snaps.pop(self.snap_order.pop(0), None)
+            snap_id = self.save_snap('cell' if m.type == 'CELL_INTRUSION' else 'pose', 'pose')
         a = dict(t=now, level=int(m.level), type=m.type, distance=round(float(m.distance), 2),
                  message=m.message, snap=snap_id)
         with self.lock:
@@ -285,6 +294,27 @@ class WebBridge(Node):
             self.state['robot'] = (round(x, 3), round(y, 3), round(yaw_of(r.rotation), 3))
             self.state['t_robot'] = now
 
+    def poll_scan(self):
+        """라이다 점을 지도 좌표로 바꿔 둠. 그 점을 잰 시각의 자세로 바꿔야 지게차가 돌 때 점이 벽에서 밀리지 않음."""
+        m, self.scan_msg = self.scan_msg, None
+        if m is None:
+            return
+        try:
+            t = self.tf.lookup_transform('map', m.header.frame_id, rclpy.time.Time.from_msg(m.header.stamp))
+        except Exception:                                # noqa: BLE001 — 그 시각 자세가 아직 없으면 최신 자세로
+            try:
+                t = self.tf.lookup_transform('map', m.header.frame_id, rclpy.time.Time())
+            except Exception:                            # noqa: BLE001 — AMCL이 아직 없음
+                return
+        r = np.asarray(m.ranges, dtype=np.float64)
+        ok = np.isfinite(r) & (r >= m.range_min) & (r <= m.range_max)
+        a = m.angle_min + np.arange(len(r)) * m.angle_increment + yaw_of(t.transform.rotation)
+        p = t.transform.translation
+        xs, ys = p.x + r[ok] * np.cos(a[ok]), p.y + r[ok] * np.sin(a[ok])
+        with self.lock:                                  # 첫 값은 라이다 자리, 나머지는 맞은 점
+            self.state['scan'] = [(round(p.x, 2), round(p.y, 2))] + [(round(float(x), 2), round(float(y), 2)) for x, y in zip(xs, ys)]
+            self.state['t_scan'] = time.time()
+
     def reset_records(self, restart=False):
         """화면 기록(경보·반출 기록·KPI 누적)을 비움. 시뮬을 다시 켤 때는 위치·경로·지도도 비움."""
         with self.lock:
@@ -292,7 +322,7 @@ class WebBridge(Node):
             st.update(alerts=[], reports=[], hotspots=[], fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0], started=time.time(),
                       epoch=st['epoch'] + 1, speed=0.0)
             if restart:
-                st.update(robot=None, path=[], people=[], fetch=None, inventory=None, interlock=None, carton=None)
+                st.update(robot=None, path=[], people=[], scan=[], fetch=None, inventory=None, interlock=None, carton=None)
                 self.fetch_job = None
         if restart:
             self.tf.clear()                              # 시뮬 시각이 0으로 돌아가면 옛 TF가 새 TF를 막음
@@ -427,27 +457,29 @@ class WebBridge(Node):
                   'size_out_of_spec': '규격 외 상자(size)'}.get(lbl, lbl)
         score = data.get('score')
         pct = f' {float(score)*100:.0f}%' if score is not None else ''
-        now = time.time()
-        snap_id = None
-        item = self.jpeg.get('vision') or self.jpeg.get('cell')
-        if item is not None:
-            with self.lock:
-                self.snap_seq += 1
-                snap_id = f's{self.snap_seq}'
-                self.snapshots[snap_id] = item[0]
-                if len(self.snapshots) > 30:
-                    self.snapshots.pop(next(iter(self.snapshots)), None)
-        ev = dict(level=1, type='CARTON_DEFECT', dist=None,
-                  summary=f'[YOLO 불량 검출] {lbl_ko}{pct} — 로봇팔 미파지 · 수거함 배출',
-                  t=now, snap=snap_id)
+        # 실험 기능: 정상 상자·로봇팔도 불량으로 잘못 보는 일이 잦아 '정보' 등급 의심 알림으로만 남김 (로봇팔은 이 판정을 쓰지 않음)
+        snap_id = self.save_snap('vision', 'cell')
+        ev = dict(t=time.time(), level=0, type='CARTON_DEFECT', distance=-1.0, snap=snap_id,
+                  message=f'[실험] YOLO 불량 의심: {lbl_ko}{pct}')
         with self.lock:
-            self.state['alert'] = ev
-            self.state['alerts'] = ([ev] + self.state['alerts'])[:40]
-            self.state['kpi']['warn'] += 1
+            self.state['alerts'] = ([ev] + self.state['alerts'])[:60]
+            self.state['alert_count'][0] += 1
+            d = self.state['defect']
+            if d and d['phase'] == 'moving':
+                self.state['defect'] = dict(d, label=lbl)
 
     def spawn_defect(self, kind='tear'):
-        """컨베이어 상류에 3D 불량 상자(tear/dent/size_out_of_spec)를 스폰해 YOLO 검출·수거함 배출 시연."""
+        """컨베이어 상류에 3D 불량 상자(tear/dent/size_out_of_spec)를 스폰해 YOLO 검출을 시험 (분류가 쉴 때만)."""
         kind = kind if kind in ('tear', 'dent', 'size_out_of_spec') else 'tear'
+        with self.lock:
+            sort_state = (self.state['inventory'] or {}).get('sort_state')
+            moving = (self.state['defect'] or {}).get('phase') == 'moving'
+            if moving:
+                return dict(ok=False, message='앞서 넣은 불량 상자가 아직 이동 중입니다')
+            if self.state['e_stop']:
+                return dict(ok=False, message='비상정지를 먼저 해제하세요')
+            if sort_state not in ('IDLE', 'DONE'):
+                return dict(ok=False, message='분류가 끝난 뒤에 넣을 수 있습니다')
         self.defect_seq += 1
         name = f'defect_{kind}_{self.defect_seq}'
         colors = [
@@ -508,19 +540,45 @@ class WebBridge(Node):
         if 'true' not in (r.stdout or '').lower():
             return dict(ok=False, message='불량 상자 생성 실패 (Gazebo 응답 없음)')
 
-        def _drive_belt():
-            for _ in range(90):
-                inv = self.state.get('inventory') or {}
-                if inv.get('sort_state') != 'RUNNING':
-                    self.belt_pub.publish(Float64(data=0.14))
-                time.sleep(0.2)
-            inv = self.state.get('inventory') or {}
-            if inv.get('sort_state') != 'RUNNING':
-                self.belt_pub.publish(Float64(data=0.0))
-
-        threading.Thread(target=_drive_belt, daemon=True).start()
+        self.put('defect', dict(kind=kind, phase='moving', label=None, in_bin=None))
+        threading.Thread(target=self.drive_defect, args=(name,), daemon=True).start()
         kind_ko = {'tear': '찢어진 상자', 'dent': '찌그러진 상자', 'size_out_of_spec': '규격 외 상자'}[kind]
-        return dict(ok=True, kind=kind, message=f'{color_ko} {kind_ko} 투입 (YOLO 검출 → 수거함 자동 배출)')
+        return dict(ok=True, kind=kind, message=f'{color_ko} {kind_ko} 투입 (YOLO 검출 시험 · 로봇팔은 쉬는 중)')
+
+    def drive_defect(self, name):
+        """분류가 쉬는 동안만 벨트를 돌려 불량 상자를 불량함까지 보내고, 도착했는지 확인한다.
+        로봇팔은 /conveyor/cmd_vel 발행자가 하나일 때만 집으므로, 발행자는 여기서만 만들고 끝나면 없앤다."""
+        in_bin = False
+        pub = self.create_publisher(Float64, '/conveyor/cmd_vel', 10)
+        try:
+            t_end = time.time() + 30.0
+            while time.time() < t_end:
+                with self.lock:
+                    running = (self.state['inventory'] or {}).get('sort_state') == 'RUNNING'
+                    stop = self.state['e_stop'] or running
+                if stop:
+                    break
+                pub.publish(Float64(data=0.14))          # 벨트 노드가 10 Hz로 보내는 0보다 자주 보냄
+                time.sleep(0.01)
+            pub.publish(Float64(data=0.0))
+            time.sleep(0.1)
+        finally:
+            self.destroy_publisher(pub)
+        try:
+            r = subprocess.run(['gz', 'model', '-m', name, '-p'], capture_output=True, text=True, timeout=8, check=False)
+            rows = re.findall(r'\[\s*(-?[\d.e-]+)\s+(-?[\d.e-]+)\s+(-?[\d.e-]+)\s*\]', r.stdout)
+            if rows:
+                x, y, z = (float(v) for v in rows[0])
+                in_bin = abs(x - 0.85) < 0.35 and -2.15 < y < -1.45 and z < 0.5
+                self.get_logger().info(f'{name} 마지막 위치 ({x:.2f}, {y:.2f}, {z:.2f}), 불량함 {"도착" if in_bin else "도착 못 함"}')
+            if not in_bin:                               # 벨트에 남으면 다음 분류를 방해하므로 치움
+                subprocess.run(['gz', 'service', '-s', '/world/factory/remove', '--reqtype', 'gz.msgs.Entity',
+                                '--reptype', 'gz.msgs.Boolean', '--timeout', '3000', '--req', f'name: "{name}" type: MODEL'],
+                               capture_output=True, timeout=8, check=False)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            self.get_logger().warn(f'불량 상자 위치 확인 실패: {e}')
+        with self.lock:
+            self.state['defect'] = dict(self.state['defect'], phase='done', in_bin=in_bin)
 
     def snapshot(self):
         with self.lock:                                  # 목록은 복사해서 잠금 밖에서 JSON으로 바꿔도 안전하게
@@ -530,6 +588,8 @@ class WebBridge(Node):
         t_inv, t_rob = s.pop('t_inventory'), s.pop('t_robot')
         s['inventory_age'] = now - t_inv if s['inventory'] else None
         s['robot_age'] = now - t_rob if s['robot'] else None
+        if now - s.pop('t_scan') > 2.0:                  # 라이다가 끊기면 옛 점을 보이지 않음
+            s['scan'] = []
         s['cams'] = {k: round(now - t, 1) for k, (_, t) in self.jpeg.items()}
         return s
 
@@ -546,7 +606,7 @@ class WebBridge(Node):
         return fut.result(), None
 
     def copilot_answer(self, q):
-        """안전관제 + 작업자 업무 보조 AI 코파일럿 (복합 워크플로우·업무 추천·위험구역 진단·인수인계서)."""
+        """작업 보조 답변. LLM이 아니라 핵심어 규칙으로 답함 (복합 워크플로우·업무 추천·위험구역 진단·인수인계서)."""
         t0 = time.time()
         text = q.replace(' ', '')
         snap = self.snapshot()
@@ -554,7 +614,7 @@ class WebBridge(Node):
         counts = inv.get('counts') or [0, 0, 0, 0]
         outbound_free = int(inv.get('outbound_free', 4))
         alerts = snap.get('alerts') or []
-        nm = snap.get('near_miss') or []
+        nm = snap.get('hotspots') or []
         hist = snap.get('fetch_hist') or []
         ko_map = {'BLUE': '파랑', 'RED': '빨강', 'GREEN': '초록', 'YELLOW': '노랑'}
 
@@ -573,7 +633,7 @@ class WebBridge(Node):
             n = max(1, min(12, int(m.group(1)))) if m else 4
             ans = (
                 f"[AI 작업 계획 수립]\n"
-                f"1단계: UR10e 분류 셀에서 상자 {n}개를 무정지 추적 픽으로 분류합니다 (불량 상자는 YOLOv8n 자동 배출).\n"
+                f"1단계: UR10e 분류 셀에서 상자 {n}개를 무정지 추적 픽으로 분류합니다.\n"
                 f"2단계: 분류 완료 즉시 가장 많이 쌓인 색 팔레트를 선택해 출고장으로 자동 반출합니다.\n"
                 f"아래 [복합 작업 승인]을 누르시면 1→2단계를 연속 실행합니다."
             )
@@ -607,38 +667,36 @@ class WebBridge(Node):
         if any(k in text for k in ('위험', '안전점검', '안전진단', '히트맵', '불량률', '아차사고')):
             z_counts = {}
             for pt in nm:
-                zn = zone_name(float(pt.get('x', 0)), float(pt.get('y', 0)))
+                zn = zone_name(pt[0], pt[1])
                 z_counts[zn] = z_counts.get(zn, 0) + 1
-            top_zone = max(z_counts.items(), key=lambda kv: kv[1]) if z_counts else ('중앙 횡단보도 구역', 0)
+            top_zone = max(z_counts.items(), key=lambda kv: kv[1]) if z_counts else None
             fallen_n = sum(1 for a in alerts if a.get('type') == 'PERSON_FALLEN')
-            blind_n = sum(1 for a in alerts if a.get('type') == 'PERSON_BLIND')
+            blind_n = sum(1 for a in alerts if a.get('type') == 'PERSON_UNAWARE')
             cell_n = sum(1 for a in alerts if a.get('type') == 'CELL_INTRUSION')
             defect_n = sum(1 for a in alerts if a.get('type') == 'CARTON_DEFECT')
-            proc_n = int(inv.get('processed', 0))
-            rate = (100.0 * defect_n / max(1, proc_n + defect_n)) if defect_n else 0.0
             ans = (
                 f"[AI 안전·품질 진단 리포트]\n"
-                f"• 최다 위험 구역: {top_zone[0]} (아차사고 {top_zone[1]}건 누적)\n"
-                f"• 안전 경보 내역: 쓰러짐 {fallen_n}건 · 등 돌림 {blind_n}건 · 셀 침입 {cell_n}건\n"
-                f"• 품질 불량 선별: 불량 배출 {defect_n}건 (추정 불량률 {rate:.1f}%)\n"
-                f"• 권고 조치: {top_zone[0]} 서행 구역 유지 및 보행자 경광등 점검을 권장합니다."
+                + (f"• 경보가 가장 많은 곳: {top_zone[0]} ({top_zone[1]}건)\n" if top_zone else "• 아직 감속·정지 경보 기록이 없습니다.\n") +
+                f"• 최근 경보 {len(alerts)}건 중: 쓰러짐 {fallen_n}건 · 등 돌림 {blind_n}건 · 셀 침입 {cell_n}건\n"
+                f"• YOLO 불량 의심(실험 기능, 오검출 포함): {defect_n}건\n"
+                + (f"• 권고: {top_zone[0]}에서 서행하고 현장을 확인하세요." if top_zone else "")
             )
             return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
                         tools=['analyze_nearmiss_heatmap', 'audit_defect_rate'], proposed='VIEW:HEATMAP')
 
         # 4) 교대 인수인계서 자동 작성 ("인수인계서 써줘", "오늘 작업 정리")
         if any(k in text for k in ('인수인계', '작업정리', '교대', '오늘요약', '근무정리')):
-            up_min = max(1, int((time.time() - self.started_at) / 60))
+            up_min = max(1, int((time.time() - snap['started']) / 60))
             done_fetch = sum(1 for h in hist if h.get('result') == 'DONE')
             defect_n = sum(1 for a in alerts if a.get('type') == 'CARTON_DEFECT')
-            kpi = snap.get('kpi') or {}
+            ac = snap.get('alert_count') or [0, 0, 0]
             inv_str = ', '.join(f'{ko_map[c]} {counts[i]}/8' for i, c in enumerate(COLORS))
             ans = (
                 f"[교대 인수인계서 · 가동 {up_min}분]\n"
-                f"1. 분류 실적: 정상 {inv.get('processed', 0)}개 완료 · YOLO 불량 배출 {defect_n}건 · 벨트 정지 {inv.get('conveyor_stops', 0)}회\n"
+                f"1. 분류 실적: 정상 {inv.get('processed', 0)}개 완료 · YOLO 불량 의심 {defect_n}건(실험) · 벨트 정지 {inv.get('conveyor_stops', 0)}회\n"
                 f"2. 현재 재고: {inv_str} (출고장 빈 칸 {outbound_free}/4)\n"
                 f"3. 지게차 반출: 완료 {done_fetch}회 / 전체 {len(hist)}회\n"
-                f"4. 안전 요약: 긴급정지 {kpi.get('stop', 0)}회 · 감속경보 {kpi.get('warn', 0)}회 · 비상정지 {'켜짐' if snap.get('e_stop') else '해제'}\n"
+                f"4. 안전 요약: 긴급정지 {ac[2]}회 · 감속경보 {ac[1]}회 · 비상정지 {'켜짐' if snap.get('e_stop') else '해제'}\n"
                 f"5. 다음 교대 주의: 히트맵 위험 구역 확인 및 6/8 이상 적재 팔레트 우선 반출 권장."
             )
             return dict(ok=True, answer=ans, error='', backend='copilot', latency=round(time.time() - t0, 2),
@@ -648,6 +706,9 @@ class WebBridge(Node):
 
     def command(self, name, body):
         if name == 'sort':
+            with self.lock:
+                if (self.state['defect'] or {}).get('phase') == 'moving':
+                    return dict(ok=False, message='불량 상자가 벨트를 지나가는 중입니다. 잠시 뒤 시작하세요')
             n = int(body.get('count', 4))
             if not 1 <= n <= 48:
                 return dict(ok=False, message='분류 수량은 1 ~ 48개')
@@ -851,10 +912,14 @@ def main():
     httpd.daemon_threads = True
 
     def spin():                                      # Ctrl+C는 rclpy가 받아 spin만 끝냄 → 웹 서버도 같이 끝냄
-        try:
-            ex.spin()
-        except (KeyboardInterrupt, ExternalShutdownException):
-            pass
+        while rclpy.ok():
+            try:
+                ex.spin()
+                break
+            except (KeyboardInterrupt, ExternalShutdownException):
+                break
+            except Exception:                            # noqa: BLE001 — 콜백 하나의 오류로 화면 전체가 굳지 않게 계속 받음
+                node.get_logger().error('콜백 오류 (계속 실행):\n' + traceback.format_exc())
         threading.Thread(target=httpd.shutdown, daemon=True).start()
     threading.Thread(target=spin, daemon=True).start()
     node.get_logger().info(f'웹 관제 화면: http://localhost:{port}')
