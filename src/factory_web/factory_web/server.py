@@ -553,39 +553,55 @@ class WebBridge(Node):
         return dict(ok=True, kind=kind, message=f'{color_ko} {kind_ko} 투입 (YOLO 검출 시험 · 로봇팔은 쉬는 중)')
 
     def drive_defect(self, name):
-        """분류가 쉬는 동안만 벨트를 돌려 불량 상자를 불량함까지 보내고, 도착했는지 확인한다.
+        """분류가 쉬는 동안만 벨트를 돌려 불량 상자를 불량함까지 보내고, 도착하면 잠깐 보여준 뒤 지운다.
+        시뮬레이션이 느릴 수 있어 시간이 아니라 상자 위치로 도착을 판단한다 (120초 안에 못 가면 포기하고 지움).
         로봇팔은 /conveyor/cmd_vel 발행자가 하나일 때만 집으므로, 발행자는 여기서만 만들고 끝나면 없앤다."""
-        in_bin = False
+        in_bin, pos = False, None
         pub = self.create_publisher(Float64, '/conveyor/cmd_vel', 10)
-        try:
-            t_end = time.time() + 30.0
-            while time.time() < t_end:
-                with self.lock:
-                    running = (self.state['inventory'] or {}).get('sort_state') == 'RUNNING'
-                    stop = self.state['e_stop'] or running
-                if stop:
-                    break
+        done = threading.Event()
+
+        def belt():                                      # 위치를 묻는 동안에도 벨트가 끊기지 않게 따로 돌림
+            while not done.is_set():
                 pub.publish(Float64(data=0.14))          # 벨트 노드가 10 Hz로 보내는 0보다 자주 보냄
                 time.sleep(0.01)
             pub.publish(Float64(data=0.0))
             time.sleep(0.1)
-        finally:
-            self.destroy_publisher(pub)
-        try:
-            r = subprocess.run(['gz', 'model', '-m', name, '-p'], capture_output=True, text=True, timeout=8, check=False)
-            rows = re.findall(r'\[\s*(-?[\d.e-]+)\s+(-?[\d.e-]+)\s+(-?[\d.e-]+)\s*\]', r.stdout)
-            if rows:
-                x, y, z = (float(v) for v in rows[0])
-                in_bin = abs(x - 0.85) < 0.35 and -2.15 < y < -1.45 and z < 0.5
-                self.get_logger().info(f'{name} 마지막 위치 ({x:.2f}, {y:.2f}, {z:.2f}), 불량함 {"도착" if in_bin else "도착 못 함"}')
-            if not in_bin:                               # 벨트에 남으면 다음 분류를 방해하므로 치움
-                subprocess.run(['gz', 'service', '-s', '/world/factory/remove', '--reqtype', 'gz.msgs.Entity',
-                                '--reptype', 'gz.msgs.Boolean', '--timeout', '3000', '--req', f'name: "{name}" type: MODEL'],
-                               capture_output=True, timeout=8, check=False)
+
+        th = threading.Thread(target=belt, daemon=True)
+        th.start()
+        t_end = time.time() + 120.0
+        while time.time() < t_end and not in_bin:
+            with self.lock:
+                running = (self.state['inventory'] or {}).get('sort_state') == 'RUNNING'
+                if self.state['e_stop'] or running:
+                    break
+            time.sleep(0.5)
+            pos = self.model_position(name) or pos
+            in_bin = pos is not None and abs(pos[0] - 0.85) < 0.35 and -2.15 < pos[1] < -1.45 and pos[2] < 0.58   # 벨트 위는 0.61
+        done.set()
+        th.join(timeout=2.0)
+        self.destroy_publisher(pub)
+        where = '위치 모름' if pos is None else '({:.2f}, {:.2f}, {:.2f})'.format(*pos)
+        self.get_logger().info(f'{name} 마지막 위치 {where}, 불량함 {"도착" if in_bin else "도착 못 함"}')
+        if in_bin:
+            time.sleep(2.0)
+        try:                                             # 남겨 두면 다음 분류와 불량함을 막으므로 늘 지움
+            subprocess.run(['gz', 'service', '-s', '/world/factory/remove', '--reqtype', 'gz.msgs.Entity',
+                            '--reptype', 'gz.msgs.Boolean', '--timeout', '3000', '--req', f'name: "{name}" type: MODEL'],
+                           capture_output=True, timeout=8, check=False)
         except (subprocess.TimeoutExpired, OSError) as e:
-            self.get_logger().warn(f'불량 상자 위치 확인 실패: {e}')
+            self.get_logger().warn(f'불량 상자 지우기 실패: {e}')
         with self.lock:
             self.state['defect'] = dict(self.state['defect'], phase='done', in_bin=in_bin)
+
+    def model_position(self, name):
+        """Gazebo 모델의 (x, y, z). 못 읽으면 None."""
+        try:
+            r = subprocess.run(['gz', 'model', '-m', name, '-p'], capture_output=True, text=True, timeout=8, check=False)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        rows = re.findall(r'\[\s*(-?[\d.e-]+)\s+(-?[\d.e-]+)\s+(-?[\d.e-]+)\s*\]', r.stdout)
+        return tuple(float(v) for v in rows[0]) if rows else None
 
     def snapshot(self):
         with self.lock:                                  # 목록은 복사해서 잠금 밖에서 JSON으로 바꿔도 안전하게

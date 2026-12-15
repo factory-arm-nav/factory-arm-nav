@@ -1086,7 +1086,7 @@ async function tickDemo() {
     const d = S.defect || {};
     demo.msg = d.label ? `YOLO 불량 의심 검출 (${d.label}) · 불량함으로 이동 중` : '불량 상자 이동 중 · YOLO 검출 대기';
     updateDemoBar();
-    if ((elapsed > 3 && d.phase === 'done') || elapsed >= 50) {
+    if ((elapsed > 3 && d.phase === 'done') || elapsed >= 150) {
       demo.step = 4;
       demoCam('pose');
       setViewTab('map');
