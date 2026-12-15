@@ -562,7 +562,7 @@ class WebBridge(Node):
 
         def belt():                                      # 위치를 묻는 동안에도 벨트가 끊기지 않게 따로 돌림
             while not done.is_set():
-                pub.publish(Float64(data=0.14))          # 벨트 노드가 10 Hz로 보내는 0보다 자주 보냄
+                pub.publish(Float64(data=0.22))          # 벨트 노드가 10 Hz로 보내는 0보다 자주 보냄
                 time.sleep(0.01)
             pub.publish(Float64(data=0.0))
             time.sleep(0.1)

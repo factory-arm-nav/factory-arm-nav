@@ -80,9 +80,9 @@ class FetchZoneServer(Node):
         self.declare_parameter('world_name', 'factory')
         self.declare_parameter('robot_name', 'forklift')
         # 직진 속도 (2026-12-02 단축: 0.12 / 0.06 / 0.15 → 0.25 / 0.10 / 0.30, 반출 1회 약 134초가 너무 길어서)
-        self.declare_parameter('approach_speed', 0.25)    # [m/s] 팔레트로 직진할 때
+        self.declare_parameter('approach_speed', 0.35)    # [m/s] 팔레트·출고장 칸으로 직진할 때 (0.25 → 0.35, 2026-12-16)
         self.declare_parameter('insert_speed', 0.10)      # [m/s] 포크를 포켓에 넣을 때 (옆 여유 ±25 mm라 조심)
-        self.declare_parameter('reverse_speed', 0.30)     # [m/s] 후진
+        self.declare_parameter('reverse_speed', 0.30)     # [m/s] 후진. 카메라가 뒤를 못 보고 이 명령은 collision_monitor도 안 거치므로 올리지 않음
         # [m] 팔레트를 들 때 포크 높이. 붙이기(attach)가 그 자리에서 고정하므로 팔레트도 포크만큼 뜬다
         # (0.12로 했더니 팔레트가 11 cm 뜸, 2026-12-02) → 6 cm면 바닥에서 충분히 떨어지고 덜 흔들림
         self.declare_parameter('lift_up', 0.06)
@@ -283,6 +283,9 @@ class FetchZoneServer(Node):
         # 6) 들어가서 내려놓기
         self.feedback('DROP')
         dx, dy = math.cos(drop_heading), math.sin(drop_heading)
+        # Nav2 도착 오차(옆으로 10 ~ 20 cm)를 들어가면서 고치면 꺾인 채로 놓임 (11°, 옆 7.5 cm, 2026-12-16) → 먼저 중심선에 맞춤
+        self.correct_lateral(slot['x'], slot['y'], drop_heading)
+        self.rotate_to(drop_heading)
         self.drive_line(slot['x'] - FORK_CENTER_X * dx, slot['y'] - FORK_CENTER_X * dy, drop_heading,
                         self.p('approach_speed'), '출고장 칸')
         self.set_lift(0.0)
