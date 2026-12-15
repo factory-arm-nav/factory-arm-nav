@@ -79,6 +79,8 @@ class EventRecorder(Node):
         self.poses = collections.deque()      # (mono, x, y, yaw)
         self.robot = None                     # gz 스레드가 갱신
         self.flags = {'gate': False, 'e_stop': False, 'safety_stop': False, 'paused_safety': False}
+        self.on_duty = True                   # 안전 모니터가 알려 줌 (없으면 늘 기록)
+        self.safety_t = 0.0                   # 사람 때문에 멈춤이 마지막으로 켜져 있던 시각
         self.oneshot = []                     # 반출 실패·취소 (한 번짜리 조건)
         self.stage = None
         self.interlock_key = None
@@ -97,6 +99,7 @@ class EventRecorder(Node):
         self.create_subscription(Bool, '/cmd_vel_gate/blocked', lambda m: self.set_flag('gate', m.data), LATCHED)
         self.create_subscription(Bool, '/e_stop', lambda m: self.set_flag('e_stop', m.data), LATCHED)
         self.create_subscription(Bool, '/safety/stop', lambda m: self.set_flag('safety_stop', m.data), LATCHED)
+        self.create_subscription(Bool, '/safety/on_duty', lambda m: setattr(self, 'on_duty', m.data), LATCHED)
         self.create_subscription(SafetyAlert, '/safety/alert', self.on_alert, 10)
         self.create_subscription(Interlock, '/forklift/interlock', self.on_interlock, LATCHED)
         self.create_subscription(Inventory, '/inventory', self.on_inventory, 10)
@@ -205,6 +208,12 @@ class EventRecorder(Node):
 
         active = {k for k, v in self.flags.items() if v} | set(self.oneshot)
         self.oneshot.clear()
+        if self.flags['safety_stop']:
+            self.safety_t = now
+        # 대기 중에 사람이 앞을 지나간 것은 사건이 아님 (쓰러진 사람은 사건). 관문 막힘도 그 때문이면 뺌
+        fallen = self.last_alert and self.last_alert[1].type == 'PERSON_FALLEN' and now - self.last_alert[0] < 4.0
+        if not self.on_duty and not fallen and now - self.safety_t < 3.0:
+            active -= {'safety_stop', 'gate'}
         if now - self.t_start < self.p('startup_grace'):
             active = set()
 

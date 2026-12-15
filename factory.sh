@@ -58,7 +58,8 @@ stop_all() {
   done
   sleep 1; fastdds shm clean >/dev/null 2>&1
   r2 10 ros2 daemon stop >/dev/null   # 꺼진 노드·서비스 목록이 남아 있으면 다음 start가 "준비 끝"을 너무 일찍 말함
-  rm -f "$LOG/gui.pgid"; echo "모두 껐습니다"
+  [ -n "$FACTORY_KEEP_WEB" ] || rm -f "$LOG/gui.pgid"      # 웹이 남아 있으면 다음 stop이 찾을 수 있게 목록도 남김
+  echo "모두 껐습니다"
 }
 
 start_gui() {   # 관제 GUI, 'all'이면 업무 화면(분류)도

@@ -102,6 +102,7 @@ class WebBridge(Node):
         n.create_subscription(OccupancyGrid, '/map', self.on_map, LATCHED)
         n.create_subscription(Path, '/plan', self.on_path, 10)
         n.create_subscription(PoseArray, '/people/poses', self.on_people, 10)
+        self.sim_t = 0.0                                 # 마지막 라이다의 시뮬레이션 시각
         self.scan_msg = None                             # 최신 라이다 (자기 몸·실은 팔레트를 지운 것)
         n.create_subscription(LaserScan, '/scan_filtered', lambda m: setattr(self, 'scan_msg', m), qos_profile_sensor_data)
         n.create_subscription(Image, '/safety/pose_image', lambda m: self.on_image('pose', m), qos_profile_sensor_data)
@@ -299,6 +300,12 @@ class WebBridge(Node):
         m, self.scan_msg = self.scan_msg, None
         if m is None:
             return
+        now = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        if now < self.sim_t - 5.0:                       # 시계가 뒤로 감 = 밖에서(factory.sh) 시뮬을 새로 켬 → 옛 위치·반출·비상정지를 비움
+            self.get_logger().info('시뮬레이션이 새로 켜짐 → 화면 기록을 비움')
+            self.reset_records(restart=True)
+            self.estop_pub.publish(Bool(data=False))
+        self.sim_t = now
         try:
             t = self.tf.lookup_transform('map', m.header.frame_id, rclpy.time.Time.from_msg(m.header.stamp))
         except Exception:                                # noqa: BLE001 — 그 시각 자세가 아직 없으면 최신 자세로

@@ -16,6 +16,11 @@
   쓰러짐 PERSON_FALLEN: 어깨–엉덩이 선이 세로에서 60° 넘게 기움(또는 상자가 가로로 김, 또는 그 거리에 선 키의 절반보다 낮음) → 경보, 4.0 m 안이면 정지
                  3번 연속(0.6초) 같은 자리에서 그렇게 보일 때만. 화면 옆 끝에 잘린 상자는 모양으로 판단하지 않음
                  (2026-12-11: 한 장짜리 오탐으로 멈춘 일 2번 → 추가)
+                 5 m보다 먼 사람은 화소가 모자라 판단하지 않음. 로봇팔 쪽(1.0 m 안을 지나는 방향)도 뺌
+                 (2026-12-16: 화면 끝에 발만 보인 사람, 7.6 m 앞 사람, 로봇팔을 잘못 봄)
+  대기 중 (2026-12-16): 반출·주행 중이 아니고 바퀴도 멈춰 있으면 사람이 가까워도 경보를 내지 않음 (지나가는 사람마다 울려서).
+                 정지 신호(/safety/stop)는 그대로 보냄 → 사람 앞에서 출발하지 않음. 쓰러진 사람은 2초 이어서 보일 때만 알림.
+                 지금 임무 중인지는 /safety/on_duty (Bool)
   지게차를 못 보는 사람 PERSON_UNAWARE (D-126, 2026-12-11): 관절 17개로 몸 방향을 추정(person_head.py)해 지게차 쪽에서 100° 넘게
                  돌아서 있으면(2번 연속) 스스로 피하지 못한다고 보고 더 일찍 조심함
                  → 앞쪽 6.0 m부터 감속(보통 4.0), 경로 위 2.6 m에서 정지(보통 2.0), 달리는 중이면 경적(3초에 한 번까지)
@@ -51,13 +56,15 @@ import time
 import numpy as np
 import rclpy
 import yaml
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from factory_interfaces.msg import SafetyAlert
 from nav2_msgs.msg import SpeedLimit
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_action_status_default,
+                       qos_profile_sensor_data)
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseArray
 from sensor_msgs.msg import Image, LaserScan
@@ -116,6 +123,10 @@ class SafetyMonitor(Node):
         dp('camera_timeout_wall', 5.0)     # [s, 벽시계] 영상이 아예 이만큼 안 오면 정지 (라이다도 멈춘 경우 대비)
         dp('fallen_angle', 60.0)           # [°] 몸통이 세로에서 이만큼 넘게 기울면 쓰러짐
         dp('fallen_frames', 3)             # 연속으로 이만큼 쓰러져 보여야 쓰러짐 (5 Hz → 0.6초)
+        dp('fallen_range', 5.0)            # [m] 이보다 먼 사람은 쓰러짐을 판단하지 않음
+        dp('arm_radius', 1.0)              # [m] 로봇팔 둘레 이 안을 지나 보이는 것은 쓰러짐을 판단하지 않음 (셀 안 사람은 CELL_INTRUSION이 맡음)
+        dp('fallen_frames_idle', 10)       # 대기 중에는 이만큼 이어져야 쓰러짐 (2초). 서둘러 멈출 일이 없으므로 더 확실할 때만
+        dp('duty_hold', 3.0)               # [s] 움직임이 끝난 뒤 이만큼은 임무 중으로 봄
         dp('side_distance', 2.5)           # [m] 화각 밖으로 나간 사람이 이 안이면 감속 유지
         dp('side_time', 6.0)               # [s] 화각 밖 사람을 기억하는 시간
         dp('scan_topic', '/scan_filtered')  # 자기 몸·실은 팔레트를 지운 라이다 (원본 /scan이면 실은 팔레트가 0.3 m로 보임)
@@ -158,6 +169,9 @@ class SafetyMonitor(Node):
         self.side_people = []               # 마지막으로 본 사람 위치 (지도 좌표) [(x, y, 시각)]
         self.last_people = []               # GPU 실시간 영상 덧그리기용 최근 검출 결과
         self.cell_intrusion = False         # 분류 셀(UR10e 반경 1.55 m) 작업자 침입 여부
+        self.active_goals = {}              # 진행 중인 액션 (반출, Nav2 주행) {이름: 참/거짓}
+        self.duty_t = 0.0                   # 마지막으로 임무 중이던 시각
+        self.on_duty = None
         self.v = 0.0                        # 지게차 앞뒤 속도 [m/s] (/odom)
 
         self.bridge = CvBridge()
@@ -180,12 +194,16 @@ class SafetyMonitor(Node):
         self.alert_pub = self.create_publisher(SafetyAlert, '/safety/alert', 10)
         self.img_pub = self.create_publisher(Image, '/safety/pose_image', 2)
         self.horn_pub = self.create_publisher(Empty, '/safety/horn', 10)
+        self.duty_pub = self.create_publisher(Bool, '/safety/on_duty', LATCHED)
         self.hb_pub = self.create_publisher(Bool, '/safety/heartbeat', 10)
         self.create_subscription(Image, '/forklift/camera/image_raw', self.on_image, qos_profile_sensor_data)
         self.create_subscription(LaserScan, p('scan_topic'), self.on_scan, qos_profile_sensor_data)
         self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
         self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
         self.create_subscription(PoseArray, '/people/poses', self.on_people_poses, 10)
+        for a in ('/forklift/fetch_zone', '/navigate_to_pose', '/navigate_through_poses'):
+            self.create_subscription(GoalStatusArray, a + '/_action/status', lambda m, a=a: self.on_goals(a, m),
+                                     qos_profile_action_status_default)
         self.sort_stop_cli = self.create_client(Trigger, '/sort_manager/stop')
         self.stop_pub.publish(Bool(data=False))
         self.create_timer(1.0 / p('rate'), self.step)
@@ -205,6 +223,22 @@ class SafetyMonitor(Node):
     def on_scan(self, msg):
         self.scan = msg
         self.last_scan_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def on_goals(self, name, msg):
+        self.active_goals[name] = any(s.status in (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+                                                   GoalStatus.STATUS_CANCELING) for s in msg.status_list)
+
+    def check_duty(self):
+        """지게차가 일하는 중인지 (반출·주행 명령이 있거나 움직이는 중). 사람 때문에 멈춰 기다리는 것도 일하는 중."""
+        now = time.monotonic()
+        if any(self.active_goals.values()) or abs(self.v) > 0.05:
+            self.duty_t = now
+        duty = now - self.duty_t < self.p('duty_hold')
+        if duty != self.on_duty:
+            self.on_duty = duty
+            self.last_alert = (None, None, 0.0)
+            self.duty_pub.publish(Bool(data=duty))
+            self.get_logger().info('임무 시작 → 사람 접근 경보 켬' if duty else '대기 중 → 사람 접근 경보 쉼 (정지 신호는 유지)')
 
     def on_people_poses(self, msg):
         """분류 셀(UR10e 원점 반경 1.55 m) 작업자 침입 감시 → 침입 시 경보 + 분류 일시정지."""
@@ -296,6 +330,7 @@ class SafetyMonitor(Node):
         self.hb_pub.publish(Bool(data=True))
 
     def _step(self):
+        self.check_duty()
         with self.lock:
             msg, self.image = self.image, None
             cam_lost = self.camera_lost()
@@ -311,6 +346,7 @@ class SafetyMonitor(Node):
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.zeros((0, 4))
         kps = res.keypoints.xy.cpu().numpy() if res.keypoints is not None else None
         kconf = res.keypoints.conf.cpu().numpy() if res.keypoints is not None and res.keypoints.conf is not None else None
+        pose = self.robot_pose()
         for i, (x1, y1, x2, y2) in enumerate(boxes):
             cx, half = (x1 + x2) / 2, (x2 - x1) * 0.3
             a_hi, a_lo = self.bearing(cx - half, w), self.bearing(cx + half, w)
@@ -319,11 +355,13 @@ class SafetyMonitor(Node):
             rel = None
             if self.head is not None and kconf is not None:
                 rel, p_fall = self.head(kps[i], kconf[i], (x1, y1, x2, y2))
-                fallen = p_fall > 0.5
+                # 옆이 잘려 발·다리만 보이는 세로 상자는 '키가 작다 = 누웠다'로 나옴 → 판단하지 않음 (누운 사람은 잘려도 가로로 김)
+                fallen = p_fall > 0.5 and not ((x1 < 4 or x2 > w - 4) and x2 - x1 < y2 - y1)
             else:
                 fallen = self.is_fallen(kps[i] if kps is not None else None,
                                         kconf[i] if kconf is not None else None, x2 - x1, y2 - y1,
                                         edge=x1 < 4 or x2 > w - 4) or self.too_low(y1, y2, cx, h, w)
+            fallen = fallen and d is not None and d <= self.p('fallen_range') and not self.at_arm(pose, d, ang)
             back = rel is not None and not fallen and abs(math.degrees(rel)) > self.p('back_angle')
             if d is None:
                 people.append(dict(d=None, ang=ang, on_path=False, fallen=fallen, back=False, rel=rel, box=(x1, y1, x2, y2), src='-'))
@@ -336,7 +374,8 @@ class SafetyMonitor(Node):
                                conf=float(res.boxes.conf[i]), cam=self.ground_distance(cx, y2, h, w),
                                beams=self.lidar_values(a_lo, a_hi)))
 
-        self.fallen_prev = self.confirm(people, 'fallen', self.fallen_prev, self.p('fallen_frames'))
+        self.fallen_prev = self.confirm(people, 'fallen', self.fallen_prev,
+                                        self.p('fallen_frames' if self.on_duty else 'fallen_frames_idle'))
         self.back_prev = self.confirm(people, 'back', self.back_prev, self.p('unaware_frames'))
         stop = slow = False
         worst = None
@@ -355,7 +394,7 @@ class SafetyMonitor(Node):
                 self.horn_t = time.monotonic()
                 self.horn_pub.publish(Empty())
                 self.get_logger().info(f'지게차를 못 보는 사람 {d:.1f} m → 경적')
-            if worst is None or d < worst['d']:
+            if worst is None or (not pp['fallen'], d) < (not worst['fallen'], worst['d']):      # 쓰러진 사람 먼저, 그다음 가까운 순
                 worst = pp
         if stop and not self.stop_active and self.p('debug'):
             for pp in people:
@@ -367,7 +406,6 @@ class SafetyMonitor(Node):
                 import cv2
                 os.makedirs(self.p('debug_dir'), exist_ok=True)
                 cv2.imwrite(os.path.join(self.p('debug_dir'), f'stop_{time.time():.1f}.jpg'), res.plot())
-        pose = self.robot_pose()
         yld = self.crosswalk(pose, people)
         if self.p('trace_file'):
             with open(self.p('trace_file'), 'a') as f:
@@ -395,6 +433,17 @@ class SafetyMonitor(Node):
         q = t.transform.rotation
         return (t.transform.translation.x, t.transform.translation.y,
                 math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+
+    def at_arm(self, pose, d, ang):
+        """라이다에서 그 위치까지 이은 선이 로봇팔(지도 원점) 옆을 지나는지. 옆으로 뻗은 팔을 누운 사람으로 본 일이 있음 (2026-12-16).
+        팔은 공중에 떠 있어 거리가 팔보다 멀게 나오므로(실제 2.2 m → 4.3 m) 위치만이 아니라 사이를 봄."""
+        if pose is None:
+            return False
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        lx, ly = pose[0] + self.p('lidar_x') * c, pose[1] + self.p('lidar_x') * s
+        ux, uy = math.cos(pose[2] + ang), math.sin(pose[2] + ang)
+        k = max(0.0, min(d, -(lx * ux + ly * uy)))                # 선 위에서 팔에 가장 가까운 곳까지 거리
+        return math.hypot(lx + k * ux, ly + k * uy) < self.p('arm_radius')
 
     def crosswalk(self, pose, people):
         """횡단보도 사람을 추적하고, 지금 들어가면 안 되면 True."""
@@ -457,6 +506,8 @@ class SafetyMonitor(Node):
                 n = 1 + max((c for a, b, c in prev if math.hypot(a - x, b - y) < 120), default=0)
                 now.append((x, y, n))
                 pp[key] = n >= need
+        # 한 장 놓쳐도 처음부터 다시 세지 않고 2만 깎음 (누운 사람이 깜빡이며 보일 때, 2026-12-16)
+        now += [(a, b, c - 2) for a, b, c in prev if c > 2 and all(math.hypot(a - x, b - y) >= 120 for x, y, _ in now)]
         return now
 
     def passing(self, pose, people):
@@ -547,6 +598,8 @@ class SafetyMonitor(Node):
         if crosswalk:
             self.alert(SafetyAlert.LEVEL_DANGER, 'PERSON_ON_PATH', -1.0, '횡단보도에 사람 — 건널 때까지 대기')
             return
+        if not self.on_duty and (worst is None or not worst['fallen']):
+            return                                              # 대기 중: 쓰러진 사람만 알림
         if worst is not None:
             d = worst['d']
             where = '경로 위' if worst['on_path'] else ('왼쪽' if worst['ang'] > 0 else '오른쪽')
@@ -590,7 +643,7 @@ class SafetyMonitor(Node):
                 label += ' FALLEN' if pp['fallen'] else ' BACK' if pp['back'] else ''
             cv2.putText(img, label.replace('라이다', 'lidar').replace('카메라', 'cam').replace('거리 모름', '?'),
                         (x1, max(15, y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-        state = 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')
+        state = 'IDLE' if not self.on_duty else 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')
         cv2.putText(img, state, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
                     (0, 0, 230) if state == 'STOP' else ((0, 180, 255) if state == 'SLOW' else (0, 200, 0)), 2)
         out = self.bridge.cv2_to_imgmsg(img, 'bgr8')
@@ -608,7 +661,7 @@ class SafetyMonitor(Node):
                 label += ' FALLEN' if pp['fallen'] else ' BACK' if pp['back'] else ''
             cv2.putText(img, label.replace('라이다', 'lidar').replace('카메라', 'cam').replace('거리 모름', '?'),
                         (x1, max(15, y1 - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-        state = 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')
+        state = 'IDLE' if not self.on_duty else 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')
         cv2.putText(img, state, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
                     (0, 0, 230) if state == 'STOP' else ((0, 180, 255) if state == 'SLOW' else (0, 200, 0)), 2)
         out = self.bridge.cv2_to_imgmsg(img, 'bgr8')
