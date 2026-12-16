@@ -4,6 +4,7 @@
                 <module_name>people_controller</module_name></plugin>
   받기  /world/factory/dynamic_pose/info : 지게차 실제 위치 (사람이 '눈으로 보는' 지게차)
         /people/surprise (gz.msgs.Empty) : 돌발 보행자 요청
+        /people/fall (gz.msgs.StringMsg) : 쓰러짐. 'now' 지게차 앞으로 걸어와 쓰러짐, 'drive' 지게차가 달릴 때까지 기다렸다 그 앞에서, 'rise' 일어남
         /people/horn (gz.msgs.Empty)     : 지게차 경적 → 가까운 사람이 지게차를 의식함
         /people/set (gz.msgs.Pose_V)     : 사람을 직접 놓기 (학습 사진용). 이름 = 'worker_1|walk|2.31'(동작|동작 시각).
                                            한 번 받으면 그 뒤로 스스로 걷지 않음
@@ -42,6 +43,19 @@ def hips(name):
         return json.load(f)['hip']
 
 
+def fall_root(name):
+    """쓰러짐 동작의 (시각, 앞뒤 이동, 엉덩이 높이, 기울기) 표. scripts/make_fall.py가 만듦."""
+    with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'models', name, 'fall.json')) as f:
+        return json.load(f)['root']
+
+
+def at_time(root, t):
+    k = t / (root[1][0] - root[0][0])
+    i = min(int(k), len(root) - 2)
+    a = min(k - i, 1.0)
+    return [p + (q - p) * a for p, q in zip(root[i][1:], root[i + 1][1:])]
+
+
 def gz_vec(p):
     return Vector3d(p.x, p.y, p.z)
 
@@ -52,6 +66,8 @@ class People:
         self.next_t, self.last_t, self.pub_t = 0.0, None, 0.0
         self.anim = {n: ['stand', 0.0] for n in NAMES + EXTRA}
         self.hip = {n: hips(n) for n in NAMES}
+        self.fall_root = {n: fall_root(n) for n in NAMES}
+        self.fall_ask = []
         self.lock = threading.Lock()
         self.robot, self.prev, self.ask, self.horn = None, None, False, False
         self.manual = None
@@ -65,6 +81,7 @@ class People:
         self.node.subscribe(Pose_V, '/world/factory/dynamic_pose/info', self.on_pose, opts)
         self.node.subscribe(Empty, '/people/surprise', self.on_surprise)
         self.node.subscribe(Empty, '/people/horn', self.on_horn)
+        self.node.subscribe(StringMsg, '/people/fall', self.on_fall)
         self.node.subscribe(Pose_V, '/people/set', self.on_set)
         self.pub = self.node.advertise('/people/poses', Pose_V, AdvertiseMessageOptions())
         self.pub_event = self.node.advertise('/people/event', StringMsg, AdvertiseMessageOptions())
@@ -72,6 +89,9 @@ class People:
 
     def on_surprise(self, _msg):
         self.ask = True
+
+    def on_fall(self, msg):
+        self.fall_ask.append(msg.data)
 
     def on_horn(self, _msg):
         self.horn = True
@@ -126,12 +146,25 @@ class People:
             self.crowd.surprise(t)
         horn, self.horn = self.horn, False
         heard = self.crowd.horn(t, robot) if horn else None
-        for e in ([heard] if heard else []) + self.crowd.step(t, dt, robot):
+        said = [heard] if heard else []
+        while self.fall_ask:
+            ask = self.fall_ask.pop(0)
+            e = self.crowd.rise(t) if ask == 'rise' else self.crowd.fall(t, ask == 'drive')
+            said += [e] if e else []
+        for e in said + self.crowd.step(t, dt, robot):
             print(f'[people] {t:.1f}s {e}', flush=True)
             self.pub_event.publish(StringMsg(data=e))
         for p in self.crowd.people:
             a = self.actors.get(p.name)
             if a is None:
+                continue
+            if p.fall_t is not None:                       # 쓰러짐: 관절은 동작 파일, 높이·기울기·앞뒤 이동은 여기서
+                if self.anim[p.name][0] != 'fall':
+                    self.anim[p.name] = ['fall', 0.0]
+                    a.set_animation_name(ecm, 'fall')
+                a.set_animation_time(ecm, datetime.timedelta(seconds=p.fall_t))
+                dx, z, pitch = at_time(self.fall_root[p.name], p.fall_t)
+                a.set_trajectory_pose(ecm, Pose3d(p.x + dx * math.cos(p.yaw), p.y + dx * math.sin(p.yaw), z, 0, pitch, p.yaw))
                 continue
             name = 'run' if p.v > 1.6 else 'walk' if p.v > 0.12 else 'stand'
             an = self.anim[p.name]

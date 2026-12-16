@@ -55,6 +55,7 @@
       <xacro:worker_animation name="${name}" anim="stand"/>
       <xacro:worker_animation name="${name}" anim="walk"/>
       <xacro:worker_animation name="${name}" anim="run"/>
+      <xacro:worker_animation name="${name}" anim="fall"/>
     </actor>
   </xacro:macro>
   <xacro:macro name="worker_animation" params="name anim">

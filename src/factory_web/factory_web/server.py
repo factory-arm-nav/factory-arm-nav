@@ -66,7 +66,7 @@ class WebBridge(Node):
         self.img_seq = {}
         self.br = CvBridge()
         self.state = dict(inventory=None, fetch=None, interlock=None, e_stop=False, robot=None, path=[],
-                          people=[], scan=[], t_scan=0.0, alerts=[], reports=[], hotspots=[], carton=None, weights=None, map=None, t_inventory=0.0,
+                          people=[], fall=None, scan=[], t_scan=0.0, alerts=[], reports=[], hotspots=[], carton=None, weights=None, map=None, t_inventory=0.0,
                           t_robot=0.0, speed=0.0, fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0],
                           defect=None, started=time.time(), epoch=0, sim=dict(phase='idle', message='', t=0.0))
         self.fetch_job = None                            # 반출 단계 기록을 새로 시작할 때 판단
@@ -114,6 +114,8 @@ class WebBridge(Node):
 
         self.estop_pub = n.create_publisher(Bool, '/e_stop', LATCHED)
         self.surprise_pub = n.create_publisher(Empty, '/people/surprise', 10)
+        self.fall_pub = n.create_publisher(String, '/people/fall', 10)
+        n.create_subscription(String, '/people/event', self.on_people_event, 10)
         self.init_pub = n.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.restart_proc = None                         # 시뮬 다시 시작 중인 factory.sh
         self.fallen_active = False
@@ -262,6 +264,15 @@ class WebBridge(Node):
     def on_people(self, m):
         self.put('people', [(round(p.position.x, 2), round(p.position.y, 2), round(yaw_of(p.orientation), 2)) for p in m.poses])
 
+    def on_people_event(self, m):
+        """걷는 사람이 알려 주는 쓰러짐 진행: going(걸어가는 중) → down → rising → 없음."""
+        s = m.data
+        phase = ('down' if s.startswith('쓰러짐:') else 'canceled' if s.startswith('쓰러짐 취소') else
+                 'rising' if s.endswith('일어나는 중') else 'up' if '일어나서' in s else None)
+        if phase:
+            self.put('fall', dict(phase=phase, t=time.time(), text=s))
+            self.fallen_active = phase == 'down'
+
     def on_image(self, key, m):
         now = time.time()
         if now - self.last_img_t.get(key, 0.0) < 1.0 / self.get_parameter('image_rate').value:
@@ -329,7 +340,7 @@ class WebBridge(Node):
             st.update(alerts=[], reports=[], hotspots=[], fetch_log=[], fetch_hist=[], alert_count=[0, 0, 0], started=time.time(),
                       epoch=st['epoch'] + 1, speed=0.0)
             if restart:
-                st.update(robot=None, path=[], people=[], scan=[], fetch=None, inventory=None, interlock=None, carton=None)
+                st.update(robot=None, path=[], people=[], scan=[], fetch=None, inventory=None, interlock=None, carton=None, fall=None)
                 self.fetch_job = None
         if restart:
             self.tf.clear()                              # 시뮬 시각이 0으로 돌아가면 옛 TF가 새 TF를 막음
@@ -394,8 +405,16 @@ class WebBridge(Node):
         threading.Thread(target=run, daemon=True).start()
         return dict(ok=True, message='전부 종료합니다')
 
-    def set_fallen(self, on, auto_clear_sec=0, distance=2.6):
-        """지게차 앞 2.6 m에 쓰러진 작업자를 스폰하거나 제거 (fallen_check.py와 같은 방식)."""
+    def set_fallen(self, on, auto_clear_sec=0, distance=2.6, drive=False):
+        """걷는 사람 한 명이 지게차 앞에서 쓰러지거나 일어남. 걷는 사람이 없으면(--no-person) 누운 모형을 놓거나 치움."""
+        with self.lock:
+            walkers = bool(self.state['people'])
+        if walkers:
+            self.fall_pub.publish(String(data='rise' if not on else 'drive' if drive else 'now'))
+            if on:
+                self.put('fall', dict(phase='going', t=time.time(), text=''))
+            self.fallen_active = bool(on)
+            return dict(ok=True, fallen=bool(on), message='작업자 한 명이 지게차 앞으로 걸어와 쓰러집니다' if on else '쓰러진 작업자가 일어납니다')
         if self.fallen_timer is not None:
             self.fallen_timer.cancel()
             self.fallen_timer = None
@@ -775,7 +794,7 @@ class WebBridge(Node):
             if on is None:
                 on = not self.fallen_active
             return self.set_fallen(bool(on), auto_clear_sec=float(body.get('auto_clear_sec', 0) or 0),
-                                   distance=float(body.get('distance', 2.6) or 2.6))
+                                   distance=float(body.get('distance', 2.6) or 2.6), drive=bool(body.get('drive')))
         if name == 'defect':
             return self.spawn_defect(str(body.get('kind', 'tear')))
         if name == 'reset_view':
