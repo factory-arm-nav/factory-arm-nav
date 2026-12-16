@@ -363,8 +363,10 @@ class SafetyMonitor(Node):
                                         edge=x1 < 4 or x2 > w - 4) or self.too_low(y1, y2, cx, h, w)
             fallen = fallen and d is not None and d <= self.p('fallen_range') and not self.at_arm(pose, d, ang)
             back = rel is not None and not fallen and abs(math.degrees(rel)) > self.p('back_angle')
+            kp_i = kps[i] if kps is not None else None
+            kc_i = kconf[i] if kconf is not None else None
             if d is None:
-                people.append(dict(d=None, ang=ang, on_path=False, fallen=fallen, back=False, rel=rel, box=(x1, y1, x2, y2), src='-'))
+                people.append(dict(d=None, ang=ang, on_path=False, fallen=fallen, back=False, rel=rel, box=(x1, y1, x2, y2), src='-', kp=kp_i, kc=kc_i))
                 continue
             px = self.p('lidar_x') + d * math.cos(ang)          # base_link 기준 사람 위치
             py = d * math.sin(ang)
@@ -372,7 +374,7 @@ class SafetyMonitor(Node):
             people.append(dict(d=d, ang=ang, on_path=on_path, fallen=fallen, back=back, rel=rel,
                                ahead=px > 0 and abs(py) < 2.5, box=(x1, y1, x2, y2), src=src,
                                conf=float(res.boxes.conf[i]), cam=self.ground_distance(cx, y2, h, w),
-                               beams=self.lidar_values(a_lo, a_hi)))
+                               beams=self.lidar_values(a_lo, a_hi), kp=kp_i, kc=kc_i))
 
         self.fallen_prev = self.confirm(people, 'fallen', self.fallen_prev,
                                         self.p('fallen_frames' if self.on_duty else 'fallen_frames_idle'))
@@ -633,11 +635,29 @@ class SafetyMonitor(Node):
     def publish_live_image(self, msg, people):
         """GPU PC용: 5 Hz 추론 결과를 유지하면서 카메라 원본 프레임마다 실시간으로 덧그려 발행."""
         import cv2
+        SKELETON = (
+            (0, 1), (0, 2), (1, 3), (2, 4),
+            (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
+            (5, 11), (6, 12), (11, 12),
+            (11, 13), (13, 15), (12, 14), (14, 16),
+        )
         img = self.bridge.imgmsg_to_cv2(msg, 'bgr8').copy()
         for pp in people:
             x1, y1, x2, y2 = [int(v) for v in pp['box']]
             color = (0, 0, 230) if (pp['on_path'] and pp['d'] is not None and pp['d'] <= self.p('stop_distance')) else (0, 180, 255)
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+            kp, kc = pp.get('kp'), pp.get('kc')
+            if kp is not None and kc is not None:
+                for a, b in SKELETON:
+                    if a < len(kp) and b < len(kp) and kc[a] > 0.35 and kc[b] > 0.35:
+                        pa, pb = (int(kp[a][0]), int(kp[a][1])), (int(kp[b][0]), int(kp[b][1]))
+                        if pa != (0, 0) and pb != (0, 0):
+                            cv2.line(img, pa, pb, (0, 230, 180), 2, cv2.LINE_AA)
+                for j in range(len(kp)):
+                    if kc[j] > 0.35:
+                        pt = (int(kp[j][0]), int(kp[j][1]))
+                        if pt != (0, 0):
+                            cv2.circle(img, pt, 3, (0, 255, 255), -1, cv2.LINE_AA)
             label = f"{pp['d']:.1f} m ({pp['src']})" if pp['d'] is not None else '거리 모름'
             if pp.get('rel') is not None:
                 label += ' FALLEN' if pp['fallen'] else ' BACK' if pp['back'] else ''

@@ -135,6 +135,7 @@
     </div>
   </section>
 
+  <div class="col">
   <section class="panel pal-panel">
     <div class="p-head"><h2><svg><use href="#i-box"/></svg>색별 팔레트</h2><span class="pill" id="outbound">출고장 —</span></div>
     <div class="pallets" id="pallets"></div>
@@ -154,17 +155,6 @@
     <p class="carton" id="carton">현재 상자 —</p>
   </section>
 
-  <section class="panel cam-panel">
-    <div class="p-head"><h2><svg><use href="#i-cam"/></svg>카메라</h2>
-      <div class="seg" id="cam-tabs"><button class="on" data-cam="pose">지게차 전방</button><button data-cam="vision">분류 비전</button></div>
-    </div>
-    <div class="cam">
-      <img id="cam" alt="카메라 영상">
-      <div class="cam-tag"><span class="rec"></span><span id="cam-label">FRONT · 자세추정</span></div>
-      <div class="cam-empty" id="cam-empty">영상 없음</div>
-    </div>
-  </section>
-
   <section class="panel alert-panel">
     <div class="p-head"><h2><svg><use href="#i-bell"/></svg>경보 이력</h2>
       <div class="p-actions">
@@ -174,6 +164,19 @@
       </div>
     </div>
     <ol class="alerts" id="alerts"><li class="empty">경보 없음 — 정상 운행 중</li></ol>
+  </section>
+  </div>
+
+  <div class="col">
+  <section class="panel cam-panel">
+    <div class="p-head"><h2><svg><use href="#i-cam"/></svg>카메라</h2>
+      <div class="seg" id="cam-tabs"><button class="on" data-cam="pose">지게차 전방</button><button data-cam="vision">분류 비전</button></div>
+    </div>
+    <div class="cam">
+      <img id="cam" alt="카메라 영상">
+      <div class="cam-tag"><span class="rec"></span><span id="cam-label">FRONT · 자세추정</span></div>
+      <div class="cam-empty" id="cam-empty">영상 없음</div>
+    </div>
   </section>
 
   <section class="panel chat-panel">
@@ -186,6 +189,7 @@
     </div>
     <form class="ask" id="ask"><input id="q" placeholder="에이전트에게 질문" autocomplete="off"><button class="btn primary icon" aria-label="보내기"><svg><use href="#i-send"/></svg></button></form>
   </section>
+  </div>
 </main>
 </div>
 <div class="modal-bg" id="brief-modal" hidden>

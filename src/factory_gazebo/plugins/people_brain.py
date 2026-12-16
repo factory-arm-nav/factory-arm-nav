@@ -4,6 +4,8 @@
             지점을 조금씩 비껴 지나고 방향을 천천히 틀어 곡선으로 걸음. 도착하면 잠깐 서서 일하다 다음 목적지로
   지게차  : 가만히 걸으면 부딪힐 것 같으면 0.3~0.7초 뒤 멈춰 서서 지게차를 봄 → 지나가면 다시 걸음.
             지게차가 먼저 멈춰 기다리면 1.5~3초 뒤 사람이 먼저 지나감 (서로 기다리며 멈춰 있지 않게)
+  비켜주기: 지게차가 기다려 주면 0.4~1초 만에 빠른 걸음으로 먼저 지게차 길 옆으로 빠짐. 길 밖에 있던 사람은 들어서지 않고 지게차를 먼저 보냄.
+            횡단보도 위에서는 쉬지 않음 (2026-12-16)
   시야    : 몸 방향 ±100° 안이거나 1.5 m 안(소리·기척)일 때만 지게차를 알아챔. 등지고 있으면 못 봄 (2026-12-11, D-126)
   경적    : 7 m 안에서 경적이 울리면 열에 아홉은 듣고 6초 동안 지게차를 의식함 (한눈팔던 사람도)
   사람끼리: 앞에 보이는 사람의 걸음을 2.5초 앞까지 내다보고, 몸 사이가 좁아질 것 같으면 미리 방향을 틀거나 속도를 줄임
@@ -23,6 +25,9 @@ SIGHT, SENSE = math.radians(100), 1.5    # 좌우로 보이는 각도, 안 보�
 HORN_RANGE, HORN_TIME, HORN_HEAR = 7.0, 6.0, 0.9     # 경적이 들리는 거리 [m], 의식하는 시간 [s], 들을 확률
 FALL_NEAR, FALL_FAR, FALL_VIEW = 3.0, 4.4, math.radians(28)      # 지게차에서 이 거리·이 각도 안에서만 쓰러짐 (카메라에 보이고 안 치일 자리)
 FALL_DOWN, FALL_END, FALL_MAX = 1.5, 5.2, 60.0        # 다 누운 때, 다 일어선 때 (make_fall.py 동작 시각) [s], 가장 오래 누워 있는 시간 [s]
+LANE, LANE_AHEAD = 1.3, 6.0             # 지게차 앞길로 치는 좌우 폭, 앞쪽 거리 [m]
+HURRY = 1.55                             # 비켜 줄 때 걸음 [m/s]
+CROSS = (-5.1, -3.9)                     # 횡단보도 x 범위 (config/zones.yaml)
 PASS, TOUCH = 1.0, 0.7                   # 사람끼리 지나갈 때 두려는 중심 거리, 절대 더 다가가지 않는 거리 [m]
 NODES = {
     'n1': (-8.8, 6.2), 'n2': (-6.5, 6.2), 'n3': (-4.5, 6.2), 'n4': (-1.5, 6.2), 'n5': (1.5, 6.2), 'n6': (4.6, 6.0),
@@ -99,12 +104,15 @@ class Person:
         self.state, self.until = 'PAUSE', rng.uniform(0, 3)
         self.path, self.blind, self.danger_since, self.safe_since, self.go_until = [], False, None, None, 0.0
         self.react, self.patience, self.blocked, self.phase = 0.5, 2.0, 0.0, rng.uniform(0, 6)
+        self.robot_moved = -99.0                           # 지게차가 마지막으로 움직인 때
         self.alert_until = -1.0                            # 경적을 듣고 지게차를 의식하는 동안
+        self.in_lane = 0.0                                 # 서 있는 지게차 앞길에 머문 시간 [s]
+        self.hurry_until, self.hold, self.hold_free = -1.0, 0.0, 0.0      # 서둘러 걷는 동안, 지게차를 먼저 보내느라 선 시간 [s], 다시 양보할 수 있는 때
         self.fall_t, self.rising = None, False              # 쓰러짐 동작의 시각 [s] (None = 안 쓰러짐), 일어나는 중
         self.clear, self.back = 99.0, False                # back: 지게차를 본 채 뒷걸음질
 
     # ---- 길 고르기
-    def plan(self, avoid=None):
+    def plan(self, avoid=None, robot=None):
         rng = self.rng
         here = min(NODES, key=lambda k: math.hypot(NODES[k][0] - self.x, NODES[k][1] - self.y)
                    + (0 if line_free(self.x, self.y, *NODES[k]) else 50))
@@ -114,6 +122,8 @@ class Person:
             a, b = e.split('-')
             w = math.dist(NODES[a], NODES[b]) * rng.uniform(0.6, 1.7)
             if avoid and min(math.dist(NODES[a], avoid), math.dist(NODES[b], avoid)) < 2.0:
+                w += 20
+            if robot and any(self.lane(robot, *NODES[k])[2] or clearance(robot, *NODES[k]) < 1.2 for k in (a, b)):      # 기다리는 지게차 앞길은 돌아감
                 w += 20
             cost.setdefault(a, []).append((b, w))
             cost.setdefault(b, []).append((a, w))
@@ -213,13 +223,51 @@ class Person:
             self.fall_t = min(self.fall_t + dt, FALL_DOWN)
             self.rising = t > self.until
             return f'{self.label}: 일어나는 중' if self.rising else None
-        self.fall_t += dt
+        self.fall_t += 1.4 * dt
         if self.fall_t < FALL_END:
             return None
         self.fall_t, self.rising, self.blind, self.path = None, False, False, []
-        self.patience = self.rng.uniform(1.0, 2.0)
+        self.patience = 0.3
         self.set('WAIT', t)                                # 일어나 지게차를 본 뒤 다시 걸음
         return f'{self.label}: 일어나서 다시 움직임'
+
+    def lane(self, robot, x, y):
+        """지게차 기준 (앞으로, 왼쪽으로) 거리와, 지게차 앞길 안인지."""
+        dx, dy = x - robot[0], y - robot[1]
+        c, s = math.cos(robot[2]), math.sin(robot[2])
+        u, v = dx * c + dy * s, -dx * s + dy * c
+        return u, v, 0.0 < u < LANE_AHEAD and abs(v) < LANE
+
+    def step_aside(self, t, robot):
+        """기다려 주는 지게차 앞길에 서 있으면, 가려던 길보다 먼저 가까운 옆으로 빠짐."""
+        self.hurry_until = t + 5.0
+        u, v, inside = self.lane(robot, self.x, self.y)
+        if not inside:
+            return
+        c, s = math.cos(robot[2]), math.sin(robot[2])
+        near = 1 if v >= 0 else -1
+        for side in (near, -near):
+            for out in (LANE + 0.6, LANE + 0.2):
+                q = (robot[0] + (u + 0.3) * c - side * out * s, robot[1] + (u + 0.3) * s + side * out * c)
+                if push_out(*q, 0.3) == q and line_free(self.x, self.y, *q):
+                    self.path = [q]                        # 빠진 자리에서 잠깐 섰다가 새 길을 고름
+                    return
+
+    def let_go(self, t, dt, robot):
+        """막 달리던 지게차가 서 있을 때, 그 앞길로 곧 들어서게 되면 최대 8초 서서 먼저 보냄."""
+        if robot is None or t < self.hold_free or self.lane(robot, self.x, self.y)[2]:
+            self.hold = 0.0
+            return False
+        far = 5.0 if CROSS[0] - 0.6 < self.x < CROSS[1] + 0.6 else 2.5                  # 횡단보도 위에서는 더 일찍 섬
+        if not any(self.lane(robot, self.x + self.cruise * k * 0.25 * math.cos(self.yaw), self.y + self.cruise * k * 0.25 * math.sin(self.yaw))[2]
+                   for k in range(int(far / 0.25) + 1)):
+            self.hold = 0.0
+            return False
+        self.hold += dt
+        if self.hold > 8.0:
+            self.hold, self.hold_free = 0.0, t + 15.0
+            return False
+        return True
 
     # ---- 한 번 판단 (dt초). 이벤트 글이 있으면 돌려줌
     def step(self, t, dt, robot, others):
@@ -230,14 +278,16 @@ class Person:
         moving = robot is not None and abs(robot[3]) > 0.08
         turning = robot is not None and abs(robot[4]) > 0.1
         moving = moving or turning
+        if moving:
+            self.robot_moved = t
         aware = self.aware(t, robot)
         target, speed, face, self.back = None, 0.0, None, False
         if self.state == 'PAUSE':
             if moving and aware and min_future(robot, self.x, self.y, 0, 0, 2.0)[0] < 0.7:     # 서서 일하다가도 지게차가 오면 비킴
                 self.set('WAIT', t)
-                self.patience = self.rng.uniform(1.5, 3.0)
+                self.patience = self.rng.uniform(0.4, 1.0)
             elif t >= self.until:
-                self.plan()
+                self.plan(robot=robot if robot is not None and t - self.robot_moved < 20 else None)
                 self.set('WALK')
         if self.state == 'GOFALL':                         # 쓰러질 자리로 걸어감 (자리는 Crowd가 계속 고쳐 줌)
             if self.path:
@@ -257,13 +307,25 @@ class Person:
             face = robot
             if t >= self.until or (moving and c < 0.6 and t > self.shock):     # 굳어 있다가도 계속 다가오면 물러남
                 self.blind = False
-                self.patience = self.rng.uniform(1.0, 2.0)
+                self.patience = self.rng.uniform(0.4, 1.0)
                 self.set('WAIT', t)                        # 정신 차리고 비켜선 뒤 다시 걸음
+        if self.state == 'WALK' and robot is not None and not moving:
+            while self.path and clearance(robot, *self.path[0]) < 1.2:      # 멈춘 지게차 코앞 지점은 못 다가가 맴돌게 되므로 건너뜀
+                self.path.pop(0)
+            self.in_lane = self.in_lane + dt if self.lane(robot, self.x, self.y)[2] else 0.0
+            if self.in_lane > 2.5 and t - self.robot_moved < 60:
+                self.in_lane = 0.0
+                self.step_aside(t, robot)
         if self.state == 'WALK':
             if not self.path:
-                self.set('PAUSE', t + self.rng.uniform(2, 8))
+                on_way = CROSS[0] - 0.4 < self.x < CROSS[1] + 0.4 or (robot is not None and t - self.robot_moved < 20 and self.lane(robot, self.x, self.y)[2])
+                self.set('PAUSE', t + (0.0 if on_way else self.rng.uniform(2, 8)))       # 길 위에서는 쉬지 않음
             else:
                 target, speed = self.path[0], self.cruise * (1 + 0.08 * math.sin(0.7 * t + self.phase))
+                if t < self.hurry_until:
+                    speed = max(speed, HURRY)
+                elif not moving and t - self.robot_moved < 20 and aware and not self.blind and self.let_go(t, dt, robot):
+                    speed = 0.0
                 left = math.hypot(target[0] - self.x, target[1] - self.y)
                 taken = any(o.v < 0.1 and math.hypot(target[0] - o.x, target[1] - o.y) < PASS for o in others)
                 if left < (1.6 if taken else 0.45 if len(self.path) > 1 else 0.2):      # 누가 서 있는 지점은 지나침
@@ -280,7 +342,7 @@ class Person:
                     elif t - self.danger_since > self.react:
                         ev = f'{self.label}: 지게차를 보고 멈춤 (간격 {c:.1f} m)'
                         self.set('WAIT', t)
-                        self.patience, speed = self.rng.uniform(1.5, 3.0), 0.0
+                        self.patience, speed = self.rng.uniform(0.4, 1.0), 0.0
                 else:
                     self.danger_since = None
         if self.state == 'WAIT':
@@ -301,6 +363,8 @@ class Person:
                     self.go_until = t + (0.0 if moving else 4.0)
                     ev = f'{self.label}: {"지게차가 지나가서" if moving else "지게차가 기다려 줘서"} 다시 걸음'
                     self.set('WALK')
+                    if not moving and robot is not None:
+                        self.step_aside(t, robot)
             else:
                 self.safe_since = None
         self.move(dt, target, speed, face, robot, others, t)
@@ -374,7 +438,8 @@ class Crowd:
         setup = [('c1', 1.1, 0.15), ('n5', 1.25, 0.3), ('s4', 0.95, 0.45)]
         self.people = [Person(n, *setup[i % 3], random.Random(rng.random())) for i, n in enumerate(names)]
         self.want_surprise = None
-        self.want_fall, self.fall_drive, self.faller, self.drove = None, False, None, -99.0
+        self.fall_stuck = 0.0
+        self.want_fall, self.fall_drive, self.faller, self.drove = None, False, None, None
 
     def surprise(self, t):
         """돌발 요청: 60초 안에 지게차가 달리고 닿을 수 있는 사람이 있으면 뛰어듦."""
@@ -384,7 +449,7 @@ class Crowd:
         """쓰러짐 요청. drive=True면 지게차가 앞으로 달릴 때까지 길목에서 기다렸다가 그 앞에서 쓰러짐."""
         if any(p.fall_t is not None for p in self.people):
             return '이미 쓰러진 사람이 있음'
-        self.want_fall, self.fall_drive = t + 120.0, drive
+        self.want_fall, self.fall_drive, self.drove = t + 120.0, drive, None      # drove: 요청 뒤 지게차가 처음 달린 때
         return None
 
     def rise(self, t):
@@ -396,16 +461,24 @@ class Crowd:
             if p.fall_t is not None:
                 p.until = t
 
-    def step_want_fall(self, t, robot):
+    def step_want_fall(self, t, dt, robot):
         if robot is None:
             return None
-        if robot[3] > 0.25 and abs(robot[4]) < 0.3:
+        if self.drove is None and (not self.fall_drive or robot[3] > 0.25 and abs(robot[4]) < 0.3):
             self.drove = t
+            self.want_fall = t + 30.0                      # 달리기 시작했는데 30초 안에 자리가 안 나면 그만둠 (길목을 막고 서 있지 않게)
         if t > self.want_fall:
             self.rise(t)
             return '쓰러짐 취소: 지게차 앞으로 갈 수 있는 사람이 없었음'
+        p = self.faller                                    # 서로 기다리며 막히면 포기하고 비킴
+        stuck = p is not None and abs(robot[3]) < 0.05 and p.v < 0.1 and math.dist((p.x, p.y), robot[:2]) < 5.0 \
+            and abs(wrap(math.atan2(p.y - robot[1], p.x - robot[0]) - robot[2])) < 0.7
+        self.fall_stuck = self.fall_stuck + dt if stuck else 0.0
+        if self.fall_stuck > 8.0:
+            self.rise(t)
+            return '쓰러짐 취소: 지게차 길을 막고 있어 비킴'
         h = (math.cos(robot[2]), math.sin(robot[2]))
-        ready = not self.fall_drive or t - self.drove < 6.0
+        ready = self.drove is not None
         # 이미 알맞은 자리에 있는 사람이 있으면 그 사람이 쓰러짐 (걸어가던 사람 먼저)
         for p in sorted(self.people, key=lambda p: p is not self.faller):
             d = math.hypot(p.x - robot[0], p.y - robot[1])
@@ -420,8 +493,8 @@ class Crowd:
                 p.fall_t, p.rising, p.v, p.path = 0.0, False, 0.0, []
                 self.want_fall, self.faller = None, None
                 return f'쓰러짐: {p.label}, 지게차 앞 {d:.1f} m'
-        # 갈 자리: 달리는 중이거나 바로 쓰러질 때는 지게차 앞 3.6 m, 기다릴 때는 지게차 쪽 횡단보도 끝
-        spot = push_out(robot[0] + 3.6 * h[0], robot[1] + 3.6 * h[1], 0.45) if ready else NODES['c1' if robot[1] >= 0 else 'c4']
+        # 갈 자리: 달리는 중이거나 바로 쓰러질 때는 지게차 앞 3.6 m, 기다릴 때는 횡단보도 건너 지게차 길 옆
+        spot = push_out(robot[0] + 3.6 * h[0], robot[1] + 3.6 * h[1], 0.45) if ready else (-6.7, math.copysign(6.2, robot[1]))
         if self.faller is None or self.faller.state != 'GOFALL':
             free = [p for p in self.people if p.state in ('WALK', 'PAUSE', 'WAIT')]
             if not free:
@@ -475,7 +548,7 @@ class Crowd:
                     self.want_surprise = None
                     events.append(f'돌발: {best[1].label}, 지게차 앞으로 뛰어듦')
         if self.want_fall is not None:
-            e = self.step_want_fall(t, robot)
+            e = self.step_want_fall(t, dt, robot)
             if e:
                 events.append(e)
         for p in self.people:

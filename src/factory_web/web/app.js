@@ -83,6 +83,14 @@ function chip(id, cls, text) {
 }
 
 // ------------------------------------------------------------ 상태 → 화면
+// 창이 작으면(원격 접속·노트북) 전체를 줄여 한 화면에 다 보이게. 너무 작아 못 읽게 되면 0.6에서 멈추고 스크롤
+function fitScreen() {
+  const z = Math.max(0.6, Math.min(1, window.innerWidth / 1600, window.innerHeight / 900));
+  document.documentElement.style.setProperty('--z', z.toFixed(3));
+}
+window.addEventListener('resize', fitScreen);
+fitScreen();
+
 function render() {
   const inv = S.inventory;
   const invOk = inv && S.inventory_age < 3, robOk = S.robot && S.robot_age < 2;
@@ -1021,7 +1029,7 @@ async function demoSort() {
   me.busy = false;
   if (!r.ok) stopDemo('시연 시작 실패: ' + (r.message || ''));
 }
-// 걷던 작업자 한 명이 길목에서 기다리다, 팔레트를 싣고 달리는 지게차 앞에서 쓰러짐 → 감지하면 5초 뒤 일어남
+// 걷던 작업자 한 명이 길목에서 기다리다, 팔레트를 싣고 달리는 지게차 앞에서 쓰러짐 → 감지하면 3초 뒤 일어남
 async function demoFall() {
   const me = demo;
   me.fallAsk = S.now;
@@ -1039,7 +1047,7 @@ function tickFall() {
     addMsg('bot', '<b>[시연 4단계]</b> 팔레트를 싣고 오는 지게차 앞에서 <b>작업자 한 명이 쓰러졌습니다</b>. 자세추정으로 감지해 멈추는지 확인하세요.');
   }
   if (!demo.seenAt && (S.alerts || []).some((a) => a.type === 'PERSON_FALLEN' && a.t > demo.fallAt)) demo.seenAt = S.now;
-  if (demo.seenAt ? S.now - demo.seenAt > 5 : S.now - demo.fallAt > 35) {
+  if (demo.seenAt ? S.now - demo.seenAt > 3 : S.now - demo.fallAt > 35) {
     demo.fallenDone = true;
     addMsg('bot', demo.seenAt ? '쓰러진 작업자를 감지해 멈췄습니다. 작업자가 일어나 비켜서면 다시 출발합니다.' : '쓰러진 작업자를 35초 안에 감지하지 못했습니다.');
     api('fallen', { on: false });
@@ -1113,7 +1121,7 @@ async function tickDemo() {
     const walkers = (S.people || []).length > 0;
     if (!demo.fallAsk && !demo.fallenDone && (walkers ? stage === 'LIFT'
       : stage === 'TO_OUTBOUND' && S.speed > 0.3 && S.robot && S.robot[0] < -1.2 && S.robot[0] > -4.5)) demoFall();
-    if (demo.fallAt && !demo.fallenDone) demo.msg = demo.seenAt ? '쓰러진 작업자 감지! 지게차 정지 · 5초 뒤 일어남' : '지게차 앞에서 작업자가 쓰러짐 · 자세추정 감지 대기';
+    if (demo.fallAt && !demo.fallenDone) demo.msg = demo.seenAt ? '쓰러진 작업자 감지! 지게차 정지 · 곧 일어남' : '지게차 앞에서 작업자가 쓰러짐 · 자세추정 감지 대기';
     if (stage === 'CANCELED') { stopDemo('반출이 취소되어 시연을 종료했습니다'); return; }
     if (stage === 'DONE' || stage === 'FAILED') {
       (stage === 'DONE' ? demo.done : demo.failed).push(demo.color);

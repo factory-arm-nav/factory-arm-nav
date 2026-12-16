@@ -347,24 +347,27 @@ button:disabled { opacity: .38; cursor: not-allowed; }
 .snap-img { width: 100%; border-radius: 10px; border: 1px solid var(--line); background: #060A13; display: block; }
 @media (max-width: 720px) { .bf-kpis, .bf-pals { grid-template-columns: repeat(2, 1fr); } }
 
-/* ───────── 좁거나 낮은 창: 세로로 쌓고 스크롤 (맨 끝에 둬야 위 규칙을 덮어씀) */
-@media (max-width: 1400px), (max-height: 860px) {
-  body { overflow: auto; } .app { height: auto; min-height: 100vh; }
-  .grid { flex: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: none;
-    grid-template-areas: "map map" "pal sort" "cam chat" "alert chat"; }
-  .map-wrap { flex: none; height: clamp(420px, 62vh, 760px); }
-  .sortview { flex: none; height: clamp(560px, 80vh, 900px); }
-  .sv-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .chat-panel { min-height: 420px; }
-  .alert-panel { min-height: 220px; }
-  .kpis { grid-template-columns: repeat(3, 1fr); }
-}
-@media (max-width: 1400px) {
-  .top { flex-wrap: wrap; gap: 12px 16px; } .brand p { display: none; }
-}
+/* ───────── 한 화면에 모두: 창이 작으면 app.js fitScreen()이 --z(배율)를 정해 전체를 줄임. 1600 × 900을 기준으로 배치 */
+.app { zoom: var(--z, 1); height: calc(100vh / var(--z, 1)); min-height: 860px; }
+body { overflow: auto; }
+.kpis { padding-top: 12px; } .kpi { padding: 9px 16px; } .k-ico { width: 38px; height: 38px; } .k-val b { font-size: 25px; }
+.grid { grid-template-rows: minmax(0, 1fr); grid-template-areas: none; gap: 12px; padding: 12px 24px 14px; }
+.grid > *, .col > * { grid-area: auto; }
+.col { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; }      /* 가운데·오른쪽 칸은 높이를 따로 나눔 */
+.col .panel { flex: none; } .col .alert-panel, .col .chat-panel { flex: 1 1 0; min-height: 0; }
+.panel { padding: 13px 14px; }
+.pal { padding: 8px 12px; } .pal-cnt { font-size: 24px; } .pal-mid { margin: 3px 0 5px; } .pal .btn { padding: 4px; } .pallets { gap: 8px; } .interlock { margin-top: 8px; }
+.sort-panel .p-head { margin-bottom: 8px; } .sort-row { margin-top: 8px; } .carton { margin-top: 7px; } .belt { height: 24px; }
+.alerts { gap: 4px; } .alerts li { padding: 5px 10px; }
+.cam { width: 100%; max-height: 290px; } .cam img { object-fit: contain; }
+.chat-panel { min-height: 0; }
 @media (max-width: 900px) {
-  .grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "map" "pal" "sort" "cam" "alert" "chat"; }
+  .app { zoom: 1; height: auto; min-height: 100vh; }
+  .grid { flex: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .map-wrap { flex: none; height: clamp(320px, 62vh, 760px); }
+  .sortview { flex: none; height: auto; grid-template-rows: none; } .sv-box { height: 320px; }
+  .sv-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .col .chat-panel { flex: none; height: 480px; } .col .alert-panel { flex: none; height: 300px; }
   .kpis { grid-template-columns: repeat(2, 1fr); }
-  .sortview { height: auto; grid-template-rows: none; } .sv-box { height: 320px; }
-  .top { flex-wrap: wrap; } .status { margin-left: 0; }
+  .top { flex-wrap: wrap; gap: 12px 16px; } .brand p { display: none; } .status { margin-left: 0; }
 }
